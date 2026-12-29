@@ -1,7 +1,9 @@
 //! Reading tables and indexes.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
+use super::sieve::Sieve;
 use super::{Ctx, Operator};
 use crate::catalog::{Index, Table};
 use crate::codec::{
@@ -18,10 +20,11 @@ use crate::value::{Row, Value};
 /// From a key up to but not including another, or to the end.
 type Bounds = (Vec<u8>, Option<Vec<u8>>);
 
-/// Compares a column with a constant.
-pub struct Test {
-    pub op: BinaryOp,
-    pub value: Value,
+/// A condition on one column.
+pub enum Test {
+    Compare(BinaryOp, Value),
+    /// The value must be among the keys of a join.
+    Listed(Rc<Sieve>),
 }
 
 impl Test {
@@ -34,12 +37,16 @@ impl Test {
             return None;
         }
         let (Scalar::Slot(slot), Scalar::Const(value)) = (&**left, &**right) else { return None };
-        Some((*ordinals.get(*slot)?, Self { op: *op, value: value.clone() }))
+        Some((*ordinals.get(*slot)?, Self::Compare(*op, value.clone())))
     }
 
     fn passes(&self, raw: Raw) -> Result<bool> {
-        let Some(order) = raw.compare(&self.value)? else { return Ok(false) };
-        Ok(match self.op {
+        let (op, value) = match self {
+            Self::Compare(op, value) => (op, value),
+            Self::Listed(sieve) => return Ok(sieve.passes(raw)),
+        };
+        let Some(order) = raw.compare(value)? else { return Ok(false) };
+        Ok(match op {
             BinaryOp::Eq => order.is_eq(),
             BinaryOp::NotEq => order.is_ne(),
             BinaryOp::Less => order.is_lt(),
@@ -217,7 +224,18 @@ impl Reader {
                     let split = split.ok_or_else(|| err!(Corrupt, "an index key is too short"))?;
                     let rowid = key_rowid(&key[split..])?;
                     if self.covering {
+                        let base = out.len();
                         from_key(&self.table, index, &self.wanted, key, rowid, out)?;
+                        for (ordinal, test) in &self.tests {
+                            let slot = self.wanted.iter().position(|w| w == ordinal);
+                            found &= match slot {
+                                Some(slot) => test.passes(Raw::of(&out[base + slot]))?,
+                                None => true,
+                            };
+                        }
+                        if !found {
+                            out.truncate(base);
+                        }
                     } else {
                         let record = self.table.tree().get(ctx.txn, &key[split..])?;
                         let record = record.ok_or_else(|| {

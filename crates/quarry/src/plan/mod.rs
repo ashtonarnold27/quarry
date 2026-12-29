@@ -270,7 +270,11 @@ impl Logical {
         }
         match self {
             Self::Filter { input, predicates: mut all } => {
-                all.extend(predicates);
+                for predicate in predicates {
+                    if !all.contains(&predicate) {
+                        all.push(predicate);
+                    }
+                }
                 Self::Filter { input, predicates: all }
             }
             other => Self::Filter { input: Box::new(other), predicates },

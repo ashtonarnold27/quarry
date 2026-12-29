@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 quarry.workspace = true
 rusqlite.workspace = true
-
+tpchgen.workspace = true
 
 [dev-dependencies]
 samples.workspace = true

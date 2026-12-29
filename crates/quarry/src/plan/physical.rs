@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use super::cost::*;
-use super::rules::{RuleOptions, Step, equal_to, optimize};
+use super::rules::{RuleOptions, Step, equal_to, implied, optimize};
 use super::scalar::{Scalar, SubqueryKind};
 use super::*;
 use crate::catalog::Index;
@@ -78,6 +78,9 @@ pub struct Access {
     /// Whoever reads this does not care how often a row comes, so the scan may
     /// leave out rows that are like the one before.
     pub once: bool,
+    /// A hash join above has listed its keys by the time this is read. Rows
+    /// whose value in one of these columns is not among them can be dropped.
+    pub sieves: Vec<ColId>,
     pub columns: Vec<(usize, ColId)>,
     pub rowid: Option<ColId>,
     pub filter: Vec<Scalar>,
@@ -215,6 +218,8 @@ pub struct PlannerOptions {
     pub hash_joins: bool,
     pub merge_joins: bool,
     pub index_joins: bool,
+    /// Hash joins tell the scans below which keys can match.
+    pub sieves: bool,
     /// Without it tables are joined in the order they are written.
     pub reorder_joins: bool,
     /// Keep notes about how the plan came about, to be shown.
@@ -229,6 +234,7 @@ impl Default for PlannerOptions {
             hash_joins: true,
             merge_joins: true,
             index_joins: true,
+            sieves: true,
             reorder_joins: true,
             record: false,
         }
@@ -251,9 +257,14 @@ pub fn plan(
         let mut planner = Planner::new(columns, txn, options);
         let root = planner.root(&plan)?;
         planner.mark_chosen(&root);
+        let mut subplans = std::mem::take(&mut planner.subplans);
+        if options.sieves {
+            subplans.iter_mut().for_each(|s| s.plan = planner.add_sieves(&s.plan));
+        }
+        let root = if options.sieves { planner.add_sieves(&root) } else { root };
         Ok(QueryPlan {
             root,
-            subplans: planner.subplans,
+            subplans,
             columns: planner.columns,
             steps,
             alternatives: planner.alternatives,
@@ -854,6 +865,7 @@ impl<'a> Planner<'a> {
                 covering,
                 reverse,
                 once: false,
+                sieves: Vec::new(),
                 columns: relation.columns.to_vec(),
                 rowid: relation.rowid,
                 filter: cheap_first(left),
@@ -1025,7 +1037,16 @@ impl<'a> Planner<'a> {
             if tables == 0 {
                 constant.push(condition);
             } else if tables.count_ones() == 1 || !is_equality(&condition) {
-                let share = self.estimate(|e| e.one(&condition));
+                let mut share = self.estimate(|e| e.one(&condition));
+                // The tables have checked their part of it already.
+                for i in (0..count).filter(|i| tables >> i & 1 == 1 && tables != 1 << i) {
+                    let others: Vec<ColId> =
+                        (0..count).filter(|j| *j != i).flat_map(|j| ids[j].clone()).collect();
+                    if let Some(part) = implied(&condition, &ids[i], &others) {
+                        share /= self.estimate(|e| e.one(&part)).max(1e-9);
+                    }
+                }
+                let share = share.min(1.0);
                 graph.others.push((tables, condition, share));
             }
         }
@@ -1430,6 +1451,26 @@ impl<'a> Planner<'a> {
         make(op, columns, input.rows, input.startup + once, cost, input.order.clone())
     }
 
+    /// Lets the hash joins of a finished plan drop rows early, where that looks
+    /// worth it.
+    fn add_sieves(&self, plan: &Plan) -> Plan {
+        let mut plan = (**plan).clone();
+        if let Op::HashJoin { kind: JoinType::Inner | JoinType::Semi, left, right, keys, .. } =
+            &mut plan.op
+        {
+            for (key, _) in keys {
+                let Scalar::Column(id) = *key else { continue };
+                let whole = matches!(self.columns.get(id).ty, Some(Type::Integer | Type::Date));
+                let share = right.rows / self.estimate(|e| e.distinct(id));
+                if whole && share < 0.7 && left.can_sieve(id) {
+                    *left = left.sieved(id, share);
+                }
+            }
+        }
+        plan.inputs_mut().into_iter().for_each(|input| *input = self.add_sieves(input));
+        Arc::new(plan)
+    }
+
     // Groups.
 
     fn aggregates(
@@ -1714,6 +1755,16 @@ fn ignores_repeats(groups: &[(ColId, Scalar)], aggregates: &[(ColId, Aggregate)]
         })
 }
 
+/// A condition as one part of an `AND`.
+fn show_part(condition: &Scalar, columns: &Columns) -> String {
+    let text = condition.show(columns);
+    if matches!(condition, Scalar::Binary { op: BinaryOp::Or, .. }) {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
 fn ids<T>(list: &[(ColId, T)]) -> Vec<ColId> {
     list.iter().map(|(id, _)| *id).collect()
 }
@@ -1830,6 +1881,82 @@ fn collect(plan: &Plan, out: &mut Vec<*const Physical>) {
 }
 
 impl Physical {
+    /// The input through which a column passes, if rows can be dropped there
+    /// as well as here.
+    fn source(&self, id: ColId) -> Option<usize> {
+        let place = |inputs: [&Plan; 2]| inputs.iter().position(|p| p.columns.contains(&id));
+        match &self.op {
+            Op::Filter { .. } | Op::Sort { limit: None, .. } => Some(0),
+            Op::Project { exprs: list, .. }
+            | Op::HashAggregate { groups: list, .. }
+            | Op::SortedAggregate { groups: list, .. } => {
+                list.iter().any(|(own, e)| *own == id && *e == Scalar::Column(id)).then_some(0)
+            }
+            Op::HashJoin { kind, left, right, .. } | Op::NestedLoop { kind, left, right, .. } => {
+                match kind {
+                    JoinType::Full => None,
+                    JoinType::Inner => place([left, right]),
+                    _ => place([left, left]),
+                }
+            }
+            Op::MergeJoin { left, right, .. } => place([left, right]),
+            Op::IndexJoin { left, .. } => place([left, left]),
+            _ => None,
+        }
+    }
+
+    /// Whether a scan below can drop rows by the values of a column.
+    fn can_sieve(&self, id: ColId) -> bool {
+        match &self.op {
+            Op::Scan(access) => access.columns.iter().any(|(_, own)| *own == id),
+            _ => self.source(id).is_some_and(|i| self.inputs()[i].can_sieve(id)),
+        }
+    }
+
+    /// Whether the scan that a column comes from expects to hear which values
+    /// can match.
+    pub fn wants_sieve(&self, id: ColId) -> bool {
+        match &self.op {
+            Op::Scan(access) => access.sieves.contains(&id),
+            _ => self.source(id).is_some_and(|i| self.inputs()[i].wants_sieve(id)),
+        }
+    }
+
+    fn sieved(&self, id: ColId, share: f64) -> Plan {
+        let mut plan = self.clone();
+        plan.rows = (plan.rows * share).max(plan.rows.min(1.0));
+        let source = self.source(id);
+        if let Op::Scan(access) = &mut plan.op {
+            if !access.sieves.contains(&id) {
+                access.sieves.push(id);
+            }
+        } else if let Some(i) = source {
+            let input = plan.inputs_mut().swap_remove(i);
+            *input = input.sieved(id, share);
+        }
+        Arc::new(plan)
+    }
+
+    fn inputs_mut(&mut self) -> Vec<&mut Plan> {
+        match &mut self.op {
+            Op::Scan(_) | Op::Values { .. } | Op::Series { .. } | Op::Working { .. } => Vec::new(),
+            Op::Filter { input, .. }
+            | Op::Project { input, .. }
+            | Op::Sort { input, .. }
+            | Op::Limit { input, .. }
+            | Op::HashAggregate { input, .. }
+            | Op::SortedAggregate { input, .. }
+            | Op::Window { input, .. } => vec![input],
+            Op::IndexJoin { left, .. } => vec![left],
+            Op::HashJoin { left, right, .. }
+            | Op::MergeJoin { left, right, .. }
+            | Op::NestedLoop { left, right, .. } => vec![left, right],
+            Op::Union { inputs } => inputs.iter_mut().map(|(plan, _)| plan).collect(),
+            Op::SetOp { left, right, .. } => vec![&mut left.0, &mut right.0],
+            Op::Recursive { base, step, .. } => vec![&mut base.0, &mut step.0],
+        }
+    }
+
     pub fn inputs(&self) -> Vec<&Plan> {
         match &self.op {
             Op::Scan(_) | Op::Values { .. } | Op::Series { .. } | Op::Working { .. } => Vec::new(),
@@ -1853,7 +1980,7 @@ impl Physical {
     /// The name of the operator, and what it does.
     pub fn describe(&self, columns: &Columns) -> (String, String) {
         let list = |exprs: &[Scalar]| {
-            exprs.iter().map(|e| e.show(columns)).collect::<Vec<_>>().join(" AND ")
+            exprs.iter().map(|e| show_part(e, columns)).collect::<Vec<_>>().join(" AND ")
         };
         let keys = |keys: &[(Scalar, Scalar)]| {
             let show =
@@ -1926,7 +2053,7 @@ impl Physical {
             Op::HashJoin { on, .. } | Op::MergeJoin { on, .. } => on,
             _ => return None,
         };
-        let text: Vec<_> = exprs.iter().map(|e| e.show(columns)).collect();
+        let text: Vec<_> = exprs.iter().map(|e| show_part(e, columns)).collect();
         (!text.is_empty()).then(|| text.join(" AND "))
     }
 }
@@ -1956,6 +2083,11 @@ impl Access {
         }
         if self.once {
             text.push_str(", without repeats");
+        }
+        if !self.sieves.is_empty() {
+            let names = self.sieves.iter().map(|id| Scalar::Column(*id).show(columns));
+            let names = names.collect::<Vec<_>>().join(" and ");
+            let _ = write!(text, ", only where the join has {names}");
         }
         if let Some(ranges) = &self.ranges {
             let key = match &self.index {

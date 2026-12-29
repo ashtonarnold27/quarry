@@ -26,7 +26,7 @@ pub struct PagerOptions {
 
 impl Default for PagerOptions {
     fn default() -> Self {
-        Self { cache_pages: 4096, sync: true, checkpoint_frames: 2000 }
+        Self { cache_pages: 16_384, sync: true, checkpoint_frames: 2000 }
     }
 }
 

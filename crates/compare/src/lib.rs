@@ -1,6 +1,7 @@
 //! Holds Quarry against SQLite.
 
 pub mod generate;
+pub mod tpch;
 
 use quarry::{Error, Value};
 use rusqlite::types::ValueRef;

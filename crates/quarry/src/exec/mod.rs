@@ -13,6 +13,7 @@ mod join;
 mod keys;
 pub mod memory;
 mod relational;
+mod sieve;
 mod window;
 
 use std::cell::{Cell, RefCell};

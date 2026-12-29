@@ -16,6 +16,7 @@ samples = { path = "crates/samples" }
 wasm-bindgen = "=0.2.131"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+tpchgen = "4.0.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

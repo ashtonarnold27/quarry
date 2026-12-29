@@ -160,7 +160,19 @@ fn simplify(mut plan: Logical, columns: &Columns) -> Logical {
 }
 
 fn simplify_filters(plan: Logical) -> Logical {
-    let plan = plan.map_inputs(simplify_filters);
+    let mut plan = plan.map_inputs(simplify_filters);
+    // Conditions inside of a subquery may soon belong to a join.
+    plan.visit_exprs_mut(&mut |expr| {
+        expr.visit_mut(&mut |part| {
+            if let Scalar::Subquery(subquery) = part {
+                let inner = std::mem::replace(
+                    &mut subquery.plan,
+                    Logical::Values { columns: Vec::new(), rows: Vec::new() },
+                );
+                subquery.plan = simplify_filters(inner);
+            }
+        });
+    });
     match plan {
         Logical::Filter { input, predicates } => match simplify_conditions(predicates) {
             Some(predicates) => input.filter(predicates),
@@ -233,6 +245,35 @@ fn disjuncts(condition: &Scalar, out: &mut Vec<Vec<Scalar>>) {
         condition.clone().conjuncts(&mut parts);
         out.push(parts);
     }
+}
+
+/// What (a.x = 1 AND b.y = 2) OR (a.x = 3 AND b.y = 4) says about `a` alone:
+/// a.x = 1 OR a.x = 3. `other` are the columns that it must not mention. Gives
+/// none if some branch says nothing.
+pub fn implied(condition: &Scalar, own: &[ColId], other: &[ColId]) -> Option<Scalar> {
+    if !matches!(condition, Scalar::Binary { op: BinaryOp::Or, .. })
+        || condition.is_volatile()
+        || condition.has_subquery()
+    {
+        return None;
+    }
+    let mut branches = Vec::new();
+    disjuncts(condition, &mut branches);
+    let mut all: Vec<Scalar> = Vec::new();
+    for mut branch in branches {
+        branch.retain(|part| {
+            let used = part.columns();
+            used.iter().any(|id| own.contains(id)) && !used.iter().any(|id| other.contains(id))
+        });
+        if branch.is_empty() {
+            return None;
+        }
+        let part = Scalar::all(branch);
+        if !all.contains(&part) {
+            all.push(part);
+        }
+    }
+    all.into_iter().reduce(|a, b| Scalar::binary(BinaryOp::Or, a, b))
 }
 
 /// Simplifies an expression whose parts are simple already.
@@ -872,6 +913,14 @@ fn push_into_join(
             to_right = only(&mut on, &r, &l);
         }
         JoinType::Full => {}
+    }
+    for condition in &on {
+        if matches!(kind, JoinType::Inner | JoinType::Semi) {
+            to_left.extend(implied(condition, &l, &r));
+        }
+        if kind != JoinType::Full {
+            to_right.extend(implied(condition, &r, &l));
+        }
     }
     let left = Box::new(push_down(left, to_left));
     let right = Box::new(push_down(right, to_right));

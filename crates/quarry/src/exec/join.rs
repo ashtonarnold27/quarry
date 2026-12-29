@@ -5,6 +5,7 @@ use std::rc::Rc;
 use super::access::{Reader, passes};
 use super::keys::{KeyTable, eval_into};
 use super::memory::Held;
+use super::sieve::Sieve;
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::Result;
 use crate::plan::{JoinType, Scalar};
@@ -45,6 +46,8 @@ pub struct HashJoin {
     /// For a full join: the next right row to check for a match.
     pub leftover: usize,
     pub scratch: Vec<Value>,
+    /// For some of the keys, the scan on the left that wants to know them.
+    pub sieves: Vec<(usize, Rc<Sieve>)>,
 }
 
 /// The right side, by key.
@@ -102,6 +105,10 @@ impl HashJoin {
         }
         if self.kind == JoinType::Full {
             built.matched = vec![false; built.rows.len()];
+        }
+        for (key, sieve) in &self.sieves {
+            let bytes = sieve.fill((0..built.table.len()).map(|i| &built.table.key(i)[*key]));
+            built.held.bytes(ctx, bytes)?;
         }
         Ok(built)
     }

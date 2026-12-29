@@ -129,5 +129,5 @@ EXPLAIN SELECT t.name, p.name FROM teams t JOIN players p ON p.team = t.id WHERE
 ----
 plan
 Hash Join t.id = p.team  (cost 2.6, about 1 rows)
-  -> Table Scan teams AS t  (cost 1.1, about 3 rows)
+  -> Table Scan teams AS t, only where the join has t.id  (cost 1.1, about 1 rows)
   -> Primary Key Lookup players AS p: id = 3  (cost 1.5, about 1 rows)

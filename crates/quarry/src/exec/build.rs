@@ -4,6 +4,7 @@
 //! layout of the rows that it will see.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use super::access::{Reader, Scan, Test};
 use super::aggregate::{HashAggregate, SortedAggregate};
@@ -11,11 +12,12 @@ use super::join::{HashJoin, IndexJoin, MergeJoin, NestedLoop};
 use super::keys::SortBy;
 use super::memory::Held;
 use super::relational::*;
+use super::sieve::Sieve;
 use super::window::{Call, Window};
 use super::{BoxedOperator, Ctx, Event, OpStats, Probe, RunOptions, SubPlanKind, SubPlanState};
 use crate::error::Result;
 use crate::plan::physical::{KeyRange, Op, Plan, QueryPlan};
-use crate::plan::{Aggregate, ColId, Scalar, SortKey, SubqueryKind};
+use crate::plan::{Aggregate, ColId, JoinType, Scalar, SortKey, SubqueryKind};
 use crate::storage::txn::Txn;
 use crate::value::{Row, Value};
 
@@ -44,6 +46,7 @@ impl<'a> Execution<'a> {
             states: Vec::new(),
             first: Vec::new(),
             measure: options.clock.is_some(),
+            sieves: Vec::new(),
         };
         let mut next = count(&plan.root);
         for subplan in &plan.subplans {
@@ -93,6 +96,8 @@ struct Builder<'p> {
     /// The number of the first operator of each subquery.
     first: Vec<usize>,
     measure: bool,
+    /// What the joins above the operator being built tell its scans.
+    sieves: Vec<(ColId, Rc<Sieve>)>,
 }
 
 impl Builder<'_> {
@@ -112,8 +117,12 @@ impl Builder<'_> {
                         reader.tests.extend(test);
                         keep
                     });
-                    reader.tests.sort_by_key(|(ordinal, _)| *ordinal);
                 }
+                for (ordinal, id) in &access.columns {
+                    let own = self.sieves.iter().filter(|(other, _)| other == id);
+                    reader.tests.extend(own.map(|(_, s)| (*ordinal, Test::Listed(s.clone()))));
+                }
+                reader.tests.sort_by_key(|(ordinal, _)| *ordinal);
                 Box::new(Scan { reader, filter, started: false, width: 0 })
             }
             Op::Values { rows } => {
@@ -133,7 +142,18 @@ impl Builder<'_> {
             }
             Op::HashJoin { kind, left, right, keys, on } => {
                 let both = [&left.columns[..], &right.columns].concat();
+                let mut sieves = Vec::new();
+                for (i, (key, _)) in keys.iter().enumerate() {
+                    if let (Scalar::Column(id), JoinType::Inner | JoinType::Semi) = (key, kind)
+                        && left.wants_sieve(*id)
+                    {
+                        let sieve = Rc::new(Sieve::default());
+                        self.sieves.push((*id, sieve.clone()));
+                        sieves.push((i, sieve));
+                    }
+                }
                 Box::new(HashJoin {
+                    sieves,
                     kind: *kind,
                     left_keys: keys.iter().map(|(k, _)| self.resolve(k, &left.columns)).collect(),
                     right_keys: keys.iter().map(|(_, k)| self.resolve(k, &right.columns)).collect(),

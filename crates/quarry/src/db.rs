@@ -42,7 +42,9 @@ pub struct Database {
 impl Database {
     pub fn in_memory() -> Self {
         let files = (MemoryFile::default(), MemoryFile::default());
-        Self::open_on(Box::new(files.0), Box::new(files.1), PagerOptions::default())
+        // There is no disk to fall back on, so the cache may hold everything.
+        let options = PagerOptions { cache_pages: 1 << 20, ..PagerOptions::default() };
+        Self::open_on(Box::new(files.0), Box::new(files.1), options)
             .expect("nothing can go wrong in memory")
     }
 

@@ -54,6 +54,7 @@ dependencies = [
  "quarry",
  "rusqlite",
  "samples",
+ "tpchgen",
 ]
 
 [[package]]
@@ -341,6 +342,12 @@ dependencies = [
  "syn",
  "unicode-ident",
 ]
+
+[[package]]
+name = "tpchgen"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc60dc766636c350180e7df4f430673b6ebd95ad4bc2ce298315e6f9eac73bcc"
 
 [[package]]
 name = "unarray"
