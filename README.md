@@ -4,7 +4,7 @@ A SQL database engine written from scratch in Rust, and a browser playground tha
 
 ![A query with three joins, its result, and the plan that ran](docs/images/query.png)
 
-Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 451 KB of compressed WebAssembly. There is no server.
+Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 508 KB of compressed WebAssembly. There is no server.
 
 ## What you can see in the playground
 
@@ -15,14 +15,17 @@ Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache
 | ![Two sessions side by side](docs/images/transactions.png) | **Transactions.** Two sessions on one database, with four stories that show what each of them sees, or your own statements. |
 | ![A database after a power cut](docs/images/crash.png) | **Crash lab.** Cut the power in the middle of a money transfer and watch recovery sort out the log. Switch off the wait for the disk to see what that would cost. |
 
+Drop a CSV file on the page to ask questions about your own data. It never leaves your computer.
+
 ## What makes it interesting
 
 - **It is held against SQLite.** A generator writes random tables, queries and changes. Each query runs under twelve planner settings, and all answers must match those of SQLite. [How it is tested](docs/testing.md)
+- **It runs TPC-H.** All 22 queries of the standard benchmark for analytical databases give the same answers as in SQLite, and on average faster. [Numbers](docs/performance.md)
 - **It survives power cuts.** A simulated disk loses, keeps or tears unconfirmed writes. The tests cut the power 600 times at random moments and check that every reported commit is there and that nothing is half done.
 - **Readers never wait.** Pages have versions, so a transaction reads the database as of one commit while another one writes. Every history is serializable. [Why](docs/decisions/0002-page-versions.md)
 - **It rewrites subqueries.** A correlated subquery that would run once per row becomes one join. On the sample database that takes 2 ms instead of the 1.5 s that SQLite needs without a suitable index. [How](docs/decisions/0005-subqueries.md)
 
-It is also slower than SQLite at most other things, usually one and a half to six times. [Measurements, and why](docs/performance.md)
+At small things SQLite is still faster, usually two to four times. [Measurements, and why](docs/performance.md)
 
 ## Run it
 
@@ -70,6 +73,7 @@ let rows = connection.run_prepared(&mut by_id, &[Value::from(1)])?.rows();
 | [`crates/cli`](crates/cli/src) | The shell |
 | [`crates/wasm`](crates/wasm/src) | The engine for the browser, and the crash lab |
 | [`crates/compare`](crates/compare) | Random tests and measurements against SQLite |
+| [`crates/csv`](crates/csv/src) | Turns CSV files into tables |
 | [`crates/samples`](crates/samples/src) | The sample database: a year of night trains |
 | [`web`](web/src) | The playground, in React and TypeScript |
 

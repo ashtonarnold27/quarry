@@ -9,9 +9,11 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 ## Queries
 
 - `WITH` and `WITH RECURSIVE`
-- `INNER`, `LEFT`, `RIGHT`, `FULL` and `CROSS JOIN`, with `ON` or `USING`
+- `INNER`, `LEFT`, `RIGHT`, `FULL` and `CROSS JOIN`, with `ON`, `USING` or `NATURAL`
 - Subqueries anywhere: as a value, in `FROM`, with `IN`, `EXISTS` and correlated
-- `GROUP BY`, `HAVING`, `DISTINCT`, `FILTER (WHERE …)`, `count(DISTINCT …)`
+- `LATERAL` subqueries, which see the tables before them
+- `GROUP BY`, also with `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping()`
+- `HAVING`, `DISTINCT`, `FILTER (WHERE …)`, `count(DISTINCT …)`
 - Window functions with `PARTITION BY`, `ORDER BY` and frames
 - `UNION [ALL]`, `INTERSECT`, `EXCEPT`, `VALUES`, `generate_series`
 - `ORDER BY … NULLS FIRST`, `LIMIT`, `OFFSET`
@@ -23,18 +25,24 @@ Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg`, `bool_and`, `bool
 ## Changes
 
 - `INSERT` with `VALUES` or a query, `ON CONFLICT … DO NOTHING` or `DO UPDATE`
-- `UPDATE`, `DELETE`, and `RETURNING` on all three
+- `UPDATE … FROM`, `DELETE … USING`, and `RETURNING` on all three
 - `BEGIN [IMMEDIATE]`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE`
 
 ## Tables
 
-- `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `CREATE VIEW`, and `DROP` for each
-- `ALTER TABLE` to add a column, or rename a column or the table
+- `CREATE TABLE`, also `AS` a query, `CREATE [UNIQUE] INDEX`, `CREATE VIEW`, and `DROP` for each
+- `CREATE INDEX … WHERE` for an index that holds only some rows
+- `ALTER TABLE` to add or drop a column, or rename a column or the table
 - `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, and `REFERENCES` with `ON DELETE CASCADE`, `SET NULL` or `RESTRICT`
 - `ANALYZE` collects statistics for the planner
+- `VACUUM` gives unused space back to the disk
 
 The tables `quarry_tables`, `quarry_columns` and `quarry_indexes` describe the database.
 
+## CSV files
+
+`.import FILE [TABLE]` in the shell and the Database menu of the playground turn a CSV file into a table. The delimiter (comma, semicolon, tab or bar), the header and a type for each column are found by looking at the data. A column stays `TEXT` if any of its values would change as a number, such as the postcode `01067`. An `id` that is unique becomes the primary key.
+
 ## Not there
 
-Triggers, `LATERAL`, `NATURAL JOIN`, row values such as `(a, b) = (1, 2)`, `UPDATE … FROM`, `DROP COLUMN`, partial, descending and expression indexes, `ROLLUP`, and a command that shrinks the file. A database file belongs to one process at a time.
+Triggers, row values such as `(a, b) = (1, 2)`, and indexes on expressions or in descending order. A database file belongs to one process at a time.
