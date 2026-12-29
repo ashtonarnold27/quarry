@@ -239,11 +239,11 @@ fn only_true(condition: Scalar) -> Scalar {
 /// (a AND b) OR (a AND c) is a AND (b OR c), and `a` may then find its way into
 /// an index or a join.
 fn factor(condition: Scalar) -> Vec<Scalar> {
-    let mut branches = Vec::new();
-    disjuncts(&condition, &mut branches);
-    if branches.len() < 2 {
+    if !matches!(condition, Scalar::Binary { op: BinaryOp::Or, .. }) {
         return vec![condition];
     }
+    let mut branches = Vec::new();
+    disjuncts(&condition, &mut branches);
     let shared: Vec<Scalar> = {
         let in_all = |part: &&Scalar| branches[1..].iter().all(|b| b.contains(part));
         branches[0].iter().filter(in_all).cloned().collect()
@@ -1115,8 +1115,11 @@ pub fn equal_to(id: ColId, equal: &[(ColId, ColId)]) -> Vec<ColId> {
 // Columns.
 
 fn prune(plan: Logical, needed: &FastSet<ColId>) -> Logical {
-    let mut used = needed.clone();
-    plan.visit_exprs(&mut |expr| used.extend(expr.columns()));
+    let used = |plan: &Logical| {
+        let mut used = needed.clone();
+        plan.visit_exprs(&mut |expr| used.extend(expr.columns()));
+        used
+    };
     match plan {
         Logical::Scan { table, alias, mut columns, rowid } => {
             columns.retain(|(_, id)| needed.contains(id));
@@ -1165,7 +1168,9 @@ fn prune(plan: Logical, needed: &FastSet<ColId>) -> Logical {
             {
                 columns.retain(|id| needed.contains(id));
             }
-            Logical::Lateral { input: Box::new(prune(*input, &used)), rows, outer }
+            let plan = Logical::Lateral { input, rows, outer };
+            let used = used(&plan);
+            plan.map_inputs(|input| prune(input, &used))
         }
         Logical::Join { kind: JoinType::Left, left, right, on }
             if adds_nothing(&right, &on, needed) =>
@@ -1196,7 +1201,10 @@ fn prune(plan: Logical, needed: &FastSet<ColId>) -> Logical {
             };
             Logical::Recursive { id, columns, base: whole(base), step: whole(step), all }
         }
-        other => other.map_inputs(|input| prune(input, &used)),
+        other => {
+            let used = used(&other);
+            other.map_inputs(|input| prune(input, &used))
+        }
     }
 }
 

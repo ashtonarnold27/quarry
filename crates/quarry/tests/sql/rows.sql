@@ -73,9 +73,9 @@ EXPLAIN SELECT 1 FROM days WHERE (year, month) IN (SELECT sales, year FROM days)
 a | b | c
 NULL | false | false
 plan
-Project 1  (cost 4.8, about 25 rows)
-  -> Index Join (Semi) days using days_down: sales = days.year AND year = days.month (Index Only Lookup)  (cost 4.7, about 25 rows)
-    -> Table Scan days  (cost 1.6, about 60 rows)
+Project 1  (cost 5.3, about 25 rows)
+  -> Index Join (Semi) days using days_down: sales = days.year AND year = days.month (Index Only Lookup)  (cost 5.2, about 25 rows)
+    -> Table Scan days  (cost 2.1, about 60 rows)
 
 SELECT 1 WHERE (1, 2) IN (SELECT 1);
 ----

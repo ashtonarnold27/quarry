@@ -165,27 +165,40 @@ impl Scalar {
         }
     }
 
-    fn parts(&self) -> Vec<&Self> {
+    fn for_each_part<'a>(&'a self, f: &mut dyn FnMut(&'a Self)) {
         match self {
             Self::Const(_)
             | Self::Param(..)
             | Self::Column(_)
             | Self::Slot(_)
             | Self::Outer(_)
-            | Self::SubPlan(_) => Vec::new(),
-            Self::Binary { left, right, .. } => vec![left, right],
-            Self::Not(e) | Self::Negate(e) | Self::IsNull(e) | Self::Cast(e, _) => vec![e],
-            Self::Like { expr, pattern, .. } => vec![expr, pattern],
-            Self::InList { expr, list } => std::iter::once(&**expr).chain(list).collect(),
-            Self::Case { branches, otherwise } => {
-                let branches = branches.iter().flat_map(|(when, then)| [when, then]);
-                branches.chain([&**otherwise]).collect()
+            | Self::SubPlan(_) => {}
+            Self::Binary { left, right, .. } => {
+                f(left);
+                f(right);
             }
-            Self::Call(_, args) => args.iter().collect(),
-            Self::Subquery(subquery) => match &subquery.kind {
-                SubqueryKind::In(expr) => vec![expr],
-                _ => Vec::new(),
-            },
+            Self::Not(e) | Self::Negate(e) | Self::IsNull(e) | Self::Cast(e, _) => f(e),
+            Self::Like { expr, pattern, .. } => {
+                f(expr);
+                f(pattern);
+            }
+            Self::InList { expr, list } => {
+                f(expr);
+                list.iter().for_each(f);
+            }
+            Self::Case { branches, otherwise } => {
+                for (when, then) in branches {
+                    f(when);
+                    f(then);
+                }
+                f(otherwise);
+            }
+            Self::Call(_, args) => args.iter().for_each(f),
+            Self::Subquery(subquery) => {
+                if let SubqueryKind::In(expr) = &subquery.kind {
+                    f(expr);
+                }
+            }
         }
     }
 
@@ -230,7 +243,9 @@ impl Scalar {
     }
 
     pub fn any(&self, test: &dyn Fn(&Self) -> bool) -> bool {
-        test(self) || self.parts().iter().any(|part| part.any(test))
+        let mut found = test(self);
+        self.for_each_part(&mut |part| found = found || part.any(test));
+        found
     }
 
     /// The subqueries directly inside this expression.
@@ -244,7 +259,7 @@ impl Scalar {
         if let Self::Subquery(subquery) = self {
             found.push(subquery);
         }
-        self.parts().into_iter().for_each(|part| part.collect_subqueries(found));
+        self.for_each_part(&mut |part| part.collect_subqueries(found));
     }
 
     /// What the subquery of a [`Logical::Lateral`] adds to each row.
@@ -293,7 +308,7 @@ impl Scalar {
             Self::Subquery(subquery) => out.extend(subquery.plan.free_columns()),
             _ => {}
         }
-        self.parts().iter().for_each(|part| part.collect_columns(out));
+        self.for_each_part(&mut |part| part.collect_columns(out));
     }
 
     pub fn columns(&self) -> Vec<ColId> {

@@ -92,7 +92,7 @@ impl TableStats {
             return self.columns.get(ordinal);
         }
         let name = &table.at(ordinal).name;
-        self.computed.iter().find(|(other, _)| other == name).map(|(_, stats)| stats)
+        self.computed.iter().find(|(other, _)| **other == **name).map(|(_, stats)| stats)
     }
 
     pub fn collect(txn: &Txn, table: &Table) -> Result<Self> {
@@ -138,7 +138,7 @@ impl TableStats {
             ColumnStats { correlation, ..summary }
         });
         let mut columns: Vec<_> = columns.collect();
-        let names = computed.iter().map(|&ordinal| table.at(ordinal).name.clone());
+        let names = computed.iter().map(|&ordinal| table.at(ordinal).name.to_string());
         let computed = names.zip(columns.split_off(table.columns.len())).collect();
         Ok(Self { rows: rows as f64, columns, computed })
     }

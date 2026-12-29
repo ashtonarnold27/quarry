@@ -35,12 +35,12 @@ Index Only Lookup people using people_name: lower(name) = 'name77'  (cost 1.5, a
 id
 77
 plan
-Sorted Aggregate by year(born): count(*)  (cost 12.0, about 42 rows)
-  -> Index Only Scan people using people_year  (cost 9.0, about 500 rows)
+Sorted Aggregate by year(born): count(*)  (cost 12.5, about 42 rows)
+  -> Index Only Scan people using people_year  (cost 9.5, about 500 rows)
 plan
-Limit 2  (cost 1.1, about 2 rows)
-  -> Project name, lower(name)  (cost 34.1, about 500 rows)
-    -> Index Scan people using people_name backwards  (cost 31.6, about 500 rows)
+Limit 2  (cost 1.6, about 2 rows)
+  -> Project name, lower(name)  (cost 34.6, about 500 rows)
+    -> Index Scan people using people_name backwards  (cost 32.1, about 500 rows)
 name
 Name99
 Name98

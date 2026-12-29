@@ -261,7 +261,7 @@ fn alter(
         }
         TableChange::RenameColumn { from, to } => {
             table.column(from)?;
-            if table.columns.iter().any(|c| c.name == to.name) {
+            if table.columns.iter().any(|c| *c.name == to.name) {
                 return Err(err!(Name, "{name} already has a column {to}").at(to.span));
             }
             let swap = |ident: &mut Ident| {

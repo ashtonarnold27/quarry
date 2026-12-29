@@ -653,7 +653,7 @@ impl Runner<'_> {
         let fields = bound
             .outputs
             .iter()
-            .map(|(name, id)| Field { name: name.clone(), ty: columns.get(*id).ty })
+            .map(|(name, id)| Field { name: name.to_string(), ty: columns.get(*id).ty })
             .collect();
         let plan = plan(bound.plan, &outputs, columns, txn, self.planner)?;
         Ok(Planned { plan, outputs, fields, targets: Vec::new() })
@@ -910,7 +910,7 @@ impl Runner<'_> {
         table: &Arc<Table>,
         alias: &Option<Ident>,
         items: &[SelectItem],
-    ) -> Result<Vec<(String, Scalar)>> {
+    ) -> Result<Vec<(Arc<str>, Scalar)>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -920,7 +920,7 @@ impl Runner<'_> {
     fn outcome(
         &self,
         table: &Table,
-        returning: Vec<(String, Scalar)>,
+        returning: Vec<(Arc<str>, Scalar)>,
         rows: &[Row],
         env: &dyn Env,
     ) -> Result<Outcome> {
@@ -936,7 +936,7 @@ impl Runner<'_> {
                 Scalar::Slot(slot) => Some(table.columns[slot].ty),
                 _ => results.iter().find_map(|row| row[i].type_of()),
             };
-            Field { name, ty }
+            Field { name: name.to_string(), ty }
         });
         Ok(Outcome::Rows { fields: fields.collect(), rows: results })
     }

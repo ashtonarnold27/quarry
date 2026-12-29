@@ -1,5 +1,7 @@
 //! What a statement needs and gives, found out without running it.
 
+use std::sync::Arc;
+
 use crate::db::{Connection, Field, Prepared, bind_conflict, insert_targets};
 use crate::error::Result;
 use crate::plan::bind::Binder;
@@ -25,9 +27,9 @@ impl Connection {
         let fields = match prepared.statement() {
             Statement::Query(query) => {
                 let outputs = binder.query(query)?.outputs;
-                let field = |(name, id): (String, _)| {
+                let field = |(name, id): (Arc<str>, _)| {
                     let ty = binder.columns.get(id).ty.or_else(|| binder.columns.wanted(id));
-                    Field { name, ty }
+                    Field { name: name.to_string(), ty }
                 };
                 Some(outputs.into_iter().map(field).collect())
             }
@@ -71,7 +73,7 @@ impl Connection {
 
 /// The columns of a `RETURNING`, whose expressions are over the places of a row.
 fn returned(
-    exprs: Vec<(String, Scalar)>,
+    exprs: Vec<(Arc<str>, Scalar)>,
     table: &crate::catalog::Table,
     columns: &Columns,
 ) -> Option<Vec<Field>> {
@@ -83,7 +85,7 @@ fn returned(
             Scalar::Slot(slot) => Some(table.columns[*slot].ty),
             other => other.ty(columns),
         };
-        Field { name, ty }
+        Field { name: name.to_string(), ty }
     });
     Some(fields.collect())
 }

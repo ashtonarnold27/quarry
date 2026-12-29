@@ -72,10 +72,10 @@ id | title
 EXPLAIN UPDATE books SET price = p.price FROM prices AS p WHERE p.id = books.id;
 ----
 plan
-Project rowid, books.id, books.author_id, books.title, books.year, books.price, p.price AS price  (cost 2.3, about 4 rows)
-  -> Merge Join p.id = books.id  (cost 2.2, about 4 rows)
-    -> Table Scan prices AS p  (cost 1.1, about 4 rows)
-    -> Table Scan books  (cost 1.1, about 5 rows)
+Project rowid, books.id, books.author_id, books.title, books.year, books.price, p.price AS price  (cost 3.3, about 4 rows)
+  -> Merge Join p.id = books.id  (cost 3.2, about 4 rows)
+    -> Table Scan prices AS p  (cost 1.6, about 4 rows)
+    -> Table Scan books  (cost 1.6, about 5 rows)
 
 UPDATE books SET price = 1 FROM books WHERE true;
 ----
@@ -191,8 +191,8 @@ Analyzed 7 tables
 EXPLAIN SELECT id, due FROM tasks WHERE NOT done ORDER BY due LIMIT 3;
 ----
 plan
-Limit 3  (cost 1.7, about 3 rows)
-  -> Index Scan tasks using open_tasks  (cost 61.0, about 250 rows)
+Limit 3  (cost 2.2, about 3 rows)
+  -> Index Scan tasks using open_tasks  (cost 61.5, about 250 rows)
 
 SELECT id, due FROM tasks WHERE NOT done ORDER BY due, id LIMIT 3;
 ----
@@ -204,8 +204,8 @@ id | due
 EXPLAIN SELECT id, due FROM tasks WHERE done ORDER BY due LIMIT 3;
 ----
 plan
-Top N first 3 by due  (cost 131.3, about 3 rows)
-  -> Table Scan tasks  (cost 93.6, about 4756 rows)
+Top N first 3 by due  (cost 131.8, about 3 rows)
+  -> Table Scan tasks  (cost 94.1, about 4756 rows)
      filter: done
 
 EXPLAIN SELECT id FROM tasks WHERE owner = 'u7' AND size > 95;
@@ -217,7 +217,7 @@ Index Lookup tasks using big_tasks: owner = 'u7'  (cost 13.9, about 5 rows)
 EXPLAIN SELECT id FROM tasks WHERE owner = 'u7' AND size > 50;
 ----
 plan
-Table Scan tasks  (cost 106.1, about 49 rows)
+Table Scan tasks  (cost 106.6, about 49 rows)
    filter: owner = 'u7' AND size > 50
 
 ALTER TABLE tasks RENAME COLUMN size TO points; ALTER TABLE tasks RENAME TO chores;
@@ -348,10 +348,10 @@ error: Name error: grouping() needs a GROUP BY
 EXPLAIN SELECT region, product, sum(amount) FROM sales GROUP BY ROLLUP (region, product);
 ----
 plan
-Hash Aggregate by CASE WHEN grouping set IN (0, 1) THEN region ELSE NULL END AS region, CASE WHEN grouping set = 0 THEN product ELSE NULL END AS product, grouping set: sum(amount)  (cost 2.0, about 15 rows)
-  -> Nested Loop  (cost 1.3, about 15 rows)
+Hash Aggregate by CASE WHEN grouping set IN (0, 1) THEN region ELSE NULL END AS region, CASE WHEN grouping set = 0 THEN product ELSE NULL END AS product, grouping set: sum(amount)  (cost 2.5, about 15 rows)
+  -> Nested Loop  (cost 1.8, about 15 rows)
     -> Values 3 rows  (cost 0.0, about 3 rows)
-    -> Table Scan sales  (cost 1.1, about 5 rows)
+    -> Table Scan sales  (cost 1.6, about 5 rows)
 
 SELECT a.name, b.title, b.price FROM (VALUES (1, 'Alan'), (2, 'Grace'), (3, 'Nobody')) AS a (id, name) LEFT JOIN LATERAL (SELECT title, price FROM books WHERE title LIKE a.name || ':%' ORDER BY price DESC LIMIT 1) AS b ON true;
 ----
@@ -379,23 +379,23 @@ south | 1 | 7
 EXPLAIN SELECT s.region, t.* FROM (SELECT DISTINCT region FROM sales) AS s CROSS JOIN LATERAL (SELECT count(*) AS sold FROM sales AS x WHERE x.region = s.region) AS t;
 ----
 plan
-Project sales.region, coalesce(t.sold, 0) AS t.sold  (cost 2.8, about 5 rows)
-  -> Hash Join (Left) sales.region = x.region  (cost 2.8, about 5 rows)
-    -> Hash Distinct by sales.region  (cost 1.3, about 5 rows)
-      -> Table Scan sales  (cost 1.1, about 5 rows)
-    -> Hash Aggregate by x.region: count(*)  (cost 1.3, about 5 rows)
-      -> Table Scan sales AS x  (cost 1.1, about 5 rows)
+Project sales.region, coalesce(t.sold, 0) AS t.sold  (cost 3.8, about 5 rows)
+  -> Hash Join (Left) sales.region = x.region  (cost 3.8, about 5 rows)
+    -> Hash Distinct by sales.region  (cost 1.8, about 5 rows)
+      -> Table Scan sales  (cost 1.6, about 5 rows)
+    -> Hash Aggregate by x.region: count(*)  (cost 1.8, about 5 rows)
+      -> Table Scan sales AS x  (cost 1.6, about 5 rows)
 
 EXPLAIN SELECT c.owner, t.due FROM (SELECT DISTINCT owner FROM chores) AS c JOIN LATERAL (SELECT due FROM chores WHERE owner = c.owner AND NOT done ORDER BY due LIMIT 2) AS t ON t.due > '2024-02-01';
 ----
 plan
-Lateral Join  (cost 1523.3, about 89 rows)
-  -> Hash Distinct by chores.owner  (cost 145.2, about 50 rows)
-    -> Table Scan chores  (cost 81.1, about 5006 rows)
+Lateral Join  (cost 1548.8, about 89 rows)
+  -> Hash Distinct by chores.owner  (cost 145.7, about 50 rows)
+    -> Table Scan chores  (cost 81.6, about 5006 rows)
   for each chores.owner:
-  -> Filter chores.due > DATE '2024-02-01'  (cost 27.5, about 2 rows)
-    -> Limit 2  (cost 27.5, about 2 rows)
-      -> Index Scan chores using open_tasks  (cost 67.4, about 5 rows)
+  -> Filter chores.due > DATE '2024-02-01'  (cost 28.0, about 2 rows)
+    -> Limit 2  (cost 28.0, about 2 rows)
+      -> Index Scan chores using open_tasks  (cost 67.9, about 5 rows)
          filter: chores.owner = chores.owner
 
 SELECT * FROM sales AS s RIGHT JOIN LATERAL (SELECT s.amount + 1 AS more) AS t ON true;

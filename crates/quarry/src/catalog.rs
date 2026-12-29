@@ -25,7 +25,7 @@ use crate::value::{Type, Value};
 
 #[derive(Clone, Debug)]
 pub struct Column {
-    pub name: String,
+    pub name: Arc<str>,
     pub ty: Type,
     pub not_null: bool,
     pub default: Value,
@@ -113,8 +113,8 @@ impl Table {
     }
 
     pub fn column(&self, name: &Ident) -> Result<usize> {
-        self.columns.iter().position(|c| c.name == name.name).ok_or_else(|| {
-            let names: Vec<_> = self.columns.iter().map(|c| c.name.as_str()).collect();
+        self.columns.iter().position(|c| *c.name == name.name).ok_or_else(|| {
+            let names: Vec<_> = self.columns.iter().map(|c| &*c.name).collect();
             let error = err!(Name, "table {} has no column {}", self.name, name.name).at(name.span);
             suggest(error, &name.name, &names)
         })
@@ -151,7 +151,7 @@ impl Table {
             return Err(err!(Syntax, "a table needs a column").at(definition.name.span));
         }
         for column in &definition.columns {
-            if table.columns.iter().any(|c| c.name == column.name.name) {
+            if table.columns.iter().any(|c| *c.name == column.name.name) {
                 let name = &column.name;
                 return Err(err!(Name, "there are two columns named {name}").at(name.span));
             }
@@ -160,7 +160,7 @@ impl Table {
                 None => Value::Null,
             };
             table.columns.push(Column {
-                name: column.name.name.clone(),
+                name: column.name.name.as_str().into(),
                 ty: column.ty,
                 not_null: column.not_null,
                 default,
@@ -288,7 +288,7 @@ impl Table {
     }
 
     pub fn column_names(&self, columns: &[usize]) -> String {
-        let names: Vec<_> = columns.iter().map(|&i| self.at(i).name.as_str()).collect();
+        let names: Vec<_> = columns.iter().map(|&i| &*self.at(i).name).collect();
         names.join(", ")
     }
 
@@ -305,7 +305,7 @@ impl Table {
         match ordinal.checked_sub(COMPUTED) {
             Some(i) => self.computed[i].source.clone(),
             None => {
-                let name = Ident::new(&self.columns[ordinal].name);
+                let name = Ident::new(&*self.columns[ordinal].name);
                 let span = name.span;
                 Expr { kind: ExprKind::Column { table: None, name }, span }
             }
@@ -373,7 +373,7 @@ impl Table {
         }
         let nothing = vec![Value::Null; self.columns.len()];
         let is_strict = expr.eval(&nothing, &NoEnv).is_ok_and(|value| value.is_null());
-        let column = Column { name, ty, not_null: false, default: Value::Null };
+        let column = Column { name: name.into(), ty, not_null: false, default: Value::Null };
         self.computed.push(Computed { column, source: source.clone(), expr, is_strict });
         Ok(COMPUTED + self.computed.len() - 1)
     }

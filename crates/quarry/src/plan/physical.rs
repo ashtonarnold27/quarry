@@ -278,11 +278,10 @@ pub fn plan(
     txn: &Txn,
     options: PlannerOptions,
 ) -> Result<QueryPlan> {
-    let run = |rules: RuleOptions| -> Result<QueryPlan> {
-        let mut columns = columns.clone();
+    let run = |logical, mut columns, rules: RuleOptions| -> Result<QueryPlan> {
         let mut steps = Vec::new();
         let notes = options.record.then_some(&mut steps);
-        let plan = optimize(logical.clone(), outputs, &mut columns, rules, notes);
+        let plan = optimize(logical, outputs, &mut columns, rules, notes);
         let mut planner = Planner::new(columns, txn, options);
         let root = planner.root(&plan)?;
         planner.mark_chosen(&root);
@@ -299,19 +298,20 @@ pub fn plan(
             alternatives: planner.alternatives,
         })
     };
-    let best = run(options.rules)?;
-    // Answering a subquery for all rows at once does not pay if only a few of
-    // them are ever asked about. So try both.
     let has_subquery = {
         let mut found = false;
         logical.visit_tree(&mut |node| node.visit_exprs(&mut |e| found |= e.has_subquery()));
         found
     };
-    if options.rules.decorrelate && has_subquery {
-        let other = run(RuleOptions { decorrelate: false, ..options.rules })?;
-        if other.root.cost < best.root.cost {
-            return Ok(other);
-        }
+    if !options.rules.decorrelate || !has_subquery {
+        return run(logical, columns, options.rules);
+    }
+    // Answering a subquery for all rows at once does not pay if only a few of
+    // them are ever asked about. So try both.
+    let best = run(logical.clone(), columns.clone(), options.rules)?;
+    let other = run(logical, columns, RuleOptions { decorrelate: false, ..options.rules })?;
+    if other.root.cost < best.root.cost {
+        return Ok(other);
     }
     Ok(best)
 }
@@ -437,6 +437,13 @@ struct Path {
     /// At most one row can match.
     single: bool,
     order: Order,
+}
+
+impl Path {
+    /// Looks one row up by the key of its table. Nothing is better than that.
+    fn is_sure(&self) -> bool {
+        self.single && self.access.index.is_none()
+    }
 }
 
 struct Planner<'a> {
@@ -793,10 +800,18 @@ impl<'a> Planner<'a> {
     fn scans(&mut self, relation: &Relation) -> Vec<Plan> {
         let subject = format!("Read {}", relation.alias);
         let mut plans = Vec::new();
+        let mut sure = None;
         for path in self.paths(relation, &[]) {
+            let is_sure = path.is_sure();
             let plan = self.scan(relation, path);
             self.consider(&subject, &plan);
+            if is_sure {
+                sure = Some(plan.clone());
+            }
             plans.push(plan);
+        }
+        if let Some(plan) = sure {
+            return vec![plan];
         }
         prune(plans)
     }
@@ -817,6 +832,11 @@ impl<'a> Planner<'a> {
         if self.options.index_scans {
             if helps(&own_key) {
                 paths.extend(self.path(relation, None, &own_key, &conditions, false));
+                // The others are only of interest to those who watch.
+                let watched = self.options.record && extra.is_empty();
+                if !watched && paths.iter().any(Path::is_sure) {
+                    return paths;
+                }
             }
         } else {
             paths.extend(self.path(relation, None, &[], &conditions, false));
@@ -1053,7 +1073,8 @@ impl<'a> Planner<'a> {
         if access.ranges.is_some() {
             cost += touched(tree.leaves, leaves * times) * RANDOM_PAGE / times;
         } else {
-            cost += leaves * SEQ_PAGE;
+            // The first page is as far away as any other.
+            cost += RANDOM_PAGE + (leaves - 1.0) * SEQ_PAGE;
         }
         if access.index.is_some() && !access.covering {
             // Rows that lie next to each other are found without going down the
@@ -1082,8 +1103,7 @@ impl<'a> Planner<'a> {
         }
         // Expecting nothing at all would make everything after it look free.
         rows = rows.max(self.table_rows(relation.table).min(1.0));
-        let descend = if path.access.ranges.is_some() { RANDOM_PAGE } else { SEQ_PAGE };
-        let startup = descend.min(cost);
+        let startup = RANDOM_PAGE.min(cost);
         make(Op::Scan(path.access), relation.ids(), rows, startup, cost, path.order)
     }
 
@@ -1195,8 +1215,10 @@ impl<'a> Planner<'a> {
             for i in 1..count {
                 let next = graph.sets[i].clone();
                 let mut found = self.found();
-                self.join_sets(&graph, &set, &next, &names, &mut found);
-                set = graph.joined(set.tables | next.tables, found);
+                let tables = set.tables | next.tables;
+                let rows = graph.rows(tables);
+                self.join_sets(&graph, &set, &next, rows, &names, &mut found);
+                set = graph.joined(tables, rows, found);
             }
             set
         } else if count <= MAX_ORDERED {
@@ -1226,6 +1248,7 @@ impl<'a> Planner<'a> {
         let groups = graph.groups();
         for tables in sets {
             let mut found = self.found();
+            let rows = graph.rows(tables);
             // Nothing links whole groups, so only a cross join brings them
             // together.
             let whole = groups.iter().all(|g| g & tables == 0 || g & !tables == 0);
@@ -1239,7 +1262,7 @@ impl<'a> Planner<'a> {
                         && (!need_link || graph.is_linked(left, right))
                         && let (Some(l), Some(r)) = (best.get(&left), best.get(&right))
                     {
-                        self.join_sets(graph, l, r, names, &mut found);
+                        self.join_sets(graph, l, r, rows, names, &mut found);
                     }
                     left = (left - 1) & tables;
                 }
@@ -1248,7 +1271,7 @@ impl<'a> Planner<'a> {
                 }
             }
             if !found.plans.is_empty() {
-                best.insert(tables, graph.joined(tables, found));
+                best.insert(tables, graph.joined(tables, rows, found));
             }
         }
         best
@@ -1271,9 +1294,10 @@ impl<'a> Planner<'a> {
             let right = sets.remove(best.3);
             let left = sets.remove(best.2);
             let mut found = self.found();
-            self.join_sets(graph, &left, &right, names, &mut found);
-            self.join_sets(graph, &right, &left, names, &mut found);
-            sets.push(graph.joined(left.tables | right.tables, found));
+            let rows = best.1;
+            self.join_sets(graph, &left, &right, rows, names, &mut found);
+            self.join_sets(graph, &right, &left, rows, names, &mut found);
+            sets.push(graph.joined(left.tables | right.tables, rows, found));
         }
         sets.remove(0)
     }
@@ -1287,13 +1311,14 @@ impl<'a> Planner<'a> {
         graph: &JoinGraph,
         left: &JoinSet,
         right: &JoinSet,
+        rows: f64,
         names: &[String],
         found: &mut Found,
     ) {
         let tables = left.tables | right.tables;
         let on = graph.between(left.tables, right.tables);
         let before = found.plans.len();
-        self.joins(JoinType::Inner, left, right, &on, graph.rows(tables), found);
+        self.joins(JoinType::Inner, left, right, &on, rows, found);
         if !self.options.record {
             return;
         }
@@ -1440,6 +1465,10 @@ impl<'a> Planner<'a> {
         // the right side come after them.
         let unsorted = Order::default();
         let order = |l: &'l Plan| if kind == JoinType::Full { &unsorted } else { &l.order };
+        // Few plans beat these where they are possible, so they come first.
+        if kind != JoinType::Full {
+            self.index_joins(kind, left, right, on, rows, found);
+        }
         let (rest_each, rest_once) = self.expr_cost(&rest);
         let (all_each, all_once) = self.expr_cost(on);
         for l in &left.plans {
@@ -1465,9 +1494,6 @@ impl<'a> Planner<'a> {
         }
         if kind == JoinType::Inner && !keys.is_empty() && self.options.merge_joins {
             self.merge_joins(left, right, &keys, &rest, rows, found);
-        }
-        if kind != JoinType::Full {
-            self.index_joins(kind, left, right, on, rows, found);
         }
     }
 
@@ -1778,8 +1804,8 @@ struct JoinSet<'g> {
 }
 
 impl<'g> JoinGraph<'g> {
-    fn joined(&self, tables: u64, found: Found) -> JoinSet<'g> {
-        JoinSet { tables, rows: self.rows(tables), plans: prune(found.plans), leaf: None }
+    fn joined(&self, tables: u64, rows: f64, found: Found) -> JoinSet<'g> {
+        JoinSet { tables, rows, plans: prune(found.plans), leaf: None }
     }
 
     /// Rows after joining a set. It depends only on the set, never on the order

@@ -21,14 +21,14 @@ const MAX_COLUMNS: usize = 20_000;
 #[derive(Clone, Debug)]
 pub struct BoundQuery {
     pub plan: Logical,
-    pub outputs: Vec<(String, ColId)>,
+    pub outputs: Vec<(Arc<str>, ColId)>,
 }
 
 /// One table, or something like it, in a `FROM` clause.
 #[derive(Clone, Debug)]
 struct Source {
     alias: String,
-    columns: Vec<(String, ColId)>,
+    columns: Vec<(Arc<str>, ColId)>,
 }
 
 /// The names that an expression can use.
@@ -38,7 +38,7 @@ struct Scope<'a> {
     /// Columns that `USING` merged into one from another table.
     hidden: Vec<ColId>,
     /// Columns that belong to no table, made by `USING` in a full join.
-    merged: Vec<(String, ColId)>,
+    merged: Vec<(Arc<str>, ColId)>,
     /// The query around a subquery.
     outer: Option<&'a Scope<'a>>,
 }
@@ -76,7 +76,7 @@ enum CteKind {
     /// The query being defined, seen from inside itself.
     Working {
         id: u32,
-        columns: Vec<(String, Option<Type>)>,
+        columns: Vec<(Arc<str>, Option<Type>)>,
     },
 }
 
@@ -285,7 +285,7 @@ impl<'a> Binder<'a> {
                 }
             }
         }
-        let names = (1..=width).map(|i| format!("column{i}"));
+        let names = (1..=width).map(|i| Arc::<str>::from(format!("column{i}")));
         let outputs: Vec<_> =
             names.zip(types).map(|(n, ty)| (n.clone(), self.columns.add(n, ty))).collect();
         let columns = outputs.iter().map(|(_, id)| *id).collect();
@@ -313,7 +313,7 @@ impl<'a> Binder<'a> {
             .outputs
             .iter()
             .zip(types)
-            .map(|((name, _), ty)| (name.clone(), self.columns.add(name, ty)))
+            .map(|((name, _), ty)| (name.clone(), self.columns.add(name.clone(), ty)))
             .collect();
         let columns: Vec<_> = outputs.iter().map(|(_, id)| *id).collect();
         let plan = match op {
@@ -342,7 +342,7 @@ impl<'a> Binder<'a> {
     fn convert(
         &mut self,
         plan: Logical,
-        outputs: &[(String, ColId)],
+        outputs: &[(Arc<str>, ColId)],
         types: &[Option<Type>],
     ) -> Result<(Logical, Vec<ColId>)> {
         let ids: Vec<_> = outputs.iter().map(|(_, id)| *id).collect();
@@ -360,7 +360,8 @@ impl<'a> Binder<'a> {
             if let Some(ty) = ty {
                 expr = coerce(expr, *ty, &self.columns)?;
             }
-            let id = if expr == Scalar::Column(*id) { *id } else { self.columns.add(name, *ty) };
+            let id =
+                if expr == Scalar::Column(*id) { *id } else { self.columns.add(name.clone(), *ty) };
             converted.push(id);
             exprs.push((id, expr));
         }
@@ -421,7 +422,7 @@ impl<'a> Binder<'a> {
             if place.is_none() {
                 // A column that is NULL in some sets is not the column itself.
                 let known = if several { &[][..] } else { &own };
-                groups.push((self.column_for(&group, known, &expr.to_string()), group));
+                groups.push((self.column_for(&group, known, expr.to_string()), group));
             }
         }
         calls.place = "HAVING";
@@ -505,7 +506,7 @@ impl<'a> Binder<'a> {
             let id = match exprs.iter().find(|(_, e)| *e == expr) {
                 Some((id, _)) => *id,
                 None => {
-                    let id = self.column_for(&expr, &own, &name);
+                    let id = self.column_for(&expr, &own, name.clone());
                     exprs.push((id, expr));
                     id
                 }
@@ -528,7 +529,7 @@ impl<'a> Binder<'a> {
                     return Err(error.at(item.expr.span));
                 }
                 None => {
-                    let id = self.column_for(&expr, &own, &item.expr.to_string());
+                    let id = self.column_for(&expr, &own, item.expr.to_string());
                     exprs.push((id, expr));
                     id
                 }
@@ -555,7 +556,7 @@ impl<'a> Binder<'a> {
     /// The id for the result of an expression. A plain column of the input keeps
     /// its own. One of an outer query must not, or it would seem to come from
     /// in here.
-    fn column_for(&mut self, expr: &Scalar, own: &[ColId], name: &str) -> ColId {
+    fn column_for(&mut self, expr: &Scalar, own: &[ColId], name: impl Into<Arc<str>>) -> ColId {
         match expr {
             Scalar::Column(id) if own.contains(id) => *id,
             _ => {
@@ -570,9 +571,9 @@ impl<'a> Binder<'a> {
         item: &SelectItem,
         scope: &Scope,
         calls: &mut Calls,
-        items: &mut Vec<(String, Scalar)>,
+        items: &mut Vec<(Arc<str>, Scalar)>,
     ) -> Result<()> {
-        let column = |(name, id): &(String, ColId)| (name.clone(), Scalar::Column(*id));
+        let column = |(name, id): &(Arc<str>, ColId)| (name.clone(), Scalar::Column(*id));
         match item {
             SelectItem::Wildcard(span) => {
                 if scope.sources.is_empty() {
@@ -589,7 +590,8 @@ impl<'a> Binder<'a> {
             }
             SelectItem::Expr { expr, alias } => {
                 let scalar = self.expr(expr, scope, calls)?;
-                let name = alias.as_ref().map_or_else(|| default_name(expr), |a| a.name.clone());
+                let name =
+                    alias.as_ref().map_or_else(|| default_name(expr), |a| a.name.as_str().into());
                 items.push((name, scalar));
             }
         }
@@ -601,12 +603,12 @@ impl<'a> Binder<'a> {
         &mut self,
         expr: &Expr,
         scope: &Scope,
-        items: &[(String, Scalar)],
+        items: &[(Arc<str>, Scalar)],
     ) -> Result<Scalar> {
         let result = self.expr(expr, scope, &mut Calls::none("GROUP BY"));
         if let (Err(error), ExprKind::Column { table: None, name }) = (&result, &expr.kind)
             && error.kind() == ErrorKind::Name
-            && let Some((_, item)) = items.iter().find(|(n, _)| *n == name.name)
+            && let Some((_, item)) = items.iter().find(|(n, _)| **n == name.name)
         {
             return Ok(item.clone());
         }
@@ -731,8 +733,8 @@ impl<'a> Binder<'a> {
                     bound.push(self.coerce_at(scalar, Type::Integer, arg.span)?);
                 }
                 let alias = alias.as_ref().unwrap_or(name);
-                let label = alias.name.clone();
-                let id = self.columns.add(&label, Some(Type::Integer));
+                let label: Arc<str> = alias.name.as_str().into();
+                let id = self.columns.add(label.clone(), Some(Type::Integer));
                 let columns = rename(vec![(label, id)], columns, alias)?;
                 self.name_columns(&columns, &alias.name);
                 let source = Source { alias: alias.name.clone(), columns };
@@ -744,7 +746,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Plans show columns with the name of the subquery that they come from.
-    fn name_columns(&mut self, columns: &[(String, ColId)], table: &str) {
+    fn name_columns(&mut self, columns: &[(Arc<str>, ColId)], table: &str) {
         for (name, id) in columns {
             let info = &mut self.columns.list[*id as usize];
             if info.table.is_none() {
@@ -814,9 +816,9 @@ impl<'a> Binder<'a> {
                         JoinKind::Full => {
                             scope.hidden.extend([*l_id, *r_id]);
                             let ty = unify(l.ty(&self.columns), r.ty(&self.columns))?;
-                            let id = self.columns.add(&name.name, ty);
+                            let id = self.columns.add(&*name.name, ty);
                             merged.push((id, Scalar::Call(Function::Coalesce, vec![l, r])));
-                            scope.merged.push((name.name.clone(), id));
+                            scope.merged.push((name.name.as_str().into(), id));
                         }
                     }
                 }
@@ -882,11 +884,12 @@ impl<'a> Binder<'a> {
         with_rowid: bool,
     ) -> (BoundQuery, Option<ColId>) {
         let instance = self.columns.new_instance();
-        let mut outputs = Vec::new();
+        let label: Arc<str> = alias.into();
+        let mut outputs = Vec::with_capacity(table.columns.len());
         for (ordinal, column) in table.columns.iter().enumerate() {
             let id = self.columns.push(ColumnInfo {
                 name: column.name.clone(),
-                table: Some(alias.into()),
+                table: Some(label.clone()),
                 ty: Some(column.ty),
                 origin: Some(Origin { table: table.clone(), ordinal, instance }),
             });
@@ -899,7 +902,7 @@ impl<'a> Binder<'a> {
             let column = table.at(ordinal);
             let id = self.columns.push(ColumnInfo {
                 name: column.name.clone(),
-                table: Some(alias.into()),
+                table: Some(label.clone()),
                 ty: Some(column.ty),
                 origin: Some(Origin { table: table.clone(), ordinal, instance }),
             });
@@ -991,7 +994,7 @@ impl<'a> Binder<'a> {
         let step = self.convert(step.plan, &step.outputs, &types)?;
         let outputs: Vec<_> = columns
             .into_iter()
-            .map(|(name, ty)| (name.clone(), self.columns.add(name, ty)))
+            .map(|(name, ty)| (name.clone(), self.columns.add(name.clone(), ty)))
             .collect();
         let base_ids = base.outputs.iter().map(|(_, id)| *id).collect();
         let plan = Logical::Recursive {
@@ -1090,7 +1093,7 @@ impl<'a> Binder<'a> {
         };
         let outputs: Vec<_> = names
             .iter()
-            .map(|(name, ty)| (name.to_string(), self.columns.add(*name, Some(*ty))))
+            .map(|(name, ty)| (Arc::from(*name), self.columns.add(*name, Some(*ty))))
             .collect();
         let columns = outputs.iter().map(|(_, id)| *id).collect();
         let rows = rows.into_iter().map(|r| r.into_iter().map(Scalar::Const).collect()).collect();
@@ -1155,7 +1158,7 @@ impl<'a> Binder<'a> {
             let scalar = self.expr(expr, &scope, &mut Calls::none("SET"))?;
             let ty = table.columns[column].ty;
             let scalar = self.assign(scalar, ty, &name.name, expr.span)?;
-            exprs.push((self.columns.add(&name.name, Some(ty)), scalar));
+            exprs.push((self.columns.add(&*name.name, Some(ty)), scalar));
         }
         let named = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
         let outputs = named.collect();
@@ -1198,7 +1201,7 @@ impl<'a> Binder<'a> {
             let column = &table.columns[column];
             let expr =
                 self.assign(Scalar::Column(*id), column.ty, &column.name, Span::default())?;
-            exprs.push((self.columns.add(&column.name, Some(column.ty)), expr));
+            exprs.push((self.columns.add(column.name.clone(), Some(column.ty)), expr));
         }
         let outputs = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
         let outputs = outputs.collect();
@@ -1263,7 +1266,7 @@ impl<'a> Binder<'a> {
         table: &Arc<Table>,
         alias: Option<&Ident>,
         items: &[SelectItem],
-    ) -> Result<Vec<(String, Scalar)>> {
+    ) -> Result<Vec<(Arc<str>, Scalar)>> {
         let alias = alias.map_or(table.name.as_str(), |a| &a.name);
         let (bound, _) = self.scan(table, alias, false);
         let ids: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
@@ -1989,21 +1992,21 @@ fn ordinal(expr: &Expr, count: usize, clause: &str) -> Result<Option<usize>> {
     Ok(Some(n as usize - 1))
 }
 
-fn default_name(expr: &Expr) -> String {
+fn default_name(expr: &Expr) -> Arc<str> {
     match &expr.kind {
-        ExprKind::Column { name, .. } => name.name.clone(),
-        ExprKind::Call(call) => call.name.name.clone(),
+        ExprKind::Column { name, .. } => name.name.as_str().into(),
+        ExprKind::Call(call) => call.name.name.as_str().into(),
         ExprKind::Case { .. } => "case".into(),
         ExprKind::Cast { expr, .. } => default_name(expr),
-        _ => expr.to_string(),
+        _ => expr.to_string().into(),
     }
 }
 
 fn rename(
-    outputs: Vec<(String, ColId)>,
+    outputs: Vec<(Arc<str>, ColId)>,
     names: &[Ident],
     table: &Ident,
-) -> Result<Vec<(String, ColId)>> {
+) -> Result<Vec<(Arc<str>, ColId)>> {
     if names.is_empty() {
         return Ok(outputs);
     }
@@ -2011,7 +2014,11 @@ fn rename(
         let (given, wanted) = (names.len(), outputs.len());
         return Err(err!(Name, "{table} has {wanted} columns, but {given} names").at(table.span));
     }
-    Ok(outputs.into_iter().zip(names).map(|((_, id), name)| (name.name.clone(), id)).collect())
+    Ok(outputs
+        .into_iter()
+        .zip(names)
+        .map(|((_, id), name)| (name.name.as_str().into(), id))
+        .collect())
 }
 
 fn one_column(bound: BoundQuery, query: &Query) -> Result<(Logical, ColId)> {
@@ -2044,9 +2051,9 @@ fn lookup(scope: &Scope, table: Option<&Ident>, name: &Ident) -> Result<ColId> {
     while let Some(scope) = level {
         if let Some(table) = table {
             if let Some(source) = scope.sources.iter().find(|s| s.alias == table.name) {
-                let found = source.columns.iter().find(|(n, _)| *n == name.name);
+                let found = source.columns.iter().find(|(n, _)| **n == name.name);
                 return found.map(|(_, id)| *id).ok_or_else(|| {
-                    let names: Vec<_> = source.columns.iter().map(|(n, _)| n.as_str()).collect();
+                    let names: Vec<_> = source.columns.iter().map(|(n, _)| &**n).collect();
                     let error = err!(Name, "{table} has no column {name}").at(name.span);
                     suggest(error, &name.name, &names)
                 });
@@ -2056,13 +2063,13 @@ fn lookup(scope: &Scope, table: Option<&Ident>, name: &Ident) -> Result<ColId> {
                 let shown = scope.sources.iter().flat_map(|s| &s.columns);
                 shown.filter(|(_, id)| !scope.hidden.contains(id)).chain(&scope.merged)
             };
-            let mut found = columns().filter(|(n, _)| *n == name.name).map(|(_, id)| *id);
+            let mut found = columns().filter(|(n, _)| **n == name.name).map(|(_, id)| *id);
             if let Some(first) = found.next() {
                 if found.any(|id| id != first) {
                     let owners = scope
                         .sources
                         .iter()
-                        .filter(|s| s.columns.iter().any(|(n, _)| *n == name.name));
+                        .filter(|s| s.columns.iter().any(|(n, _)| **n == name.name));
                     let choices: Vec<_> = owners.map(|s| format!("{}.{name}", s.alias)).collect();
                     let error = err!(Name, "column {name} is ambiguous").at(name.span);
                     return Err(error.hint(format!("write {}", choices.join(" or "))));
@@ -2075,16 +2082,15 @@ fn lookup(scope: &Scope, table: Option<&Ident>, name: &Ident) -> Result<ColId> {
     if let Some(table) = table {
         return Err(no_source(table, scope));
     }
-    let names: Vec<_> =
-        scope.sources.iter().flat_map(|s| &s.columns).map(|(n, _)| n.as_str()).collect();
+    let names: Vec<_> = scope.sources.iter().flat_map(|s| &s.columns).map(|(n, _)| &**n).collect();
     let error = err!(Name, "there is no column {name}").at(name.span);
     Err(suggest(error, &name.name, &names))
 }
 
 /// The selected column that an `ORDER BY` key names, if it does.
-fn selected_item(key: &Expr, items: &[(String, Scalar)]) -> Result<Option<usize>> {
+fn selected_item(key: &Expr, items: &[(Arc<str>, Scalar)]) -> Result<Option<usize>> {
     if let ExprKind::Column { table: None, name } = &key.kind {
-        return Ok(items.iter().position(|(n, _)| *n == name.name));
+        return Ok(items.iter().position(|(n, _)| **n == name.name));
     }
     ordinal(key, items.len(), "ORDER BY")
 }
@@ -2133,7 +2139,7 @@ fn shared_names(left: &Scope, right: &Scope) -> Vec<Ident> {
     let names = |scope: &Scope| -> Vec<String> {
         let all = scope.sources.iter().flat_map(|s| &s.columns);
         let shown = all.filter(|(_, id)| !scope.hidden.contains(id)).chain(&scope.merged);
-        shown.map(|(name, _)| name.clone()).collect()
+        shown.map(|(name, _)| name.to_string()).collect()
     };
     let right = names(right);
     let mut shared: Vec<Ident> = Vec::new();

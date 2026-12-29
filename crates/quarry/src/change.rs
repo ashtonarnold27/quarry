@@ -431,7 +431,7 @@ pub fn parent_columns(parent: &Table, key: &ForeignKey) -> Result<Vec<usize>> {
     if key.parent_columns.is_empty() {
         return Ok(parent.primary_key.clone());
     }
-    let place = |name: &String| parent.columns.iter().position(|c| c.name == *name);
+    let place = |name: &String| parent.columns.iter().position(|c| *c.name == *name);
     let found: Option<Vec<_>> = key.parent_columns.iter().map(place).collect();
     found.ok_or_else(|| err!(Name, "table {} lacks a column of the foreign key", parent.name))
 }

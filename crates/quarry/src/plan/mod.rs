@@ -45,9 +45,9 @@ pub struct Origin {
 
 #[derive(Clone, Debug)]
 pub struct ColumnInfo {
-    pub name: String,
+    pub name: Arc<str>,
     /// The name or alias of the table it came from.
-    pub table: Option<String>,
+    pub table: Option<Arc<str>>,
     /// None if it can only be `NULL`.
     pub ty: Option<Type>,
     pub origin: Option<Origin>,
@@ -69,7 +69,7 @@ pub struct Columns {
 }
 
 impl Columns {
-    pub fn add(&mut self, name: impl Into<String>, ty: Option<Type>) -> ColId {
+    pub fn add(&mut self, name: impl Into<Arc<str>>, ty: Option<Type>) -> ColId {
         self.push(ColumnInfo { name: name.into(), table: None, ty, origin: None })
     }
 
@@ -136,7 +136,7 @@ impl Columns {
             Some(table) if self.instances > 1 => {
                 format!("{table}.{}", info.name)
             }
-            _ => info.name.clone(),
+            _ => info.name.to_string(),
         }
     }
 
