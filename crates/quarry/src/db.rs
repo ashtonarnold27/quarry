@@ -1,11 +1,13 @@
 //! Databases, connections and transactions.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::again::{serves_all, shape};
 use crate::catalog::{self, Catalog, Table};
 use crate::change::{Changes, Updated, check_table};
 use crate::error::{Error, ErrorKind, Result, err, fail};
@@ -21,7 +23,7 @@ use crate::plan::suggest::{Suggestion, suggest};
 use crate::plan::{ColId, Logical, Scalar};
 use crate::schema;
 use crate::sql::ast::*;
-use crate::sql::parse;
+use crate::sql::{parse, parse_one};
 use crate::storage::btree::BTree;
 use crate::storage::file::{DiskFile, MemoryFile, Storage};
 use crate::storage::page::PAGE_SIZE;
@@ -93,6 +95,7 @@ impl Database {
             interrupt: Arc::default(),
             now: system_time,
             seed: 0,
+            recent: HashMap::new(),
         }
     }
 
@@ -284,6 +287,8 @@ pub struct Connection {
     /// bring its own.
     pub now: fn() -> i64,
     seed: u64,
+    /// The statements that came last, by their text without some values.
+    recent: HashMap<String, Recent>,
 }
 
 fn system_time() -> i64 {
@@ -349,6 +354,11 @@ impl Connection {
 
     /// Runs statements with values for `$1`, `$2` and so on.
     pub fn execute_with(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Outcome>> {
+        if params.is_empty()
+            && let Some(outcome) = self.run_again(sql)?
+        {
+            return Ok(vec![outcome]);
+        }
         let mut outcomes = Vec::new();
         for (statement, _) in parse(sql)? {
             outcomes.push(self.run(&statement, params, Watch::default())?.0);
@@ -401,25 +411,45 @@ impl Connection {
             return Ok(self.run(statement, params, Watch::default())?.0);
         }
         self.in_session(params, Watch::default(), |runner, session| {
-            let done = match statement {
-                Statement::Update(update) => session.atomically(|s| {
-                    let plan = Known::plan(known, statement, s, runner);
-                    runner.update(s, update, plan)
-                }),
-                Statement::Delete(delete) => session.atomically(|s| {
-                    let plan = Known::plan(known, statement, s, runner);
-                    runner.delete(s, delete, plan)
-                }),
-                _ => match Known::plan(known, statement, session, runner) {
-                    Some(plan) => {
-                        let (rows, _) = runner.execute(&session.txn, plan)?;
-                        return Ok(Outcome::Rows { fields: plan.fields.clone(), rows });
-                    }
-                    None => runner.run(session, statement),
-                },
-            };
-            Ok(done?.0)
+            runner.run_known(session, statement, known)
         })
+    }
+
+    /// Runs a statement with the plan of an earlier one that was the same but
+    /// for the values in its conditions, if there is one and it will do.
+    ///
+    /// It gives nothing if the statement has to be read and planned, as it does
+    /// for one that is not a query, an `UPDATE` or a `DELETE`.
+    pub fn run_again(&mut self, sql: &str) -> Result<Option<Outcome>> {
+        let Some((mut key, values)) = shape(sql) else { return Ok(None) };
+        let length = key.len();
+        key.push('\0');
+        key.extend(values.iter().map(|v| if matches!(v, Value::Text(_)) { 't' } else { 'i' }));
+        let Some(mut entry) = self.recent.remove(&key) else {
+            // Most statements never come back, so this is all that is done for
+            // one that is new.
+            if self.recent.len() >= MOST_RECENT {
+                self.recent.clear();
+            }
+            self.recent.insert(key, Recent::default());
+            return Ok(None);
+        };
+        let used = self.session.as_ref().map(|session| session.used);
+        let result = self.in_session(&values, Watch::default(), |runner, session| {
+            if !entry.known.as_ref().is_some_and(|known| known.fits(session, runner)) {
+                entry = Recent::judge(&key[..length], sql, session, runner);
+            }
+            match &entry.statement {
+                Some(statement) => runner.run_known(session, statement, &mut entry.known).map(Some),
+                None => Ok(None),
+            }
+        });
+        self.recent.insert(key, entry);
+        if let (Ok(None), Some(session), Some(used)) = (&result, &mut self.session, used) {
+            // Nothing has run yet after all.
+            session.used = used;
+        }
+        result
     }
 
     /// Runs something in the open transaction, or in one of its own.
@@ -553,6 +583,36 @@ struct Known {
     plan: Option<Planned>,
 }
 
+/// How many statements a connection remembers.
+const MOST_RECENT: usize = 100;
+
+/// A statement that came before, with parameters for some of its values.
+#[derive(Default)]
+struct Recent {
+    /// None if it is better planned each time.
+    statement: Option<Statement>,
+    known: Option<Known>,
+}
+
+impl Recent {
+    /// Decides whether one plan will do for all values.
+    fn judge(general: &str, sql: &str, session: &Session, runner: &Runner) -> Self {
+        let (Ok(general), Ok(exact)) = (parse_one(general), parse_one(sql)) else {
+            return Self::default();
+        };
+        let known = Known::new(&general, session, runner);
+        let binder = runner.binder(&session.catalog);
+        let exact = runner.plan_statement(&session.txn, &exact, binder);
+        let will_do = known.plan.as_ref().zip(exact.ok()).is_some_and(|(general, exact)| {
+            let costs = |planned: &Planned| planned.plan.root.cost;
+            general.fields == exact.fields
+                && costs(general) <= costs(&exact) * 1.2 + 1.0
+                && serves_all(&general.plan)
+        });
+        Self { statement: will_do.then_some(general), known: Some(known) }
+    }
+}
+
 /// A query that is ready to run.
 struct Planned {
     plan: QueryPlan,
@@ -617,6 +677,33 @@ impl<'a> Runner<'a> {
         let mut binder = Binder::new(catalog, self.params);
         binder.row = self.row;
         binder
+    }
+
+    /// Runs a statement that may have been planned before.
+    fn run_known(
+        &self,
+        session: &mut Session,
+        statement: &Statement,
+        known: &mut Option<Known>,
+    ) -> Result<Outcome> {
+        let done = match statement {
+            Statement::Update(update) => session.atomically(|s| {
+                let plan = Known::plan(known, statement, s, self);
+                self.update(s, update, plan)
+            }),
+            Statement::Delete(delete) => session.atomically(|s| {
+                let plan = Known::plan(known, statement, s, self);
+                self.delete(s, delete, plan)
+            }),
+            _ => match Known::plan(known, statement, session, self) {
+                Some(plan) => {
+                    let (rows, _) = self.execute(&session.txn, plan)?;
+                    return Ok(Outcome::Rows { fields: plan.fields.clone(), rows });
+                }
+                None => self.run(session, statement),
+            },
+        };
+        Ok(done?.0)
     }
 
     fn run(

@@ -14,6 +14,7 @@
 //! # Ok::<(), quarry::Error>(())
 //! ```
 
+mod again;
 pub mod catalog;
 mod change;
 pub mod codec;

@@ -159,6 +159,23 @@ impl Session {
             Some(Courtesy::Instead(other)) => other,
             None => sql,
         };
+        match self.connection.run_again(sql) {
+            Ok(Some(outcome)) => {
+                let word = sql.trim_ascii_start()[..6].to_uppercase();
+                let count = match outcome {
+                    Outcome::Rows { fields, rows } => {
+                        self.write_rows(&fields, &rows, output)?;
+                        rows.len() as u64
+                    }
+                    Outcome::Changed(count) => count,
+                    Outcome::Done(_) => 0,
+                };
+                self.complete(&format!("{word} {count}"));
+                return Ok(Ok(()));
+            }
+            Ok(None) => {}
+            Err(error) => return Ok(Err(error)),
+        }
         let statements = match parse(sql) {
             Ok(statements) => statements,
             Err(error) => return Ok(Err(error)),
@@ -176,13 +193,7 @@ impl Session {
         for (statement, _) in &statements {
             match self.run(statement, &[]) {
                 Ok(Outcome::Rows { fields, rows }) => {
-                    self.describe_rows(&fields, &[]);
-                    for row in &rows {
-                        self.write_row(row, &fields, &[]);
-                        if self.out.0.len() >= ENOUGH {
-                            self.send(output)?;
-                        }
-                    }
+                    self.write_rows(&fields, &rows, output)?;
                     self.complete(&tag(statement, rows.len() as u64));
                 }
                 Ok(Outcome::Changed(count)) => self.complete(&tag(statement, count)),
@@ -200,6 +211,22 @@ impl Session {
             return Ok(self.run(&Statement::Commit, &[]).map(drop));
         }
         Ok(Ok(()))
+    }
+
+    fn write_rows(
+        &mut self,
+        fields: &[Field],
+        rows: &[Row],
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        self.describe_rows(fields, &[]);
+        for row in rows {
+            self.write_row(row, fields, &[]);
+            if self.out.0.len() >= ENOUGH {
+                self.send(output)?;
+            }
+        }
+        Ok(())
     }
 
     fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Outcome> {
