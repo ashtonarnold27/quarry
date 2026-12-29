@@ -1,0 +1,9 @@
+/target
+node_modules
+dist
+pkg
+test-results
+playwright-report
+*.quarry
+*.quarry-wal
+.DS_Store
