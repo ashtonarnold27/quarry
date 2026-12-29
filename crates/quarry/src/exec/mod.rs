@@ -11,6 +11,7 @@ pub mod eval;
 pub mod func;
 mod join;
 mod keys;
+pub mod memory;
 mod relational;
 mod window;
 
@@ -23,6 +24,7 @@ use crate::storage::txn::Txn;
 use crate::util::{FastMap, FastSet, Rng};
 use crate::value::{Row, Value};
 use eval::Env;
+use memory::{Held, Meter};
 
 pub type BoxedOperator = Box<dyn Operator>;
 
@@ -64,12 +66,14 @@ pub struct RunOptions<'a> {
     pub trace: usize,
     /// Rows to look at before giving up. It stops queries that run away.
     pub max_steps: u64,
+    /// Bytes that all operators together may hold.
+    pub max_memory: u64,
     pub seed: u64,
 }
 
 impl Default for RunOptions<'_> {
     fn default() -> Self {
-        Self { clock: None, trace: 0, max_steps: u64::MAX, seed: 0 }
+        Self { clock: None, trace: 0, max_steps: u64::MAX, max_memory: u64::MAX, seed: 0 }
     }
 }
 
@@ -78,6 +82,9 @@ pub struct Ctx<'a> {
     pub txn: &'a Txn,
     options: RunOptions<'a>,
     steps: Cell<u64>,
+    meter: Meter,
+    /// What the cached answers of all subqueries hold.
+    answers: RefCell<Held>,
     rng: RefCell<Rng>,
     /// Values from outer queries, innermost last.
     params: RefCell<Vec<Rc<[Value]>>>,
@@ -122,6 +129,8 @@ impl<'a> Ctx<'a> {
             txn,
             options,
             steps: Cell::new(0),
+            meter: Meter::default(),
+            answers: RefCell::default(),
             rng: RefCell::new(Rng::new(options.seed)),
             params: RefCell::default(),
             subplans: Vec::new(),
@@ -166,6 +175,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn forget_answers(&self) {
+        self.answers.borrow_mut().release();
         for state in &self.subplans {
             // One that is running now belongs to an outer query, whose answers
             // do not depend on this round.
@@ -192,6 +202,7 @@ impl<'a> Ctx<'a> {
         let answer = result?;
         if state.cache.len() >= MAX_CACHED_ANSWERS {
             state.cache.clear();
+            self.answers.borrow_mut().release();
         }
         state.cache.insert(params, answer.clone());
         Ok(answer)
@@ -212,6 +223,7 @@ impl<'a> Ctx<'a> {
                 if value.is_null() {
                     null = true;
                 } else {
+                    self.answers.borrow_mut().row(self, std::slice::from_ref(&value))?;
                     values.insert(value);
                 }
             }

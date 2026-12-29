@@ -567,7 +567,7 @@ impl<'a> Binder<'a> {
                 Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
             }
             TableRef::Derived { query, alias, columns } => {
-                let bound = self.bind_query(query, None)?;
+                let bound = self.bind_query(query, outer)?;
                 let columns = rename(bound.outputs, columns, alias)?;
                 self.name_columns(&columns, &alias.name);
                 let source = Source { alias: alias.name.clone(), columns };

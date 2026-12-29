@@ -9,6 +9,7 @@ use super::access::{Reader, Scan};
 use super::aggregate::{HashAggregate, SortedAggregate};
 use super::join::{HashJoin, IndexJoin, MergeJoin, NestedLoop};
 use super::keys::SortBy;
+use super::memory::Held;
 use super::relational::*;
 use super::window::{Call, Window};
 use super::{BoxedOperator, Ctx, Event, OpStats, Probe, RunOptions, SubPlanKind, SubPlanState};
@@ -23,6 +24,7 @@ pub struct Execution<'a> {
     ctx: Ctx<'a>,
     root: BoxedOperator,
     slots: Vec<usize>,
+    result: Held,
 }
 
 /// Everything that was measured, by the number of the operator. Numbers count
@@ -52,12 +54,17 @@ impl<'a> Execution<'a> {
         let mut ctx = Ctx::new(txn, options, next);
         ctx.subplans = builder.states.into_iter().map(RefCell::new).collect();
         txn.watch(options.trace > 0);
-        Self { ctx, root, slots }
+        Self { ctx, root, slots, result: Held::default() }
     }
 
     pub fn next_row(&mut self) -> Result<Option<Row>> {
         let row = self.root.next(&self.ctx)?;
         Ok(row.map(|row| self.slots.iter().map(|&slot| row[slot].clone()).collect()))
+    }
+
+    /// Counts a row of the result that the caller keeps.
+    pub fn hold(&mut self, row: &[Value]) -> Result<()> {
+        self.result.row(&self.ctx, row)
     }
 
     pub fn finish(self) -> Measured {
@@ -144,6 +151,7 @@ impl Builder<'_> {
                     next_right: None,
                     current_left: None,
                     group: Vec::new(),
+                    held: Held::default(),
                     group_key: Value::Null,
                     at: 0,
                 })
@@ -171,6 +179,7 @@ impl Builder<'_> {
                     left: self.build(left, number),
                     right: self.build(right, number),
                     rows: None,
+                    held: Held::default(),
                     matched_right: Vec::new(),
                     current: None,
                     at: 0,
@@ -182,6 +191,7 @@ impl Builder<'_> {
                 input: self.build(input, number),
                 limit: *limit,
                 sorted: None,
+                held: Held::default(),
             }),
             Op::Limit { input, limit, offset } => Box::new(Limit {
                 input: self.build(input, number),
@@ -194,6 +204,7 @@ impl Builder<'_> {
                 aggregates: self.aggregates(aggregates, &input.columns),
                 input: self.build(input, number),
                 built: None,
+                held: Held::default(),
                 at: 0,
             }),
             Op::SortedAggregate { input, groups, aggregates } => Box::new(SortedAggregate {
@@ -201,6 +212,7 @@ impl Builder<'_> {
                 aggregates: self.aggregates(aggregates, &input.columns),
                 input: self.build(input, number),
                 current: None,
+                held: Held::default(),
                 done: false,
             }),
             Op::Window { input, calls } => {
@@ -220,7 +232,12 @@ impl Builder<'_> {
                         frame: call.frame,
                     });
                 }
-                Box::new(Window { input: self.build(input, number), calls: built, rows: None })
+                Box::new(Window {
+                    input: self.build(input, number),
+                    calls: built,
+                    rows: None,
+                    held: Held::default(),
+                })
             }
             Op::Union { inputs } => {
                 let inputs = inputs.iter().map(|input| self.arranged(input, number)).collect();
@@ -232,6 +249,7 @@ impl Builder<'_> {
                 except: *op == crate::sql::ast::SetOp::Except,
                 all: *all,
                 counts: None,
+                held: Held::default(),
             }),
             Op::Recursive { id, base, step, all } => Box::new(Recursive {
                 id: *id,
@@ -241,6 +259,7 @@ impl Builder<'_> {
                 all: *all,
                 in_step: false,
                 fresh: Vec::new(),
+                held: Default::default(),
             }),
             Op::Working { id, .. } => Box::new(Working { id: *id, rows: None, at: 0 }),
         };

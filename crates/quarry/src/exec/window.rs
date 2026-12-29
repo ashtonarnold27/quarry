@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use super::aggregate::Accumulator;
 use super::keys::{SortBy, sort_bytes};
+use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, fail};
 use crate::plan::{AggregateFunction, Scalar, WindowFunction};
@@ -22,6 +23,7 @@ pub struct Window {
     pub input: BoxedOperator,
     pub calls: Vec<Call>,
     pub rows: Option<std::vec::IntoIter<Row>>,
+    pub held: Held,
 }
 
 impl Operator for Window {
@@ -29,6 +31,8 @@ impl Operator for Window {
         if self.rows.is_none() {
             let mut rows = Vec::new();
             while let Some(row) = self.input.next(ctx)? {
+                // Each function also needs a place and a result for the row.
+                self.held.bytes(ctx, size(&row) + 100 * self.calls.len() as u64)?;
                 rows.push(row);
             }
             for call in &self.calls {
@@ -45,6 +49,7 @@ impl Operator for Window {
     fn reset(&mut self) {
         self.input.reset();
         self.rows = None;
+        self.held.release();
     }
 }
 

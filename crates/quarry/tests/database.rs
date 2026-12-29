@@ -218,3 +218,35 @@ fn a_file_keeps_everything() {
     assert_eq!(kind(Database::open(&path).map(drop)), ErrorKind::Corrupt);
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn a_greedy_query_ends_with_an_error() {
+    let database = bank();
+    let mut connection = database.connect();
+    connection.max_memory = 1 << 20;
+    let many = "generate_series(1, 200000) AS a (n)";
+    for sql in [
+        &format!("SELECT * FROM {many}"),
+        &format!("SELECT count(*) FROM (SELECT DISTINCT n FROM {many}) AS d"),
+        &format!("SELECT n FROM {many} ORDER BY -n LIMIT 1 OFFSET 199000"),
+        &format!("SELECT count(DISTINCT n) FROM {many}"),
+        &format!("SELECT length(string_agg('x', '')) FROM {many}"),
+        &format!(
+            "SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY n) AS r FROM {many}) AS w"
+        ),
+        &format!("SELECT count(*) FROM {many} JOIN (SELECT n AS m FROM {many}) AS b ON m = n"),
+        &format!("SELECT count(*) FROM accounts WHERE balance NOT IN (SELECT n + 200 FROM {many})"),
+        &format!(
+            "SELECT count(*) FROM (SELECT n FROM {many} INTERSECT SELECT n + 1 FROM {many}) AS i"
+        ),
+        "WITH RECURSIVE r (s) AS (SELECT 'ab' UNION ALL SELECT s || s FROM r) SELECT count(*) FROM r",
+    ] {
+        let kind = connection.query(sql).expect_err(sql).kind();
+        assert!(matches!(kind, ErrorKind::Interrupted | ErrorKind::Runtime), "{sql}: {kind:?}");
+    }
+    // Memory comes back when a part of the query starts again.
+    let sql = "SELECT count(*) FROM generate_series(1, 300) AS a (n)
+               WHERE n >= (SELECT max(m) FROM (SELECT DISTINCT m FROM generate_series(1, 300) AS s (m) WHERE m + n > n) AS d)";
+    connection.planner.rules.decorrelate = false;
+    assert_eq!(number(&mut connection, sql), 1);
+}

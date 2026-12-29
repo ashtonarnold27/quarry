@@ -135,7 +135,7 @@ pub fn find(name: &str) -> Option<&'static Signature> {
     FUNCTIONS.iter().find(|s| s.name == name)
 }
 
-const MAX_TEXT: usize = 1 << 20;
+pub const MAX_TEXT: usize = 1 << 20;
 
 fn number(value: f64) -> Result<Value> {
     if value.is_finite() {

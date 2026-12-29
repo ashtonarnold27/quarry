@@ -309,10 +309,24 @@ impl Generator {
         (format!("{table} AS {alias}"), scope)
     }
 
+    /// A subquery in `FROM` that uses columns of the outer query.
+    fn filtered_source(&mut self, outer: &Scope) -> (String, Scope) {
+        let (table, own) = self.source(0);
+        let alias = own[0].0.split('.').next().expect("it is qualified").to_owned();
+        let mut scope = outer.clone();
+        scope.extend(own.clone());
+        let condition = self.condition(&scope, 0);
+        (format!("(SELECT * FROM {table} WHERE {condition}) AS {alias}"), own)
+    }
+
     /// Tables with joins. The scope begins with the outer one.
     fn from(&mut self, outer: &Scope, most: usize) -> (String, Scope) {
         let depth = most.saturating_sub(1);
-        let (mut from, own) = self.source(depth);
+        let (mut from, own) = if !outer.is_empty() && self.chance(25) {
+            self.filtered_source(outer)
+        } else {
+            self.source(depth)
+        };
         let mut scope = outer.clone();
         scope.extend(own.clone());
         let mut inside = own;

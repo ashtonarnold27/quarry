@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::access::{Reader, passes};
 use super::keys::{KeyTable, eval_into};
+use super::memory::Held;
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::Result;
 use crate::plan::{JoinType, Scalar};
@@ -55,6 +56,7 @@ pub struct Built {
     /// The next row with the same key.
     next: Vec<u32>,
     matched: Vec<bool>,
+    held: Held,
 }
 
 /// A left row, and the right row to compare with next.
@@ -74,6 +76,7 @@ impl HashJoin {
             rows: Vec::new(),
             next: Vec::new(),
             matched: Vec::new(),
+            held: Held::default(),
         };
         while let Some(row) = self.right.next(ctx)? {
             eval_into(&mut self.scratch, &self.right_keys, &row, ctx)?;
@@ -86,12 +89,14 @@ impl HashJoin {
             } else {
                 let (key, new) = built.table.insert(&mut self.scratch);
                 if new {
+                    built.held.row(ctx, built.table.key(key))?;
                     built.ends.push((at, at));
                 } else {
                     let last = std::mem::replace(&mut built.ends[key].1, at);
                     built.next[last as usize] = at;
                 }
             }
+            built.held.row(ctx, &row)?;
             built.rows.push(row);
             built.next.push(NONE);
         }
@@ -184,6 +189,7 @@ pub struct MergeJoin {
     /// needs all of them.
     pub group: Vec<Row>,
     pub group_key: Value,
+    pub held: Held,
     pub at: usize,
 }
 
@@ -222,6 +228,7 @@ impl Operator for MergeJoin {
                 }
                 // Let the right side catch up, then collect its next group.
                 self.group.clear();
+                self.held.release();
                 let key = key.clone();
                 while self.next_right.as_ref().is_some_and(|(k, _)| k.is_null() || *k < key) {
                     self.read_right(ctx)?;
@@ -230,6 +237,7 @@ impl Operator for MergeJoin {
                 self.group_key = group_key.clone();
                 while self.next_right.as_ref().is_some_and(|(k, _)| *k == self.group_key) {
                     let (_, row) = self.read_right(ctx)?.expect("just seen");
+                    self.held.row(ctx, &row)?;
                     self.group.push(row);
                 }
                 self.at = 0;
@@ -255,6 +263,7 @@ impl Operator for MergeJoin {
         self.next_right = None;
         self.current_left = None;
         self.group.clear();
+        self.held.release();
         self.at = 0;
     }
 }
@@ -317,6 +326,7 @@ pub struct NestedLoop {
     pub right_width: usize,
     /// The right side, read once and then kept.
     pub rows: Option<Rc<Vec<Row>>>,
+    pub held: Held,
     pub matched_right: Vec<bool>,
     pub current: Option<(Row, bool)>,
     pub at: usize,
@@ -330,6 +340,7 @@ impl Operator for NestedLoop {
             None => {
                 let mut rows = Vec::new();
                 while let Some(row) = self.right.next(ctx)? {
+                    self.held.row(ctx, &row)?;
                     rows.push(row);
                 }
                 if self.kind == JoinType::Full {
@@ -382,6 +393,7 @@ impl Operator for NestedLoop {
         self.left.reset();
         self.right.reset();
         self.rows = None;
+        self.held.release();
         self.matched_right.clear();
         self.current = None;
         self.at = 0;

@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use super::access::passes;
 use super::keys::{KeyTable, SortBy, sort_bytes};
+use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, fail};
 use crate::plan::Scalar;
@@ -136,6 +137,7 @@ pub struct Sort {
     pub keys: Vec<SortBy>,
     pub limit: Option<u64>,
     pub sorted: Option<std::vec::IntoIter<Row>>,
+    pub held: Held,
 }
 
 impl Operator for Sort {
@@ -159,6 +161,10 @@ impl Operator for Sort {
                     }
                     heap.pop();
                 }
+                // A row that takes the place of another is about as large.
+                if number <= limit {
+                    self.held.bytes(ctx, size(&row) + key.len() as u64)?;
+                }
                 heap.push((key, number, row));
             }
             entries = heap.into_vec();
@@ -166,7 +172,9 @@ impl Operator for Sort {
             entries = Vec::new();
             while let Some(row) = self.input.next(ctx)? {
                 number += 1;
-                entries.push((sort_bytes(&self.keys, &row, ctx)?, number, row));
+                let key = sort_bytes(&self.keys, &row, ctx)?;
+                self.held.bytes(ctx, size(&row) + key.len() as u64)?;
+                entries.push((key, number, row));
             }
         }
         entries.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -177,6 +185,7 @@ impl Operator for Sort {
     fn reset(&mut self) {
         self.input.reset();
         self.sorted = None;
+        self.held.release();
     }
 }
 
@@ -225,6 +234,7 @@ pub struct SetOperation {
     /// The rows of the right side with their number, and of the left side that
     /// were given out.
     pub counts: Option<(KeyTable, Vec<u64>)>,
+    pub held: Held,
 }
 
 impl Operator for SetOperation {
@@ -233,8 +243,10 @@ impl Operator for SetOperation {
             let mut table = KeyTable::new(self.right.slots.len());
             let mut counts = Vec::new();
             while let Some(mut row) = self.right.next(ctx)? {
+                let bytes = size(&row);
                 let (index, new) = table.insert(&mut row);
                 if new {
+                    self.held.bytes(ctx, bytes)?;
                     counts.push(0);
                 }
                 counts[index] += 1;
@@ -245,6 +257,7 @@ impl Operator for SetOperation {
         while let Some(row) = self.left.next(ctx)? {
             let (index, new) = table.insert(&mut row.clone());
             if new {
+                self.held.row(ctx, &row)?;
                 counts.push(0);
             }
             let count = &mut counts[index];
@@ -272,6 +285,7 @@ impl Operator for SetOperation {
         self.left.input.reset();
         self.right.input.reset();
         self.counts = None;
+        self.held.release();
     }
 }
 
@@ -285,6 +299,8 @@ pub struct Recursive {
     pub in_step: bool,
     /// The rows of this round.
     pub fresh: Vec<Row>,
+    /// For `seen`, `fresh` and the round before it.
+    pub held: [Held; 3],
 }
 
 impl Operator for Recursive {
@@ -296,11 +312,13 @@ impl Operator for Recursive {
             let input = if self.in_step { &mut self.step } else { &mut self.base };
             if let Some(row) = input.next(ctx)? {
                 ctx.step()?;
-                if let Some(seen) = &mut self.seen
-                    && !seen.insert(&mut row.clone()).1
-                {
-                    continue;
+                if let Some(seen) = &mut self.seen {
+                    if !seen.insert(&mut row.clone()).1 {
+                        continue;
+                    }
+                    self.held[0].row(ctx, &row)?;
                 }
+                self.held[1].row(ctx, &row)?;
                 self.fresh.push(row.clone());
                 return Ok(Some(row));
             }
@@ -311,6 +329,7 @@ impl Operator for Recursive {
             // The next round sees only what this one added.
             let rows = Rc::new(std::mem::take(&mut self.fresh));
             ctx.working.borrow_mut().insert(self.id, rows);
+            self.held[2] = std::mem::take(&mut self.held[1]);
             ctx.forget_answers();
             self.step.input.reset();
             self.in_step = true;
@@ -323,6 +342,7 @@ impl Operator for Recursive {
         self.seen = None;
         self.in_step = false;
         self.fresh.clear();
+        self.held.iter_mut().for_each(Held::release);
     }
 }
 

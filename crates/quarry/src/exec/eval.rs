@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use super::func::Function;
+use super::func::{Function, MAX_TEXT};
 use crate::date;
 use crate::error::{Result, err, fail};
 use crate::plan::Scalar;
@@ -178,7 +178,13 @@ fn binary(op: BinaryOp, left: &Value, right: &Value) -> Result<Value> {
         LessEq => order().is_le(),
         Greater => order().is_gt(),
         GreaterEq => order().is_ge(),
-        Concat => return Ok(Value::text(format!("{left}{right}"))),
+        Concat => {
+            let text = format!("{left}{right}");
+            if text.len() > MAX_TEXT {
+                fail!(Runtime, "the joined text would be too long");
+            }
+            return Ok(Value::text(text));
+        }
         _ => return arithmetic(op, left, right),
     };
     Ok(Value::Boolean(result))

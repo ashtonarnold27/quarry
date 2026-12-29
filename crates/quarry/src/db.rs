@@ -75,6 +75,7 @@ impl Database {
             session: None,
             planner: PlannerOptions::default(),
             max_steps: u64::MAX,
+            max_memory: u64::MAX,
             seed: 0,
         }
     }
@@ -232,6 +233,8 @@ pub struct Connection {
     pub planner: PlannerOptions,
     /// Rows that a query may look at before it is stopped.
     pub max_steps: u64,
+    /// Bytes that a query may hold in memory, more or less.
+    pub max_memory: u64,
     seed: u64,
 }
 
@@ -306,6 +309,7 @@ impl Connection {
             watch,
             planner: self.planner,
             max_steps: self.max_steps,
+            max_memory: self.max_memory,
             seed: self.seed,
         };
         if let Some(session) = &mut self.session {
@@ -403,6 +407,7 @@ struct Runner<'a> {
     watch: Watch<'a>,
     planner: PlannerOptions,
     max_steps: u64,
+    max_memory: u64,
     seed: u64,
 }
 
@@ -466,11 +471,13 @@ impl Runner<'_> {
             clock: self.watch.clock,
             trace: self.watch.trace,
             max_steps: self.max_steps,
+            max_memory: self.max_memory,
             seed: self.seed,
         };
         let mut execution = Execution::new(&plan, &outputs, txn, options);
         let mut rows = Vec::new();
         while let Some(row) = execution.next_row()? {
+            execution.hold(&row)?;
             rows.push(row);
         }
         let measured: Measured = execution.finish();

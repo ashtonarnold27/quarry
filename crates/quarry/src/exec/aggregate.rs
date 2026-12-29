@@ -2,6 +2,7 @@
 
 use super::access::passes;
 use super::keys::{KeyTable, eval_into};
+use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, err};
 use crate::plan::{Aggregate, AggregateFunction, Scalar};
@@ -134,7 +135,13 @@ impl Group {
         Self(aggregates.iter().map(start).collect())
     }
 
-    fn add(&mut self, aggregates: &[Aggregate], row: &[Value], ctx: &Ctx) -> Result<()> {
+    fn add(
+        &mut self,
+        aggregates: &[Aggregate],
+        row: &[Value],
+        ctx: &Ctx,
+        held: &mut Held,
+    ) -> Result<()> {
         for (aggregate, (state, seen)) in aggregates.iter().zip(&mut self.0) {
             if let Some(filter) = &aggregate.filter
                 && !passes(std::slice::from_ref(filter), row, ctx)?
@@ -149,10 +156,14 @@ impl Group {
             if value.is_null() {
                 continue;
             }
-            if let Some(seen) = seen
-                && !seen.insert(value.clone())
-            {
-                continue;
+            let grows = matches!(state, Accumulator::Texts(..));
+            if let Some(seen) = seen {
+                if !seen.insert(value.clone()) {
+                    continue;
+                }
+                held.row(ctx, std::slice::from_ref(&value))?;
+            } else if grows {
+                held.row(ctx, std::slice::from_ref(&value))?;
             }
             state.add(&value);
         }
@@ -173,6 +184,7 @@ pub struct HashAggregate {
     pub aggregates: Vec<Aggregate>,
     pub built: Option<(KeyTable, Vec<Group>)>,
     pub at: usize,
+    pub held: Held,
 }
 
 impl Operator for HashAggregate {
@@ -185,9 +197,11 @@ impl Operator for HashAggregate {
                 eval_into(&mut key, &self.keys, &row, ctx)?;
                 let (index, new) = table.insert(&mut key);
                 if new {
+                    let states = 100 * self.aggregates.len() as u64;
+                    self.held.bytes(ctx, size(table.key(index)) + states)?;
                     groups.push(Group::new(&self.aggregates));
                 }
-                groups[index].add(&self.aggregates, &row, ctx)?;
+                groups[index].add(&self.aggregates, &row, ctx, &mut self.held)?;
             }
             self.built = Some((table, groups));
         }
@@ -200,6 +214,7 @@ impl Operator for HashAggregate {
     fn reset(&mut self) {
         self.input.reset();
         self.built = None;
+        self.held.release();
         self.at = 0;
     }
 }
@@ -212,6 +227,7 @@ pub struct SortedAggregate {
     pub aggregates: Vec<Aggregate>,
     pub current: Option<(Row, Group)>,
     pub done: bool,
+    pub held: Held,
 }
 
 impl Operator for SortedAggregate {
@@ -228,11 +244,12 @@ impl Operator for SortedAggregate {
             if let Some((current, group)) = &mut self.current
                 && *current == key
             {
-                group.add(&self.aggregates, &row, ctx)?;
+                group.add(&self.aggregates, &row, ctx, &mut self.held)?;
                 continue;
             }
             let mut group = Group::new(&self.aggregates);
-            group.add(&self.aggregates, &row, ctx)?;
+            self.held.release();
+            group.add(&self.aggregates, &row, ctx, &mut self.held)?;
             if let Some((key, done)) = self.current.replace((key, group)) {
                 return done.finish(key).map(Some);
             }
@@ -246,5 +263,6 @@ impl Operator for SortedAggregate {
         self.input.reset();
         self.current = None;
         self.done = false;
+        self.held.release();
     }
 }
