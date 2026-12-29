@@ -131,6 +131,15 @@ CROSS JOIN LATERAL (
 ORDER BY worst.delay DESC;`,
   },
   {
+    title: 'The next page',
+    about: 'Two values compare as one, so page 200 costs no more than page 1.',
+    sql: `SELECT day, id, train, delay
+FROM trips
+WHERE (day, id) > ('2025-06-01', 3320)
+ORDER BY day, id
+LIMIT 10;`,
+  },
+  {
     title: 'Break a rule',
     about: 'The second change breaks a foreign key, so the whole statement is undone.',
     sql: `UPDATE trips SET delay = 0

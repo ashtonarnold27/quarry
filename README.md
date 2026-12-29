@@ -4,7 +4,7 @@ A SQL database engine written from scratch in Rust, and a browser playground tha
 
 ![A query with three joins, its result, and the plan that ran](docs/images/query.png)
 
-Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 521 KB of compressed WebAssembly. There is no server to run, but [there can be one](#from-other-languages).
+Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 533 KB of compressed WebAssembly. There is no server to run, but [there can be one](#from-other-languages).
 
 ## What you can see in the playground
 
@@ -20,9 +20,10 @@ Drop a CSV file on the page to ask questions about your own data. It never leave
 ## What makes it interesting
 
 - **It is held against SQLite.** A generator writes random tables, queries and changes. Each query runs under thirteen planner settings, and all answers must match those of SQLite. [How it is tested](docs/testing.md)
+- **It passes SQLite's own tests.** Of the 5.7 million queries in sqllogictest, it agrees on 99.98%. The other 1,393 differ [on purpose](docs/testing.md#sqlites-own-tests), such as an error for a division by zero. CI runs all of them for every change.
 - **It runs TPC-H.** All 22 queries of the standard benchmark for analytical databases give the same answers as in SQLite, and on average faster. [Numbers](docs/performance.md)
 - **It survives power cuts.** A simulated disk loses, keeps or tears unconfirmed writes. The tests cut the power 600 times at random moments and check that every reported commit is there and that nothing is half done.
-- **Any PostgreSQL client can use it.** `psql`, psycopg, SQLAlchemy and node-postgres connect to it as if it were PostgreSQL. With `pgbench` it looks up 160,000 rows per second, a little more than PostgreSQL itself. [How](docs/decisions/0009-postgresql-protocol.md)
+- **Any PostgreSQL client can use it.** `psql`, psycopg, SQLAlchemy and node-postgres connect to it as if it were PostgreSQL. With `pgbench` 16 clients look up 138,000 rows per second, a little more than from PostgreSQL itself. [How](docs/decisions/0009-postgresql-protocol.md)
 - **Readers never wait.** Pages have versions, so a transaction reads the database as of one commit while another one writes. Every history is serializable. [Why](docs/decisions/0002-page-versions.md)
 - **It rewrites subqueries.** A correlated subquery that would run once per row becomes one join. On the sample database that takes 2 ms instead of the 1.5 s that SQLite needs without a suitable index. [How](docs/decisions/0005-subqueries.md)
 
