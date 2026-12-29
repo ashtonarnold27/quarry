@@ -410,3 +410,22 @@ error: Name error: there is no table s in this query
 SELECT * FROM sales AS s JOIN LATERAL chores ON true;
 ----
 error: Syntax error: expected a query or a function after LATERAL, found 'ON'
+
+-- One column that a subquery selects twice can be in a set once.
+SELECT x, y, grouping(x) AS no_x, grouping(y) AS no_y, count(*) AS n FROM (SELECT g % 2 AS z, g % 2 AS w FROM generate_series(1, 5) AS s (g)) AS t (x, y) GROUP BY ROLLUP (x, y) ORDER BY 1, 2;
+----
+x | y | no_x | no_y | n
+NULL | NULL | 1 | 1 | 5
+0 | NULL | 0 | 1 | 2
+0 | 0 | 0 | 0 | 2
+1 | NULL | 0 | 1 | 3
+1 | 1 | 0 | 0 | 3
+
+WITH t (x, y) AS (SELECT g, g FROM generate_series(1, 2) AS s (g)) SELECT x, y, grouping(x) AS no_x, grouping(y) AS no_y FROM t GROUP BY ROLLUP (x, y) ORDER BY 1, 2;
+----
+x | y | no_x | no_y
+NULL | NULL | 1 | 1
+1 | NULL | 0 | 1
+1 | 1 | 0 | 0
+2 | NULL | 0 | 1
+2 | 2 | 0 | 0

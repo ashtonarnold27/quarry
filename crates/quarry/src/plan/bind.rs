@@ -757,10 +757,10 @@ impl<'a> Binder<'a> {
                 Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
             }
             TableRef::Derived { query, alias, columns, .. } => {
-                let bound = self.bind_query(query, outer)?;
-                let columns = rename(bound.outputs, columns, alias)?;
-                self.name_columns(&columns, &alias.name);
-                let source = Source { alias: alias.name.clone(), columns };
+                let mut bound = self.bind_query(query, outer)?;
+                bound.outputs = rename(bound.outputs, columns, alias)?;
+                let bound = self.name_columns(bound, &alias.name);
+                let source = Source { alias: alias.name.clone(), columns: bound.outputs };
                 Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
             }
             TableRef::Function { name, args, alias, columns } => {
@@ -780,25 +780,44 @@ impl<'a> Binder<'a> {
                 let alias = alias.as_ref().unwrap_or(name);
                 let label: Arc<str> = alias.name.as_str().into();
                 let id = self.columns.add(label.clone(), Some(Type::Integer));
-                let columns = rename(vec![(label, id)], columns, alias)?;
-                self.name_columns(&columns, &alias.name);
-                let source = Source { alias: alias.name.clone(), columns };
-                let scope = Scope { sources: vec![source], ..Scope::default() };
-                Ok((Logical::Series { column: id, args: bound }, scope))
+                let outputs = rename(vec![(label, id)], columns, alias)?;
+                let plan = Logical::Series { column: id, args: bound };
+                let bound = self.name_columns(BoundQuery { plan, outputs }, &alias.name);
+                let source = Source { alias: alias.name.clone(), columns: bound.outputs };
+                Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
             }
             TableRef::Join { kind, left, right, on } => self.join(*kind, left, right, on, outer),
         }
     }
 
-    /// Plans show columns with the name of the subquery that they come from.
-    fn name_columns(&mut self, columns: &[(Arc<str>, ColId)], table: &str) {
-        for (name, id) in columns {
+    /// Turns the result of a query into a table with a name. Plans show its
+    /// columns with that name.
+    fn name_columns(&mut self, bound: BoundQuery, table: &str) -> BoundQuery {
+        let BoundQuery { mut plan, mut outputs } = bound;
+        // A column that was selected twice is two columns from here on. They
+        // are equal, but a grouping set can hold one and not the other.
+        let mut exprs: Vec<(ColId, Scalar)> = Vec::with_capacity(outputs.len());
+        let mut repeats = false;
+        for (_, id) in &mut outputs {
+            let source = *id;
+            if exprs.iter().any(|(other, _)| *other == source) {
+                *id = self.columns.list.len() as ColId;
+                self.columns.list.push(self.columns.get(source).clone());
+                repeats = true;
+            }
+            exprs.push((*id, Scalar::Column(source)));
+        }
+        if repeats {
+            plan = Logical::Project { input: Box::new(plan), exprs };
+        }
+        for (name, id) in &outputs {
             let info = &mut self.columns.list[*id as usize];
             if info.table.is_none() {
                 info.name.clone_from(name);
                 info.table = Some(table.into());
             }
         }
+        BoundQuery { plan, outputs }
     }
 
     fn join<'s>(
@@ -911,8 +930,7 @@ impl<'a> Binder<'a> {
                 err!(Name, "view {name} no longer works: {}", error.message()).at(name.span)
             })?;
             let outputs = rename(bound.outputs, &view.columns, alias)?;
-            self.name_columns(&outputs, &alias.name);
-            return Ok(BoundQuery { plan: bound.plan, outputs });
+            return Ok(self.name_columns(BoundQuery { plan: bound.plan, outputs }, &alias.name));
         }
         if let Some(bound) = self.system_table(&name.name) {
             return Ok(bound);
@@ -980,9 +998,7 @@ impl<'a> Binder<'a> {
             }),
         };
         self.ctes.extend(later);
-        let bound = bound?;
-        self.name_columns(&bound.outputs, &alias.name);
-        Ok(bound)
+        Ok(self.name_columns(bound?, &alias.name))
     }
 
     fn recursive(&mut self, cte: &Cte) -> Result<BoundQuery> {
