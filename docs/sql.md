@@ -13,19 +13,21 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 - Subqueries anywhere: as a value, in `FROM`, with `IN`, `EXISTS` and correlated
 - `LATERAL` subqueries, which see the tables before them
 - `GROUP BY`, also with `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping()`
-- `HAVING`, `DISTINCT`, `FILTER (WHERE …)`, `count(DISTINCT …)`
-- Window functions with `PARTITION BY`, `ORDER BY` and frames
+- `HAVING`, `DISTINCT`, `DISTINCT ON (…)`, `FILTER (WHERE …)`, `count(DISTINCT …)`
+- Window functions with `PARTITION BY`, `ORDER BY` and frames, and a `WINDOW` clause to name them
 - `UNION [ALL]`, `INTERSECT`, `EXCEPT`, `VALUES`, `generate_series`
-- `ORDER BY … NULLS FIRST`, `LIMIT`, `OFFSET`
+- `ORDER BY … NULLS FIRST`, `LIMIT`, `OFFSET`, `FETCH FIRST n ROWS ONLY`
+- `= ANY (SELECT …)`, `> ALL (SELECT …)` and the like
 - `CASE`, `CAST` and `::`, `LIKE`, `BETWEEN`, `IS DISTINCT FROM`
 - `EXPLAIN` and `EXPLAIN ANALYZE`
 
-Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg`, `bool_and`, `bool_or`. Window functions add `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value` and `last_value`.
+Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORDER BY` inside), `bool_and`, `bool_or`, `stddev`, `variance` and their `_samp` and `_pop` forms. Window functions add `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value` and `last_value`.
 
 ## Changes
 
 - `INSERT` with `VALUES` or a query, `ON CONFLICT … DO NOTHING` or `DO UPDATE`
 - `UPDATE … FROM`, `DELETE … USING`, and `RETURNING` on all three
+- `TRUNCATE`
 - `BEGIN [IMMEDIATE]`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE`
 
 ## Tables
@@ -36,7 +38,8 @@ Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg`, `bool_and`, `bool
 - `CREATE INDEX … (day DESC, name)` for mixed orders
 - Rows of values: `(year, month) > (2024, 5)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT …)`
 - `VARCHAR(20)`, which is a `TEXT` with a `CHECK` on its length
-- `ALTER TABLE` to add or drop a column, or rename a column or the table
+- `ALTER TABLE` to add or drop a column, rename a column or the table, set or drop `NOT NULL`, or add a `CHECK` or `FOREIGN KEY`, which are checked against the rows that are there
+- `SERIAL` and `GENERATED … AS IDENTITY` for an integer primary key
 - `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, and `REFERENCES` with `ON DELETE CASCADE`, `SET NULL` or `RESTRICT`
 - `ANALYZE` collects statistics for the planner
 - `VACUUM` gives unused space back to the disk

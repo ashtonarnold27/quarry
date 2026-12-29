@@ -3,19 +3,19 @@
 use std::ops::Range;
 
 use super::aggregate::Accumulator;
-use super::keys::{SortBy, sort_bytes};
+use super::keys::sort_bytes;
 use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, fail};
-use crate::plan::{AggregateFunction, Scalar, WindowFunction};
+use crate::plan::{AggregateFunction, Scalar, SortKey, WindowFunction};
 use crate::sql::ast::{Frame, FrameBound};
 use crate::value::{Row, Value};
 
 pub struct Call {
     pub function: WindowFunction,
     pub args: Vec<Scalar>,
-    pub partition: Vec<SortBy>,
-    pub order: Vec<SortBy>,
+    pub partition: Vec<SortKey>,
+    pub order: Vec<SortKey>,
     pub frame: Option<Frame>,
 }
 

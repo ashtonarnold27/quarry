@@ -19,9 +19,11 @@ pub enum Function {
     Greatest,
     Instr,
     Least,
+    Left,
     Length,
     Ln,
     Lower,
+    Lpad,
     Ltrim,
     Month,
     Nullif,
@@ -31,13 +33,17 @@ pub enum Function {
     Repeat,
     Replace,
     Reverse,
+    Right,
     Round,
+    Rpad,
     Rtrim,
     Sign,
+    SplitPart,
     Sqrt,
     StartsWith,
     Substr,
     Trim,
+    Trunc,
     TypeOf,
     Upper,
     Weekday,
@@ -93,10 +99,12 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Greatest "greatest" [Arg::Any] 0 true "The largest argument, ignoring NULL";
     Instr "instr" [TEXT, TEXT] 0 false "Where the second text begins in the first, or 0";
     Least "least" [Arg::Any] 0 true "The smallest argument, ignoring NULL";
+    Left "left" [TEXT, INTEGER] 0 false "So many characters from the start, or all but so many if the number is negative";
     Length "length" [TEXT] 0 false "The number of characters";
     Ln "ln" [REAL] 0 false "The natural logarithm";
     Lower "lower" [TEXT] 0 false "The text in lower case";
-    Ltrim "ltrim" [TEXT] 0 false "The text without spaces at the start";
+    Lpad "lpad" [TEXT, INTEGER, TEXT] 1 false "The text filled up at the start to a length";
+    Ltrim "ltrim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at the start";
     Month "month" [DATE] 0 false "The month, from 1 to 12";
     Nullif "nullif" [Arg::Any, Arg::Any] 0 false "NULL if both are equal, otherwise the first";
     Power "power" [REAL, REAL] 0 false "The first number raised to the second";
@@ -105,13 +113,17 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Repeat "repeat" [TEXT, INTEGER] 0 false "The text several times over";
     Replace "replace" [TEXT, TEXT, TEXT] 0 false "The first text with the second changed to the third";
     Reverse "reverse" [TEXT] 0 false "The text backwards";
+    Right "right" [TEXT, INTEGER] 0 false "So many characters from the end, or all but so many if the number is negative";
     Round "round" [REAL, INTEGER] 1 false "The number rounded to some decimal places";
-    Rtrim "rtrim" [TEXT] 0 false "The text without spaces at the end";
+    Rpad "rpad" [TEXT, INTEGER, TEXT] 1 false "The text filled up at the end to a length";
+    Rtrim "rtrim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at the end";
     Sign "sign" [Arg::Number] 0 false "-1, 0 or 1";
+    SplitPart "split_part" [TEXT, TEXT, INTEGER] 0 false "One of the parts between separators, counted from 1";
     Sqrt "sqrt" [REAL] 0 false "The square root";
     StartsWith "starts_with" [TEXT, TEXT] 0 false "Whether the first text begins with the second";
     Substr "substr" [TEXT, INTEGER, INTEGER] 1 false "Characters from a position, which counts from 1, and how many";
-    Trim "trim" [TEXT] 0 false "The text without spaces at either end";
+    Trim "trim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at either end";
+    Trunc "trunc" [REAL] 0 false "The number without its decimal places";
     TypeOf "typeof" [Arg::Any] 0 false "The name of the type";
     Upper "upper" [TEXT] 0 false "The text in upper case";
     Weekday "weekday" [DATE] 0 false "The day of the week, from 1 for Monday to 7";
@@ -119,7 +131,8 @@ pub const FUNCTIONS: &[Signature] = functions! {
 };
 
 /// Other names for the same functions.
-const ALIASES: [(&str, &str); 8] = [
+const ALIASES: [(&str, &str); 9] = [
+    ("btrim", "trim"),
     ("ceiling", "ceil"),
     ("char_length", "length"),
     ("ifnull", "coalesce"),
@@ -160,7 +173,20 @@ impl Function {
 
     pub fn can_fail(self) -> bool {
         use Function::*;
-        matches!(self, Abs | DateTrunc | Exp | Ln | Power | Repeat | Replace | Round | Sqrt)
+        matches!(
+            self,
+            Abs | DateTrunc
+                | Exp
+                | Ln
+                | Lpad
+                | Power
+                | Repeat
+                | Replace
+                | Round
+                | Rpad
+                | SplitPart
+                | Sqrt
+        )
     }
 
     pub fn returns(self, args: &[Option<Type>]) -> Option<Type> {
@@ -169,11 +195,10 @@ impl Function {
             Abs | Coalesce | Greatest | Least | Nullif => {
                 return args.iter().find_map(|t| *t);
             }
-            Ceil | Exp | Floor | Ln | Power | Random | Round | Sqrt => Type::Real,
+            Ceil | Exp | Floor | Ln | Power | Random | Round | Sqrt | Trunc => Type::Real,
             Day | Instr | Length | Month | Quarter | Sign | Weekday | Year => Type::Integer,
-            Lower | Ltrim | Repeat | Replace | Reverse | Rtrim | Substr | Trim | TypeOf | Upper => {
-                Type::Text
-            }
+            Left | Lower | Lpad | Ltrim | Repeat | Replace | Reverse | Right | Rpad | Rtrim
+            | SplitPart | Substr | Trim | TypeOf | Upper => Type::Text,
             DateTrunc => Type::Date,
             StartsWith => Type::Boolean,
         })
@@ -214,6 +239,7 @@ impl Function {
             [Value::Date(day)] => Ok(Value::Integer(self.of_date(*day))),
             [Value::Text(unit), Value::Date(day)] => truncate(unit, *day),
             [Value::Text(a), Value::Text(b)] => Ok(match self {
+                Trim | Ltrim | Rtrim => Value::text(self.trim(a, |c| b.contains(c))),
                 StartsWith => Value::Boolean(a.starts_with(&**b)),
                 _ => {
                     Value::Integer(a.find(&**b).map_or(0, |at| a[..at].chars().count() as i64 + 1))
@@ -222,6 +248,32 @@ impl Function {
             [Value::Text(text), Value::Integer(start), rest @ ..] if self == Substr => {
                 let count = rest.first().map(|v| if let Value::Integer(n) = v { *n } else { 0 });
                 Ok(substring(text, *start, count))
+            }
+            [Value::Text(text), Value::Integer(count)] if matches!(self, Left | Right) => {
+                let length = text.chars().count() as i64;
+                let count = if *count < 0 { length + count.max(&-length) } else { *count };
+                let skip = if self == Left { 0 } else { (length - count).max(0) };
+                let kept = text.chars().skip(skip as usize).take(count as usize);
+                Ok(Value::text(kept.collect::<String>()))
+            }
+            [Value::Text(text), Value::Integer(length), rest @ ..]
+                if matches!(self, Lpad | Rpad) =>
+            {
+                let with = if let Some(Value::Text(with)) = rest.first() { with } else { " " };
+                self.pad(text, *length, with)
+            }
+            [Value::Text(text), Value::Text(separator), Value::Integer(place)] => {
+                if *place == 0 {
+                    fail!(Runtime, "the parts count from 1");
+                }
+                let parts: Vec<&str> = match separator.is_empty() {
+                    true => vec![text],
+                    false => text.split(&**separator).collect(),
+                };
+                // Negative places count from the end.
+                let at = if *place > 0 { place - 1 } else { parts.len() as i64 + place };
+                let part = usize::try_from(at).ok().and_then(|at| parts.get(at));
+                Ok(Value::text(part.copied().unwrap_or_default()))
             }
             [Value::Text(text), Value::Integer(times)] => {
                 let times = (*times).max(0) as usize;
@@ -244,11 +296,32 @@ impl Function {
         }
     }
 
+    fn trim(self, text: &str, drop: impl Fn(char) -> bool) -> &str {
+        match self {
+            Self::Ltrim => text.trim_start_matches(drop),
+            Self::Rtrim => text.trim_end_matches(drop),
+            _ => text.trim_matches(drop),
+        }
+    }
+
+    fn pad(self, text: &str, length: i64, with: &str) -> Result<Value> {
+        let length = usize::try_from(length).unwrap_or(0);
+        if length > MAX_TEXT {
+            fail!(Runtime, "the filled text would be too long");
+        }
+        let missing = length.saturating_sub(text.chars().count());
+        let padding: String = with.chars().cycle().take(missing).collect();
+        let kept: String = text.chars().take(length).collect();
+        let whole = if self == Self::Lpad { padding + &kept } else { kept + &padding };
+        Ok(Value::text(whole))
+    }
+
     fn of_real(self, r: f64) -> Result<Value> {
         match self {
             Self::Abs => number(r.abs()),
             Self::Ceil => number(r.ceil()),
             Self::Floor => number(r.floor()),
+            Self::Trunc => number(r.trunc()),
             Self::Exp => number(r.exp()),
             Self::Sign => Ok(Value::Integer(i64::from(r > 0.0) - i64::from(r < 0.0))),
             Self::Sqrt if r < 0.0 => fail!(Runtime, "{r:?} has no square root"),
@@ -264,10 +337,8 @@ impl Function {
             Self::Length => Value::Integer(text.chars().count() as i64),
             Self::Lower => Value::text(text.to_lowercase()),
             Self::Upper => Value::text(text.to_uppercase()),
-            Self::Ltrim => Value::text(text.trim_start_matches(' ')),
-            Self::Rtrim => Value::text(text.trim_end_matches(' ')),
             Self::Reverse => Value::text(text.chars().rev().collect::<String>()),
-            _ => Value::text(text.trim_matches(' ')),
+            _ => Value::text(self.trim(text, |c| c == ' ')),
         }
     }
 

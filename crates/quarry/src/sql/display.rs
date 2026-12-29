@@ -57,7 +57,8 @@ impl Expr {
             | ExprKind::Like { .. }
             | ExprKind::Between { .. }
             | ExprKind::InList { .. }
-            | ExprKind::InQuery { .. } => COMPARISON,
+            | ExprKind::InQuery { .. }
+            | ExprKind::Quantified { .. } => COMPARISON,
             _ => u8::MAX,
         }
     }
@@ -121,6 +122,10 @@ impl Display for Expr {
                 expr.within(f, OPERAND)?;
                 write!(f, " {}IN ({query})", not(*negated))
             }
+            ExprKind::Quantified { op, all, expr, query } => {
+                expr.within(f, OPERAND)?;
+                write!(f, " {} {} ({query})", op.symbol(), if *all { "ALL" } else { "ANY" })
+            }
             ExprKind::Row(values) => write!(f, "({})", commas(values)),
             ExprKind::Exists(query) => write!(f, "EXISTS ({query})"),
             ExprKind::Subquery(query) => write!(f, "({query})"),
@@ -154,6 +159,9 @@ impl Display for Call {
         } else {
             commas(&self.args).fmt(f)?
         }
+        if !self.order_by.is_empty() {
+            write!(f, " ORDER BY {}", commas(&self.order_by))?;
+        }
         f.write_str(")")?;
         if let Some(filter) = &self.filter {
             write!(f, " FILTER (WHERE {filter})")?;
@@ -168,6 +176,7 @@ impl Display for Call {
 impl Display for WindowSpec {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let mut parts = Vec::new();
+        parts.extend(self.base.iter().map(Ident::to_string));
         if !self.partition_by.is_empty() {
             parts.push(format!("PARTITION BY {}", commas(&self.partition_by)));
         }
@@ -257,6 +266,9 @@ impl Display for SetExpr {
 impl Display for Select {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.write_str(if self.distinct { "SELECT DISTINCT " } else { "SELECT " })?;
+        if !self.distinct_on.is_empty() {
+            write!(f, "DISTINCT ON ({}) ", commas(&self.distinct_on))?;
+        }
         commas(&self.items).fmt(f)?;
         if let Some(from) = &self.from {
             write!(f, " FROM {from}")?;
@@ -269,6 +281,9 @@ impl Display for Select {
         }
         if let Some(having) = &self.having {
             write!(f, " HAVING {having}")?;
+        }
+        for (i, (name, window)) in self.windows.iter().enumerate() {
+            write!(f, "{} {name} AS ({window})", if i > 0 { "," } else { " WINDOW" })?;
         }
         Ok(())
     }
@@ -486,6 +501,11 @@ impl Display for Statement {
                         write!(f, "RENAME COLUMN {from} TO {to}")
                     }
                     TableChange::DropColumn(name) => write!(f, "DROP COLUMN {name}"),
+                    TableChange::SetNotNull { column, not_null } => {
+                        let word = if *not_null { "SET" } else { "DROP" };
+                        write!(f, "ALTER COLUMN {column} {word} NOT NULL")
+                    }
+                    TableChange::AddConstraint(constraint) => write!(f, "ADD {constraint}"),
                 }
             }
             Self::Analyze(None) => f.write_str("ANALYZE"),

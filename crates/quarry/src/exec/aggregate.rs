@@ -1,7 +1,7 @@
 //! `GROUP BY` and aggregate functions.
 
 use super::access::passes;
-use super::keys::{KeyTable, eval_into};
+use super::keys::{KeyTable, eval_into, sort_bytes};
 use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, err};
@@ -17,6 +17,15 @@ pub enum Accumulator {
     Integers(i128, bool),
     Reals(RealSum, i64),
     Average(RealSum, i64),
+    /// Welford's method: the number of values, their mean, and the sum of their
+    /// squared distances from it.
+    Spread {
+        count: f64,
+        mean: f64,
+        squares: f64,
+        root: bool,
+        sample: bool,
+    },
     Best(Value, std::cmp::Ordering),
     Texts(Option<String>, String),
     /// Folds with `AND` or `OR`: stops mattering once it meets the value.
@@ -59,6 +68,9 @@ impl Accumulator {
             AggregateFunction::Min => Self::Best(Value::Null, Less),
             AggregateFunction::Max => Self::Best(Value::Null, Greater),
             AggregateFunction::StringAgg => Self::Texts(None, separator.into()),
+            AggregateFunction::Spread { root, sample } => {
+                Self::Spread { count: 0.0, mean: 0.0, squares: 0.0, root, sample }
+            }
             AggregateFunction::BoolAnd => Self::Until(None, false),
             AggregateFunction::BoolOr => Self::Until(None, true),
         }
@@ -81,6 +93,14 @@ impl Accumulator {
                 if let Value::Real(r) = value {
                     sum.add(*r);
                     *count += 1;
+                }
+            }
+            Self::Spread { count, mean, squares, .. } => {
+                if let Value::Real(r) = value {
+                    *count += 1.0;
+                    let before = r - *mean;
+                    *mean += before / *count;
+                    *squares += before * (r - *mean);
                 }
             }
             Self::Best(best, wanted) => {
@@ -116,6 +136,18 @@ impl Accumulator {
             Self::Reals(sum, _) => Value::Real(sum.total()?),
             Self::Average(_, 0) => Value::Null,
             Self::Average(sum, count) => Value::Real(sum.total()? / *count as f64),
+            Self::Spread { count, squares, root, sample, .. } => {
+                let freedom = count - f64::from(u8::from(*sample));
+                if freedom <= 0.0 {
+                    return Ok(Value::Null);
+                }
+                let spread = squares / freedom;
+                let spread = if *root { spread.sqrt() } else { spread };
+                if !spread.is_finite() {
+                    return Err(err!(Runtime, "the result is out of range"));
+                }
+                Value::Real(spread)
+            }
             Self::Best(best, _) => best.clone(),
             Self::Texts(text, _) => text.as_deref().map_or(Value::Null, Value::text),
             Self::Until(state, _) => state.map_or(Value::Null, Value::Boolean),
@@ -124,7 +156,14 @@ impl Accumulator {
 }
 
 /// All aggregates of one group.
-pub struct Group(Vec<(Accumulator, Option<Seen>)>);
+pub struct Group(Vec<State>);
+
+struct State {
+    result: Accumulator,
+    seen: Option<Seen>,
+    /// Values that wait to be put in order, after the bytes to sort them by.
+    waiting: Vec<(Vec<u8>, Value)>,
+}
 
 /// The values that a `DISTINCT` aggregate has met.
 #[derive(Default)]
@@ -138,7 +177,11 @@ impl Group {
     pub fn new(aggregates: &[Aggregate]) -> Self {
         let start = |a: &Aggregate| {
             let separator = a.separator.as_deref().unwrap_or_default();
-            (Accumulator::new(a.function, separator), a.distinct.then(Seen::default))
+            State {
+                result: Accumulator::new(a.function, separator),
+                seen: a.distinct.then(Seen::default),
+                waiting: Vec::new(),
+            }
         };
         Self(aggregates.iter().map(start).collect())
     }
@@ -150,7 +193,8 @@ impl Group {
         ctx: &Ctx,
         held: &mut Held,
     ) -> Result<()> {
-        for (aggregate, (state, seen)) in aggregates.iter().zip(&mut self.0) {
+        for (aggregate, state) in aggregates.iter().zip(&mut self.0) {
+            let State { result: state, seen, waiting } = state;
             if let Some(filter) = &aggregate.filter
                 && !passes(std::slice::from_ref(filter), row, ctx)?
             {
@@ -174,14 +218,28 @@ impl Group {
             } else if grows {
                 held.row(ctx, std::slice::from_ref(&value))?;
             }
+            if !aggregate.order.is_empty() {
+                let bytes = sort_bytes(&aggregate.order, row, ctx)?;
+                held.bytes(ctx, bytes.len() as u64 + 24)?;
+                waiting.push((bytes, value));
+                continue;
+            }
             state.add(&value);
         }
         Ok(())
     }
 
     fn finish(&self, mut key: Row) -> Result<Row> {
-        for (state, _) in &self.0 {
-            key.push(state.result()?);
+        for State { result, waiting, .. } in &self.0 {
+            if waiting.is_empty() {
+                key.push(result.result()?);
+                continue;
+            }
+            let mut order: Vec<_> = waiting.iter().collect();
+            order.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut result = result.clone();
+            order.into_iter().for_each(|(_, value)| result.add(value));
+            key.push(result.result()?);
         }
         Ok(key)
     }

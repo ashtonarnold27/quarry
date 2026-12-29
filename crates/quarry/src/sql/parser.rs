@@ -13,7 +13,7 @@ const MAX_DEPTH: u32 = 100;
 const MAX_CHAIN: u32 = 1000;
 
 /// Words that cannot be a name without quotes.
-const RESERVED: [&str; 64] = [
+const RESERVED: [&str; 66] = [
     "all",
     "and",
     "as",
@@ -36,6 +36,7 @@ const RESERVED: [&str; 64] = [
     "except",
     "exists",
     "false",
+    "fetch",
     "foreign",
     "from",
     "full",
@@ -77,6 +78,7 @@ const RESERVED: [&str; 64] = [
     "values",
     "when",
     "where",
+    "window",
     "with",
 ];
 
@@ -363,6 +365,13 @@ impl<'a> Parser<'a> {
                 self.take_word("savepoint");
                 Ok(Statement::Release(self.name("a savepoint name")?))
             }
+            "truncate" => {
+                self.advance();
+                self.take_word("table");
+                let table = self.name("a table name")?;
+                let (alias, using, filter, returning) = (None, None, None, Vec::new());
+                Ok(Statement::Delete(Box::new(Delete { table, alias, using, filter, returning })))
+            }
             "checkpoint" => {
                 self.advance();
                 Ok(Statement::Checkpoint)
@@ -494,22 +503,9 @@ impl<'a> Parser<'a> {
         self.expect_symbol("(")?;
         let (mut columns, mut constraints) = (Vec::new(), Vec::new());
         loop {
-            if self.take_word("constraint") {
-                self.name("a constraint name")?;
-            }
-            if self.take_words(&["primary", "key"]) {
-                constraints.push(TableConstraint::PrimaryKey(self.names()?));
-            } else if self.is_word("unique") {
-                self.advance();
-                constraints.push(TableConstraint::Unique(self.names()?));
-            } else if self.take_word("check") {
-                constraints.push(TableConstraint::Check(self.parenthesised()?));
-            } else if self.take_words(&["foreign", "key"]) {
-                let columns = self.names()?;
-                let references = self.references()?;
-                constraints.push(TableConstraint::ForeignKey { columns, references });
-            } else {
-                columns.push(self.column_def()?);
+            match self.table_constraint()? {
+                Some(constraint) => constraints.push(constraint),
+                None => columns.push(self.column_def()?),
             }
             if !self.take_symbol(",") {
                 break;
@@ -518,6 +514,26 @@ impl<'a> Parser<'a> {
         self.expect_symbol(")")?;
         let table = CreateTable { name, if_not_exists, columns, constraints };
         Ok(Statement::CreateTable(Box::new(table)))
+    }
+
+    fn table_constraint(&mut self) -> Result<Option<TableConstraint>> {
+        let named = self.take_word("constraint");
+        if named {
+            self.name("a constraint name")?;
+        }
+        Ok(Some(if self.take_words(&["primary", "key"]) {
+            TableConstraint::PrimaryKey(self.names()?)
+        } else if self.take_word("unique") {
+            TableConstraint::Unique(self.names()?)
+        } else if self.take_word("check") {
+            TableConstraint::Check(self.parenthesised()?)
+        } else if self.take_words(&["foreign", "key"]) {
+            TableConstraint::ForeignKey { columns: self.names()?, references: self.references()? }
+        } else if named {
+            return Err(self.unexpected("PRIMARY KEY, UNIQUE, CHECK or FOREIGN KEY"));
+        } else {
+            return Ok(None);
+        }))
     }
 
     fn parenthesised(&mut self) -> Result<Expr> {
@@ -547,9 +563,18 @@ impl<'a> Parser<'a> {
     }
 
     fn column_def(&mut self) -> Result<ColumnDef> {
+        let name = self.name("a column name")?;
+        // SERIAL is a number that counts up by itself.
+        let mut counts = ["serial", "bigserial", "smallserial"].iter().any(|w| self.is_word(w));
+        let ty = if counts {
+            self.advance();
+            Type::Integer
+        } else {
+            self.type_name()?
+        };
         let mut column = ColumnDef {
-            name: self.name("a column name")?,
-            ty: self.type_name()?,
+            name,
+            ty,
             primary_key: false,
             not_null: false,
             unique: false,
@@ -561,14 +586,8 @@ impl<'a> Parser<'a> {
             // VARCHAR(20) is a text with a rule about its length.
             let at = |kind| Expr { kind, span: column.name.span };
             let name = ExprKind::Column { table: None, name: column.name.clone() };
-            let length = ExprKind::Call(Box::new(Call {
-                name: Ident::new("length"),
-                args: vec![at(name)],
-                star: false,
-                distinct: false,
-                filter: None,
-                over: None,
-            }));
+            let length = Call::new(Ident::new("length"), vec![at(name)]);
+            let length = ExprKind::Call(Box::new(length));
             let (left, right) = (at(length), at(ExprKind::Literal(Value::Integer(limit))));
             column.check = Some(both(BinaryOp::LessEq, left, right));
         }
@@ -589,10 +608,24 @@ impl<'a> Parser<'a> {
                 });
             } else if self.is_word("references") {
                 column.references = Some(self.references()?);
+            } else if self.take_word("generated") {
+                if !self.take_word("always") {
+                    self.expect_word("by")?;
+                    self.expect_word("default")?;
+                }
+                self.expect_word("as")?;
+                self.expect_word("identity")?;
+                counts = true;
             } else if !self.take_word("null") {
-                return Ok(column);
+                break;
             }
         }
+        // Only the key of a table counts by itself here.
+        if counts && !(column.primary_key && column.ty == Type::Integer) {
+            let error = err!(Unsupported, "only an INTEGER PRIMARY KEY counts up by itself");
+            return Err(error.at(column.name.span));
+        }
+        Ok(column)
     }
 
     /// The type of a cast.
@@ -671,8 +704,24 @@ impl<'a> Parser<'a> {
         self.expect_word("table")?;
         let table = self.name("a table name")?;
         let change = if self.take_word("add") {
+            match self.table_constraint()? {
+                Some(constraint) => TableChange::AddConstraint(constraint),
+                None => {
+                    self.take_word("column");
+                    TableChange::AddColumn(Box::new(self.column_def()?))
+                }
+            }
+        } else if self.take_word("alter") {
             self.take_word("column");
-            TableChange::AddColumn(Box::new(self.column_def()?))
+            let column = self.name("a column name")?;
+            let not_null = self.take_word("set");
+            if !not_null {
+                self.expect_word("drop")?;
+            }
+            if !self.take_words(&["not", "null"]) {
+                return Err(self.unexpected("NOT NULL"));
+            }
+            TableChange::SetNotNull { column, not_null }
         } else if self.take_words(&["rename", "to"]) {
             TableChange::RenameTo(self.name("a table name")?)
         } else if self.take_word("rename") {
@@ -684,7 +733,7 @@ impl<'a> Parser<'a> {
             self.take_word("column");
             TableChange::DropColumn(self.name("a column name")?)
         } else {
-            return Err(self.unexpected("ADD, RENAME or DROP"));
+            return Err(self.unexpected("ADD, ALTER, RENAME or DROP"));
         };
         Ok(Statement::AlterTable { table, change })
     }
@@ -714,6 +763,19 @@ impl<'a> Parser<'a> {
                     limit = Some(p.expr()?);
                 } else if offset.is_none() && p.take_word("offset") {
                     offset = Some(p.expr()?);
+                    let _ = p.take_word("rows") || p.take_word("row");
+                } else if limit.is_none() && p.take_word("fetch") {
+                    // The standard's way to write LIMIT.
+                    if !p.take_word("first") {
+                        p.expect_word("next")?;
+                    }
+                    let one = Expr { kind: ExprKind::Literal(Value::Integer(1)), span: p.last };
+                    let single = p.is_word("row") || p.is_word("rows");
+                    limit = Some(if single { one } else { p.primary()? });
+                    if !p.take_word("rows") {
+                        p.expect_word("row")?;
+                    }
+                    p.expect_word("only")?;
                 } else {
                     return Ok(Query { with, recursive, body, order_by, limit, offset });
                 }
@@ -788,8 +850,13 @@ impl<'a> Parser<'a> {
 
     fn select(&mut self) -> Result<Select> {
         self.expect_word("select")?;
-        let distinct = self.take_word("distinct");
-        if !distinct {
+        let (mut distinct, mut distinct_on) = (self.take_word("distinct"), Vec::new());
+        if distinct && self.take_word("on") {
+            distinct = false;
+            self.expect_symbol("(")?;
+            distinct_on = self.commas(Self::expr)?;
+            self.expect_symbol(")")?;
+        } else if !distinct {
             self.take_word("all");
         }
         let items = self.commas(Self::select_item)?;
@@ -801,7 +868,16 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let having = if self.take_word("having") { Some(self.expr()?) } else { None };
-        Ok(Select { distinct, items, from, filter, group_by, having })
+        let windows = if self.take_word("window") {
+            self.commas(|p| {
+                let name = p.name("a name for this window")?;
+                p.expect_word("as")?;
+                Ok((name, p.window()?))
+            })?
+        } else {
+            Vec::new()
+        };
+        Ok(Select { distinct, distinct_on, items, from, filter, group_by, having, windows })
     }
 
     fn grouping(&mut self) -> Result<Grouping> {
@@ -933,7 +1009,7 @@ impl<'a> Parser<'a> {
             while matches!(self.peek_at(ahead).kind, TokenKind::Symbol("(")) {
                 ahead += 1;
             }
-            let query = ["select", "with", "values"].iter().any(|w| self.word_at(ahead, w));
+            let query = QUERY.iter().any(|w| self.word_at(ahead, w));
             self.advance();
             if !query && lateral {
                 return Err(self.unexpected("a query"));
@@ -1054,6 +1130,9 @@ impl<'a> Parser<'a> {
         if let Some(op) = self.infix_operator() {
             return Some(op.precedence());
         }
+        if self.is_symbol("^") {
+            return Some(POWER);
+        }
         const WORDS: [&str; 5] = ["is", "in", "like", "ilike", "between"];
         let after_not = usize::from(self.is_word("not"));
         let found = WORDS.iter().any(|word| self.word_at(after_not, word));
@@ -1064,8 +1143,34 @@ impl<'a> Parser<'a> {
         let left = Box::new(left);
         if let Some(op) = self.infix_operator() {
             self.advance();
+            let all = self.is_word("all");
+            let quantified = all || self.is_word("any") || self.is_word("some");
+            let starts = |word| self.word_at(2, word);
+            if quantified && self.symbol_at(1, "(") && QUERY.into_iter().any(starts) {
+                if !op.is_comparison() {
+                    return Err(self.unexpected("a comparison before ANY or ALL"));
+                }
+                self.advance();
+                self.advance();
+                let query = Box::new(self.query()?);
+                self.expect_symbol(")")?;
+                return Ok(match (op, all) {
+                    (BinaryOp::Eq, false) => {
+                        ExprKind::InQuery { expr: left, query, negated: false }
+                    }
+                    (BinaryOp::NotEq, true) => {
+                        ExprKind::InQuery { expr: left, query, negated: true }
+                    }
+                    _ => ExprKind::Quantified { op, all, expr: left, query },
+                });
+            }
             let right = Box::new(self.binding(precedence + 1)?);
             return Ok(ExprKind::Binary { op, left, right });
+        }
+        if self.take_symbol("^") {
+            let right = self.binding(precedence + 1)?;
+            let call = Call::new(Ident::new("power"), vec![*left, right]);
+            return Ok(ExprKind::Call(Box::new(call)));
         }
         if self.take_word("is") {
             let negated = self.take_word("not");
@@ -1116,7 +1221,7 @@ impl<'a> Parser<'a> {
     }
 
     fn at_query(&self) -> bool {
-        ["select", "with", "values"].iter().any(|word| self.is_word(word))
+        QUERY.iter().any(|word| self.is_word(word))
     }
 
     fn primary(&mut self) -> Result<Expr> {
@@ -1206,7 +1311,13 @@ impl<'a> Parser<'a> {
             self.expect_symbol(")")?;
             return Ok(ExprKind::Cast { expr, ty });
         }
-        let name = self.name("an expression")?;
+        // These two are functions as well as words of a join.
+        let name = if self.symbol_at(1, "(") && (self.is_word("left") || self.is_word("right")) {
+            let word = self.advance();
+            Ident { name: word.text.to_lowercase(), span: word.span }
+        } else {
+            self.name("an expression")?
+        };
         if self.is_symbol("(") {
             return self.call(name);
         }
@@ -1235,9 +1346,29 @@ impl<'a> Parser<'a> {
 
     fn call(&mut self, name: Ident) -> Result<ExprKind> {
         self.expect_symbol("(")?;
-        let mut call =
-            Call { name, args: Vec::new(), star: false, distinct: false, filter: None, over: None };
-        if call.name.name == "extract" {
+        let mut call = Call::new(name, Vec::new());
+        if call.name.name == "position" {
+            // POSITION(part IN text)
+            let part = self.binding(COMPARISON + 1)?;
+            self.expect_word("in")?;
+            call.name.name = "strpos".into();
+            call.args = vec![self.expr()?, part];
+        } else if call.name.name == "trim" && self.trims()? {
+            // TRIM(LEADING 'x' FROM text)
+            let which = ["leading", "trailing"].into_iter().find(|w| self.is_word(w));
+            if which.is_some() || self.is_word("both") {
+                self.advance();
+            }
+            let what = if self.is_word("from") { None } else { Some(self.expr()?) };
+            self.expect_word("from")?;
+            call.name.name = match which {
+                Some("leading") => "ltrim",
+                Some(_) => "rtrim",
+                None => "trim",
+            }
+            .into();
+            call.args = [self.expr()?].into_iter().chain(what).collect();
+        } else if call.name.name == "extract" {
             // EXTRACT(YEAR FROM day) is the standard's way to write year(day).
             call.name = self.name("YEAR, MONTH or DAY")?;
             self.expect_word("from")?;
@@ -1249,6 +1380,13 @@ impl<'a> Parser<'a> {
             // ALL is what everybody leaves out.
             let _ = !call.distinct && self.take_word("all");
             call.args = self.commas(Self::expr)?;
+            if call.name.name == "substring" && call.args.len() == 1 && self.take_word("from") {
+                call.args.push(self.expr()?);
+                if self.take_word("for") {
+                    call.args.push(self.expr()?);
+                }
+            }
+            call.order_by = self.order_by()?;
         }
         self.expect_symbol(")")?;
         if self.take_word("filter") {
@@ -1258,18 +1396,43 @@ impl<'a> Parser<'a> {
             self.expect_symbol(")")?;
         }
         if self.take_word("over") {
-            self.expect_symbol("(")?;
-            let partition_by = if self.take_words(&["partition", "by"]) {
-                self.commas(Self::expr)?
+            call.over = Some(if self.is_name() {
+                let base = Some(self.name("a window")?);
+                WindowSpec { base, partition_by: Vec::new(), order_by: Vec::new(), frame: None }
             } else {
-                Vec::new()
-            };
-            let order_by = self.order_by()?;
-            let frame = self.frame()?;
-            self.expect_symbol(")")?;
-            call.over = Some(WindowSpec { partition_by, order_by, frame });
+                self.window()?
+            });
+        }
+        if call.name.name == "mod" && call.args.len() == 2 && call.over.is_none() {
+            let right = Box::new(call.args.remove(1));
+            let left = Box::new(call.args.remove(0));
+            return Ok(ExprKind::Binary { op: BinaryOp::Modulo, left, right });
         }
         Ok(ExprKind::Call(Box::new(call)))
+    }
+
+    /// Whether the arguments of `trim` are in the form of the standard.
+    fn trims(&self) -> Result<bool> {
+        let words = ["leading", "trailing", "both"];
+        Ok(words.iter().any(|w| self.is_word(w) && !self.symbol_at(1, ")"))
+            || self.is_word("from")
+            || self.word_at(1, "from"))
+    }
+
+    /// `(PARTITION BY … ORDER BY … ROWS …)`
+    fn window(&mut self) -> Result<WindowSpec> {
+        self.expect_symbol("(")?;
+        let begins = ["partition", "rows", "range", "groups"].iter().any(|w| self.is_word(w));
+        let base = if self.is_name() && !begins { Some(self.name("a window")?) } else { None };
+        let partition_by = if self.take_words(&["partition", "by"]) {
+            self.commas(Self::expr)?
+        } else {
+            Vec::new()
+        };
+        let order_by = self.order_by()?;
+        let frame = self.frame()?;
+        self.expect_symbol(")")?;
+        Ok(WindowSpec { base, partition_by, order_by, frame })
     }
 
     fn frame(&mut self) -> Result<Option<Frame>> {
@@ -1333,7 +1496,11 @@ fn number(token: &Token, sign: &str) -> Result<Value> {
     value.ok_or_else(|| err!(Syntax, "{text} is too big").at(token.span))
 }
 
-const STATEMENTS: [&str; 19] = [
+/// The words that a query can begin with.
+const QUERY: [&str; 3] = ["select", "with", "values"];
+
+const STATEMENTS: [&str; 20] = [
+    "truncate",
     "vacuum",
     "select",
     "insert",
@@ -1412,6 +1579,14 @@ mod tests {
             "select * from generate_series(1, 10) as g (n) where n in (select x from (select 1) s (x))",
             "insert into t (a, b) values (1, 2), (3, default_value) on conflict (a) do update set b = excluded.b where t.b > 1 returning *",
             "insert into t select * from u on conflict do nothing",
+            "select distinct on (a, b + 1) * from t where a > all (select 1) or a = any (select 2) or a < any (select 3)",
+            "select sum(x) over w, rank() over (w order by y) from t window w as (partition by z), v as (w rows 1 preceding)",
+            "select string_agg(x, ', ' order by y desc, x), -2 ^ 2 * 3, mod(a, b), position('b' in a), substring(a from 2 for 3)",
+            "select left(a, 1), right(b, 2), trim(leading 'x' from a), trim(both from a), trim('y' from a), trim(a) from t offset 1 rows fetch next 2 rows only",
+            "alter table t alter column a set not null",
+            "alter table t add constraint c foreign key (a) references u",
+            "create table t (a integer generated always as identity primary key)",
+            "truncate table t",
             "update t as x set a = a + 1, b = null where a > 1 returning a as z",
             "delete from t where a = 1",
             "create table if not exists t (a integer primary key, b text not null unique default 'x' check (b <> ''), c real references u (x) on delete cascade, primary key (a, b), unique (c), check (a > 1), foreign key (a) references v on delete set null)",

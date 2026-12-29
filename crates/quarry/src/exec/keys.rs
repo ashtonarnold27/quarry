@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use crate::codec::encode_key;
 use crate::error::Result;
 use crate::exec::eval::Env;
-use crate::plan::Scalar;
+use crate::plan::{Scalar, SortKey};
 use crate::util::{FastHasher, FastMap};
 use crate::value::Value;
 
@@ -85,16 +85,9 @@ pub fn eval_into(
     Ok(())
 }
 
-/// How to sort by one expression.
-pub struct SortBy {
-    pub expr: Scalar,
-    pub descending: bool,
-    pub nulls_first: bool,
-}
-
 /// Turns the sort keys of a row into bytes that compare the right way round,
 /// so that sorting compares nothing but bytes.
-pub fn sort_bytes(keys: &[SortBy], row: &[Value], env: &dyn Env) -> Result<Vec<u8>> {
+pub fn sort_bytes(keys: &[SortKey], row: &[Value], env: &dyn Env) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(keys.len() * 10);
     for key in keys {
         let value = key.expr.eval(row, env)?;

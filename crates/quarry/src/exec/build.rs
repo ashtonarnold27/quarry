@@ -9,7 +9,6 @@ use std::rc::Rc;
 use super::access::{Jumper, Reader, Scan, Test, take_tests};
 use super::aggregate::{HashAggregate, SortedAggregate};
 use super::join::{HashJoin, IndexJoin, Lateral, MergeJoin, NestedLoop};
-use super::keys::SortBy;
 use super::memory::Held;
 use super::relational::*;
 use super::sieve::Sieve;
@@ -353,8 +352,8 @@ impl Builder<'_> {
         Some(resolved)
     }
 
-    fn sort_keys(&mut self, keys: &[SortKey], layout: &[ColId]) -> Vec<SortBy> {
-        let by = |key: &SortKey| SortBy {
+    fn sort_keys(&mut self, keys: &[SortKey], layout: &[ColId]) -> Vec<SortKey> {
+        let by = |key: &SortKey| SortKey {
             expr: self.resolve(&key.expr, layout),
             descending: key.descending,
             nulls_first: key.nulls_first,
@@ -369,6 +368,7 @@ impl Builder<'_> {
                 arg: aggregate.arg.as_ref().map(|e| self.resolve(e, layout)),
                 filter: aggregate.filter.as_ref().map(|e| self.resolve(e, layout)),
                 separator: aggregate.separator.clone(),
+                order: self.sort_keys(&aggregate.order, layout),
                 ..*aggregate
             });
         }

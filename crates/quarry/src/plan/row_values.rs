@@ -1,9 +1,10 @@
-//! Rows of values, such as `(year, month) < (2024, 5)`.
+//! Rows of values, such as `(year, month) < (2024, 5)`, and comparisons with
+//! `ANY` or `ALL` rows of a query.
 //!
 //! They are another way to write conditions on single values, and turn into
 //! those before anything is bound. So nothing else has to know them.
 
-use crate::error::{Result, err};
+use crate::error::{Result, Span, err};
 use crate::sql::ast::*;
 use crate::value::Value;
 
@@ -27,7 +28,18 @@ pub fn expand(expr: &Expr) -> Result<Option<Expr>> {
             not(any, *negated)
         }
         ExprKind::InQuery { expr: value, query, negated } if is_row(value) => {
-            not(found_in(value, query), *negated)
+            let ExprKind::Row(values) = &value.kind else { unreachable!("just looked") };
+            not(found_in(BinaryOp::Eq, values, query, value.span), *negated)
+        }
+        ExprKind::Quantified { op, all, expr: value, query } => {
+            let op = if *all { op.opposite() } else { *op };
+            let one = std::slice::from_ref(&**value);
+            let values = if let ExprKind::Row(values) = &value.kind { values } else { one };
+            if !matches!(op, BinaryOp::Eq) && values.len() > 1 {
+                return Err(err!(Unsupported, "a row of values can only be = ANY or <> ALL"));
+            }
+            // It holds for all if there is none for which it does not.
+            not(found_in(op, values, query, value.span), *all)
         }
         _ => return Ok(None),
     };
@@ -94,28 +106,31 @@ fn compare(op: BinaryOp, left: &Expr, right: &Expr) -> Result<Expr> {
 
 /// `(a, b) IN (query)` is true if the query has a row with these values. If it
 /// has none, but one that might be the same if a `NULL` were known, the answer
-/// is `NULL`.
-fn found_in(row: &Expr, query: &Query) -> Expr {
-    let null = Expr { kind: ExprKind::Literal(Value::Null), span: row.span };
-    let perhaps = binary(BinaryOp::And, has_row(row, query, true), null);
-    binary(BinaryOp::Or, has_row(row, query, false), perhaps)
+/// is `NULL`. The same goes for other comparisons.
+fn found_in(op: BinaryOp, values: &[Expr], query: &Query, span: Span) -> Expr {
+    let null = Expr { kind: ExprKind::Literal(Value::Null), span };
+    let perhaps = binary(BinaryOp::And, has_row(op, values, query, span, true), null);
+    binary(BinaryOp::Or, has_row(op, values, query, span, false), perhaps)
 }
 
-fn has_row(row: &Expr, query: &Query, perhaps: bool) -> Expr {
-    let ExprKind::Row(values) = &row.kind else { unreachable!("the caller has looked") };
+fn has_row(op: BinaryOp, values: &[Expr], query: &Query, span: Span, perhaps: bool) -> Expr {
     // No other name can look like these.
     let table = Ident::new("(row)");
     let columns: Vec<_> = (1..=values.len()).map(|i| Ident::new(format!("({i})"))).collect();
     let same = values.iter().zip(&columns).map(|(value, name)| {
         let kind = ExprKind::Column { table: Some(table.clone()), name: name.clone() };
-        binary(BinaryOp::Eq, value.clone(), Expr { kind, span: value.span })
+        binary(op, value.clone(), Expr { kind, span: value.span })
     });
     let same = same.reduce(|all, next| binary(BinaryOp::And, all, next)).expect("a row has values");
     let unknown = ExprKind::IsNull { expr: Box::new(same.clone()), negated: false };
     let select = Select {
         distinct: false,
-        items: vec![SelectItem::Expr { expr: literal(true, row), alias: None }],
-        filter: Some(if perhaps { Expr { kind: unknown, span: row.span } } else { same }),
+        distinct_on: Vec::new(),
+        items: vec![SelectItem::Expr {
+            expr: Expr { kind: ExprKind::Literal(Value::Boolean(true)), span },
+            alias: None,
+        }],
+        filter: Some(if perhaps { Expr { kind: unknown, span } } else { same }),
         from: Some(TableRef::Derived {
             query: Box::new(query.clone()),
             lateral: false,
@@ -124,6 +139,7 @@ fn has_row(row: &Expr, query: &Query, perhaps: bool) -> Expr {
         }),
         group_by: Vec::new(),
         having: None,
+        windows: Vec::new(),
     };
     let query = Query {
         with: Vec::new(),
@@ -133,5 +149,5 @@ fn has_row(row: &Expr, query: &Query, perhaps: bool) -> Expr {
         limit: None,
         offset: None,
     };
-    Expr { kind: ExprKind::Exists(Box::new(query)), span: row.span }
+    Expr { kind: ExprKind::Exists(Box::new(query)), span }
 }

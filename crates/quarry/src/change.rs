@@ -188,6 +188,12 @@ impl<'a> Changes<'a> {
             index.tree().insert(self.txn, &index_key(table, index, row, rowid)?, &[])?;
         }
         table.tree().insert(self.txn, &key, &table.encode_row(row))?;
+        self.want_parents(table, row, old);
+        Ok(())
+    }
+
+    /// Notes which other rows must exist for this one.
+    fn want_parents(&mut self, table: &Table, row: &Row, old: Option<&Row>) {
         for (i, foreign) in table.foreign_keys.iter().enumerate() {
             let values: Vec<_> = foreign.columns.iter().map(|&c| row[c].clone()).collect();
             let same = old.is_some_and(|old| {
@@ -197,7 +203,6 @@ impl<'a> Changes<'a> {
                 self.wanted.insert((table.name.clone(), i, values));
             }
         }
-        Ok(())
     }
 
     /// The row that has the same values in a unique index. `NULL` is never the
@@ -274,6 +279,19 @@ impl<'a> Changes<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Checks all rows of a table that has got new rules.
+    pub fn recheck(&mut self, table: &Arc<Table>) -> Result<()> {
+        let mut cursor = table.tree().cursor();
+        cursor.first(self.txn)?;
+        while let Some(entry) = cursor.entry() {
+            let row = table.decode_row(key_rowid(entry.key)?, &entry.value(self.txn)?)?;
+            self.check_row(table, &row)?;
+            self.want_parents(table, &row, None);
+            cursor.next(self.txn)?;
+        }
+        self.finish()
     }
 
     /// Checks foreign keys and follows `ON DELETE`. Call it once per statement.

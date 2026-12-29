@@ -164,6 +164,12 @@ pub enum AggregateFunction {
     StringAgg,
     BoolAnd,
     BoolOr,
+    /// The variance, or its root. A sample of `n` values has `n - 1` degrees
+    /// of freedom.
+    Spread {
+        root: bool,
+        sample: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +180,8 @@ pub struct Aggregate {
     pub separator: Option<Arc<str>>,
     pub distinct: bool,
     pub filter: Option<Scalar>,
+    /// The order of the values, for a function that cares.
+    pub order: Vec<SortKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,6 +478,7 @@ impl Logical {
                 groups.iter().for_each(|(_, e)| f(e));
                 for (_, aggregate) in aggregates {
                     aggregate.arg.iter().chain(&aggregate.filter).for_each(&mut *f);
+                    aggregate.order.iter().for_each(|key| f(&key.expr));
                 }
             }
             Self::Window { calls, .. } => {
@@ -501,6 +510,7 @@ impl Logical {
                 groups.iter_mut().for_each(|(_, e)| f(e));
                 for (_, aggregate) in aggregates {
                     aggregate.arg.iter_mut().chain(&mut aggregate.filter).for_each(&mut *f);
+                    aggregate.order.iter_mut().for_each(|key| f(&mut key.expr));
                 }
             }
             Self::Window { calls, .. } => {
@@ -681,6 +691,10 @@ impl AggregateFunction {
             Self::StringAgg => "string_agg",
             Self::BoolAnd => "bool_and",
             Self::BoolOr => "bool_or",
+            Self::Spread { root: true, sample: true } => "stddev",
+            Self::Spread { root: true, sample: false } => "stddev_pop",
+            Self::Spread { root: false, sample: true } => "variance",
+            Self::Spread { root: false, sample: false } => "var_pop",
         }
     }
 }
@@ -689,7 +703,11 @@ impl Aggregate {
     pub fn show(&self, columns: &Columns) -> String {
         let arg = self.arg.as_ref().map_or("*".into(), |a| a.show(columns));
         let distinct = if self.distinct { "DISTINCT " } else { "" };
-        let mut text = format!("{}({distinct}{arg})", self.function.name());
+        let mut order = String::new();
+        if !self.order.is_empty() {
+            order = format!(" ORDER BY {}", show_keys(&self.order, columns));
+        }
+        let mut text = format!("{}({distinct}{arg}{order})", self.function.name());
         if let Some(filter) = &self.filter {
             let _ = write!(text, " FILTER ({})", filter.show(columns));
         }

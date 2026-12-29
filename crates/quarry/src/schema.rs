@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::catalog::{self, Catalog, Index, Table, View};
-use crate::change::{bind_checks, build_index, parent_columns};
+use crate::change::{Changes, bind_checks, build_index, parent_columns};
 use crate::codec::{key_rowid, rowid_key};
 use crate::error::{Result, err, fail};
 use crate::exec::eval::NoEnv;
@@ -293,7 +293,46 @@ fn alter(
             Ok(format!("Renamed column {from} to {to}"))
         }
         TableChange::DropColumn(column) => drop_column(txn, catalog, &table, column),
+        TableChange::SetNotNull { column, not_null } => {
+            let at = table.column(column)?;
+            if !not_null && table.primary_key.contains(&at) {
+                let error = err!(Constraint, "{column} belongs to the primary key of {name}");
+                return Err(error.at(column.span));
+            }
+            constrain(txn, catalog, &table, |table| table.columns[at].not_null = *not_null)?;
+            let may = if *not_null { "can no longer" } else { "can now" };
+            Ok(format!("{column} {may} be NULL"))
+        }
+        TableChange::AddConstraint(constraint) => {
+            if let TableConstraint::PrimaryKey(_) | TableConstraint::Unique(_) = constraint {
+                let error = err!(Unsupported, "a table gets its keys when it is made");
+                return Err(error.at(name.span).hint("CREATE UNIQUE INDEX does the same"));
+            }
+            constrain(txn, catalog, &table, |table| table.constraints.push(constraint.clone()))?;
+            Ok(format!("Added a constraint to {name}"))
+        }
     }
+}
+
+/// Changes the rules for the rows of a table, and checks those that exist.
+fn constrain(
+    txn: &mut Txn,
+    catalog: &mut Catalog,
+    table: &Table,
+    change: impl FnOnce(&mut CreateTable),
+) -> Result<()> {
+    let mut definition = table.definition.clone();
+    change(&mut definition);
+    let mut new = Table::from_definition(&definition, table.root)?;
+    new.indexes.clone_from(&table.indexes);
+    new.computed.clone_from(&table.computed);
+    new.stats.clone_from(&table.stats);
+    let new = Arc::new(new);
+    bind_checks(catalog, &new)?;
+    catalog::save_table(txn, &new)?;
+    catalog.tables.insert(new.name.clone(), new.clone());
+    check_foreign_keys(catalog, &new)?;
+    Changes::new(txn, Arc::new(catalog.clone()), &NoEnv).recheck(&new)
 }
 
 fn add_column(
@@ -457,7 +496,8 @@ fn rename_in(expr: &mut Expr, change: &dyn Fn(&mut Option<Ident>, &mut Ident)) {
         ExprKind::Unary { expr, .. }
         | ExprKind::IsNull { expr, .. }
         | ExprKind::Cast { expr, .. }
-        | ExprKind::InQuery { expr, .. } => inside(expr),
+        | ExprKind::InQuery { expr, .. }
+        | ExprKind::Quantified { expr, .. } => inside(expr),
         ExprKind::Binary { left, right, .. } => {
             inside(left);
             inside(right);

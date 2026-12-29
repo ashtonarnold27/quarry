@@ -712,7 +712,8 @@ fn unnest_aggregate(
     columns: &mut Columns,
 ) -> Option<(Logical, Vec<Scalar>, Vec<ColId>)> {
     let own = |a: &Aggregate| {
-        let mut parts = a.arg.iter().chain(&a.filter);
+        let order = a.order.iter().map(|key| &key.expr);
+        let mut parts = a.arg.iter().chain(&a.filter).chain(order);
         parts.all(|e| !e.columns().iter().any(|id| free.contains(id)))
     };
     if !aggregates.iter().all(|(_, a)| own(a)) {

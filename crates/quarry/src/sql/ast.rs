@@ -71,6 +71,13 @@ pub enum ExprKind {
         query: Box<Query>,
         negated: bool,
     },
+    /// `expr op ANY (query)`, or `ALL`.
+    Quantified {
+        op: BinaryOp,
+        all: bool,
+        expr: Box<Expr>,
+        query: Box<Query>,
+    },
     Exists(Box<Query>),
     Subquery(Box<Query>),
     Case {
@@ -95,12 +102,23 @@ pub struct Call {
     /// `count(*)`
     pub star: bool,
     pub distinct: bool,
+    /// The order in which `string_agg` meets its values.
+    pub order_by: Vec<OrderItem>,
     pub filter: Option<Expr>,
     pub over: Option<WindowSpec>,
 }
 
+impl Call {
+    pub fn new(name: Ident, args: Vec<Expr>) -> Self {
+        let order_by = Vec::new();
+        Self { name, args, star: false, distinct: false, order_by, filter: None, over: None }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowSpec {
+    /// The window of the `WINDOW` clause that this one begins with.
+    pub base: Option<Ident>,
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderItem>,
     pub frame: Option<Frame>,
@@ -196,6 +214,19 @@ impl BinaryOp {
         )
     }
 
+    /// The comparison that is true where this one is false.
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Eq => Self::NotEq,
+            Self::NotEq => Self::Eq,
+            Self::Less => Self::GreaterEq,
+            Self::LessEq => Self::Greater,
+            Self::Greater => Self::LessEq,
+            Self::GreaterEq => Self::Less,
+            other => other,
+        }
+    }
+
     /// The operator that means the same with its sides exchanged.
     pub fn flipped(self) -> Self {
         match self {
@@ -210,7 +241,9 @@ impl BinaryOp {
 
 pub const NOT: u8 = 3;
 pub const COMPARISON: u8 = 4;
-pub const NEGATE: u8 = 8;
+/// `^`, which is a call of `power`.
+pub const POWER: u8 = 8;
+pub const NEGATE: u8 = 9;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrderItem {
@@ -271,11 +304,15 @@ impl SetOp {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Select {
     pub distinct: bool,
+    /// `DISTINCT ON`: only the first row for each value of these.
+    pub distinct_on: Vec<Expr>,
     pub items: Vec<SelectItem>,
     pub from: Option<TableRef>,
     pub filter: Option<Expr>,
     pub group_by: Vec<Grouping>,
     pub having: Option<Expr>,
+    /// `WINDOW name AS (…)`
+    pub windows: Vec<(Ident, WindowSpec)>,
 }
 
 /// One part of `GROUP BY`. Several parts combine in every way.
@@ -412,6 +449,8 @@ pub enum TableChange {
     RenameTo(Ident),
     RenameColumn { from: Ident, to: Ident },
     DropColumn(Ident),
+    SetNotNull { column: Ident, not_null: bool },
+    AddConstraint(TableConstraint),
 }
 
 #[derive(Clone, Debug, PartialEq)]

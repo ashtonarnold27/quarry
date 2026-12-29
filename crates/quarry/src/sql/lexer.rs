@@ -30,9 +30,9 @@ pub struct Token<'a> {
 }
 
 /// Longer symbols come first, so that `<=` is not read as `<`.
-const SYMBOLS: [&str; 22] = [
+const SYMBOLS: [&str; 23] = [
     "<=", ">=", "<>", "!=", "||", "::", "(", ")", ",", ".", ";", "+", "-", "*", "/", "%", "=", "<",
-    ">", "[", "]", ":",
+    ">", "[", "]", ":", "^",
 ];
 
 /// All tokens and comments, closed by an `End`.

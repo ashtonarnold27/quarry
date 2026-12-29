@@ -4,11 +4,11 @@ use std::collections::BinaryHeap;
 use std::rc::Rc;
 
 use super::access::passes;
-use super::keys::{KeyTable, SortBy, eval_into, sort_bytes};
+use super::keys::{KeyTable, eval_into, sort_bytes};
 use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, fail};
-use crate::plan::Scalar;
+use crate::plan::{Scalar, SortKey};
 use crate::value::{Row, Value};
 
 pub struct Values {
@@ -152,7 +152,7 @@ impl Operator for Limit {
 /// next one to drop.
 pub struct Sort {
     pub input: BoxedOperator,
-    pub keys: Vec<SortBy>,
+    pub keys: Vec<SortKey>,
     pub limit: Option<u64>,
     pub sorted: Option<std::vec::IntoIter<Row>>,
     pub held: Held,

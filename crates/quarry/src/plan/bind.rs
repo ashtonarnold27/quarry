@@ -51,11 +51,14 @@ struct Calls {
     windows: Option<Vec<(ColId, WindowCall)>>,
     /// Calls of `grouping()`, which only make sense once the groups are known.
     groupings: Vec<(ColId, Vec<Scalar>, Span)>,
+    /// The `WINDOW` clause.
+    named: Vec<(Ident, ast::WindowSpec)>,
 }
 
 impl Calls {
     fn none(place: &'static str) -> Self {
-        Self { place, aggregates: None, windows: None, groupings: Vec::new() }
+        let (groupings, named) = (Vec::new(), Vec::new());
+        Self { place, aggregates: None, windows: None, groupings, named }
     }
 }
 
@@ -389,6 +392,7 @@ impl<'a> Binder<'a> {
             aggregates: Some(Vec::new()),
             windows: Some(Vec::new()),
             groupings: Vec::new(),
+            named: select.windows.clone(),
         };
         let mut items = Vec::new();
         // The spans of items, to point at one that is not grouped.
@@ -445,6 +449,18 @@ impl<'a> Binder<'a> {
             keys.push(sort_key(expr, item));
             selected.push(place);
         }
+        calls.place = "DISTINCT ON";
+        let mut first_of = Vec::new();
+        for expr in &select.distinct_on {
+            let named = match ordinal(expr, items.len(), "DISTINCT ON")? {
+                Some(place) => Some(place),
+                None => selected_item(expr, &items)?,
+            };
+            first_of.push(match named {
+                Some(place) => items[place].1.clone(),
+                None => self.expr(expr, &scope, &mut calls)?,
+            });
+        }
 
         let mut places = places.into_iter();
         let sets: Vec<Vec<usize>> =
@@ -482,6 +498,9 @@ impl<'a> Binder<'a> {
             for (key, item) in keys.iter_mut().zip(order_by) {
                 regroup(&mut key.expr, item.expr.span)?;
             }
+            for (expr, source) in first_of.iter_mut().zip(&select.distinct_on) {
+                regroup(expr, source.span)?;
+            }
             for (_, call) in &mut windows {
                 let exprs = call.args.iter_mut().chain(&mut call.partition);
                 for expr in exprs.chain(call.order.iter_mut().map(|key| &mut key.expr)) {
@@ -497,6 +516,18 @@ impl<'a> Binder<'a> {
         }
         if !windows.is_empty() {
             plan = Logical::Window { input: Box::new(plan), calls: windows };
+        }
+        if !first_of.is_empty() {
+            let order = keys.iter().zip(&selected).map(|(key, place)| {
+                let expr = place.map_or(&key.expr, |i| &items[i].1).clone();
+                SortKey { expr, ..*key }
+            });
+            let order: Vec<_> = order.collect();
+            if !order.iter().take(first_of.len()).all(|key| first_of.contains(&key.expr)) {
+                let error = err!(Name, "ORDER BY must begin with the columns of DISTINCT ON");
+                return Err(error.at(order_by[0].expr.span));
+            }
+            plan = self.first_rows(plan, first_of, order);
         }
 
         let own = plan.columns();
@@ -551,6 +582,20 @@ impl<'a> Binder<'a> {
             plan = Logical::Project { input: Box::new(plan), exprs: pass };
         }
         Ok(BoundQuery { plan, outputs })
+    }
+
+    /// `DISTINCT ON`: the first row for each value of `of`.
+    fn first_rows(&mut self, plan: Logical, of: Vec<Scalar>, order: Vec<SortKey>) -> Logical {
+        let call = WindowCall {
+            function: WindowFunction::RowNumber,
+            args: Vec::new(),
+            partition: of,
+            order,
+            frame: None,
+        };
+        let place = self.columns.add("row_number", Some(Type::Integer));
+        let plan = Logical::Window { input: Box::new(plan), calls: vec![(place, call)] };
+        plan.filter(vec![Scalar::binary(BinaryOp::Eq, Scalar::Column(place), number(1))])
     }
 
     /// The id for the result of an expression. A plain column of the input keeps
@@ -1452,6 +1497,7 @@ impl<'a> Binder<'a> {
                 }
                 not(Scalar::InList { expr: Box::new(value), list: items }, *negated)
             }
+            ExprKind::Quantified { .. } => unreachable!("it was expanded"),
             ExprKind::InQuery { expr, query, negated } => {
                 let value = self.expr(expr, scope, calls)?;
                 let bound = self.bind_query(query, Some(scope))?;
@@ -1675,14 +1721,16 @@ impl<'a> Binder<'a> {
         };
         let ty = arg.as_ref().and_then(|a| a.ty(&self.columns));
         match function {
-            AggregateFunction::Sum | AggregateFunction::Avg => match ty {
-                None | Some(Type::Real) => {}
-                Some(Type::Integer) if function == AggregateFunction::Sum => {}
-                Some(Type::Integer) => {
-                    arg = arg.map(|a| Scalar::Cast(Box::new(a), Type::Real));
+            AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Spread { .. } => {
+                match ty {
+                    None | Some(Type::Real) => {}
+                    Some(Type::Integer) if function == AggregateFunction::Sum => {}
+                    Some(Type::Integer) => {
+                        arg = arg.map(|a| Scalar::Cast(Box::new(a), Type::Real));
+                    }
+                    Some(ty) => fail!(Type, "{name}() needs numbers, not {ty}"),
                 }
-                Some(ty) => fail!(Type, "{name}() needs numbers, not {ty}"),
-            },
+            }
             AggregateFunction::BoolAnd | AggregateFunction::BoolOr => {
                 if let Some(ty) = ty.filter(|ty| *ty != Type::Boolean) {
                     fail!(Type, "{name}() needs conditions, not {ty}");
@@ -1704,9 +1752,20 @@ impl<'a> Binder<'a> {
             Some(filter) => Some(self.condition(filter, scope, &mut Calls::none("FILTER"))?),
             None => None,
         };
+        let mut order = Vec::new();
+        for item in &call.order_by {
+            order.push(sort_key(self.expr(&item.expr, scope, &mut inner)?, item));
+        }
+        if call.distinct && order.iter().any(|key| Some(&key.expr) != arg.as_ref()) {
+            fail!(Unsupported, "with DISTINCT, {name}() can only ORDER BY its first argument");
+        }
+        // To all others it is the same.
+        if function != AggregateFunction::StringAgg {
+            order.clear();
+        }
         // The smallest of the distinct values is the smallest of all values.
         let same = matches!(function, AggregateFunction::Min | AggregateFunction::Max);
-        Ok(Aggregate { function, arg, separator, distinct: call.distinct && !same, filter })
+        Ok(Aggregate { function, arg, separator, distinct: call.distinct && !same, filter, order })
     }
 
     fn window(
@@ -1722,8 +1781,15 @@ impl<'a> Binder<'a> {
             return Err(err!(Name, "window functions are not allowed in {}", calls.place)
                 .hint("compute it in a subquery and use its result outside"));
         };
-        if call.distinct || call.filter.is_some() {
-            fail!(Unsupported, "window functions cannot use DISTINCT or FILTER");
+        let whole;
+        let over = if over.base.is_some() {
+            whole = named_window(over, &calls.named)?;
+            &whole
+        } else {
+            over
+        };
+        if call.distinct || call.filter.is_some() || !call.order_by.is_empty() {
+            fail!(Unsupported, "window functions cannot use DISTINCT, FILTER or an inner ORDER BY");
         }
         let mut args = Vec::new();
         for arg in &call.args {
@@ -1739,12 +1805,14 @@ impl<'a> Binder<'a> {
                     fail!(Type, "{name}() takes {wanted} arguments, not {}", args.len());
                 }
                 let ty = args.first().and_then(|a| a.ty(&self.columns));
-                if matches!(function, AggregateFunction::Sum | AggregateFunction::Avg)
+                let takes_reals =
+                    matches!(function, AggregateFunction::Avg | AggregateFunction::Spread { .. });
+                if (takes_reals || function == AggregateFunction::Sum)
                     && let Some(ty) = ty.filter(|ty| !ty.is_numeric())
                 {
                     fail!(Type, "{name}() needs numbers, not {ty}");
                 }
-                if function == AggregateFunction::Avg {
+                if takes_reals {
                     args =
                         args.into_iter().map(|a| Scalar::Cast(Box::new(a), Type::Real)).collect();
                 }
@@ -1823,8 +1891,31 @@ fn aggregate_named(name: &str, star: bool) -> Option<AggregateFunction> {
         "string_agg" | "group_concat" => AggregateFunction::StringAgg,
         "bool_and" => AggregateFunction::BoolAnd,
         "bool_or" => AggregateFunction::BoolOr,
+        "stddev" | "stddev_samp" => AggregateFunction::Spread { root: true, sample: true },
+        "stddev_pop" => AggregateFunction::Spread { root: true, sample: false },
+        "variance" | "var_samp" => AggregateFunction::Spread { root: false, sample: true },
+        "var_pop" => AggregateFunction::Spread { root: false, sample: false },
         _ => return None,
     })
+}
+
+/// A window that begins with one of the `WINDOW` clause.
+fn named_window(
+    over: &ast::WindowSpec,
+    named: &[(Ident, ast::WindowSpec)],
+) -> Result<ast::WindowSpec> {
+    let Some(name) = &over.base else { return Ok(over.clone()) };
+    let Some(at) = named.iter().position(|(other, _)| other == name) else {
+        return Err(err!(Name, "there is no window {name}").at(name.span));
+    };
+    // One can build only on those before it.
+    let base = named_window(&named[at].1, &named[..at])?;
+    if !over.partition_by.is_empty() || (!over.order_by.is_empty() && !base.order_by.is_empty()) {
+        return Err(err!(Name, "window {name} has these already").at(name.span));
+    }
+    let order_by = if over.order_by.is_empty() { &base.order_by } else { &over.order_by }.clone();
+    let frame = over.frame.or(base.frame);
+    Ok(ast::WindowSpec { base: None, partition_by: base.partition_by, order_by, frame })
 }
 
 /// A window function, with the fewest and the most arguments.
@@ -1849,7 +1940,7 @@ fn aggregate_type(
 ) -> Option<Type> {
     match function {
         AggregateFunction::CountRows | AggregateFunction::Count => Some(Type::Integer),
-        AggregateFunction::Avg => Some(Type::Real),
+        AggregateFunction::Avg | AggregateFunction::Spread { .. } => Some(Type::Real),
         AggregateFunction::StringAgg => Some(Type::Text),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr => Some(Type::Boolean),
         AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max => {
