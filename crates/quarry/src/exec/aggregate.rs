@@ -1,0 +1,250 @@
+//! `GROUP BY` and aggregate functions.
+
+use super::access::passes;
+use super::keys::{KeyTable, eval_into};
+use super::{BoxedOperator, Ctx, Operator};
+use crate::error::{Result, err};
+use crate::plan::{Aggregate, AggregateFunction, Scalar};
+use crate::util::FastSet;
+use crate::value::{Row, Value};
+
+/// The state of one aggregate over one group.
+#[derive(Clone)]
+pub enum Accumulator {
+    Count(i64),
+    /// Wide enough that only the final result can overflow.
+    Integers(i128, bool),
+    Reals(RealSum, i64),
+    Average(RealSum, i64),
+    Best(Value, std::cmp::Ordering),
+    Texts(Option<String>, String),
+    /// Folds with `AND` or `OR`: stops mattering once it meets the value.
+    Until(Option<bool>, bool),
+}
+
+/// Neumaier's sum: carries the rounding errors along, so that the order of the
+/// rows hardly matters.
+#[derive(Clone, Copy, Default)]
+pub struct RealSum {
+    sum: f64,
+    lost: f64,
+}
+
+impl RealSum {
+    fn add(&mut self, value: f64) {
+        let total = self.sum + value;
+        self.lost += if self.sum.abs() >= value.abs() {
+            (self.sum - total) + value
+        } else {
+            (value - total) + self.sum
+        };
+        self.sum = total;
+    }
+
+    fn total(self) -> Result<f64> {
+        let total = self.sum + self.lost;
+        if total.is_finite() { Ok(total) } else { Err(err!(Runtime, "the sum is out of range")) }
+    }
+}
+
+impl Accumulator {
+    pub fn new(function: AggregateFunction, separator: &str) -> Self {
+        use std::cmp::Ordering::{Greater, Less};
+        match function {
+            AggregateFunction::CountRows | AggregateFunction::Count => Self::Count(0),
+            // Turns into Reals at the first real.
+            AggregateFunction::Sum => Self::Integers(0, false),
+            AggregateFunction::Avg => Self::Average(RealSum::default(), 0),
+            AggregateFunction::Min => Self::Best(Value::Null, Less),
+            AggregateFunction::Max => Self::Best(Value::Null, Greater),
+            AggregateFunction::StringAgg => Self::Texts(None, separator.into()),
+            AggregateFunction::BoolAnd => Self::Until(None, false),
+            AggregateFunction::BoolOr => Self::Until(None, true),
+        }
+    }
+
+    /// Adds a value that is not `NULL`.
+    pub fn add(&mut self, value: &Value) {
+        match self {
+            Self::Count(count) => *count += 1,
+            Self::Integers(sum, any) => match value {
+                Value::Integer(i) => (*sum, *any) = (*sum + i128::from(*i), true),
+                Value::Real(r) => {
+                    let mut sum = RealSum::default();
+                    sum.add(*r);
+                    *self = Self::Reals(sum, 1);
+                }
+                _ => {}
+            },
+            Self::Reals(sum, count) | Self::Average(sum, count) => {
+                if let Value::Real(r) = value {
+                    sum.add(*r);
+                    *count += 1;
+                }
+            }
+            Self::Best(best, wanted) => {
+                if best.is_null() || value.cmp(best) == *wanted {
+                    *best = value.clone();
+                }
+            }
+            Self::Texts(text, separator) => {
+                let Value::Text(new) = value else { return };
+                match text {
+                    Some(text) => {
+                        text.push_str(separator);
+                        text.push_str(new);
+                    }
+                    None => *text = Some(new.to_string()),
+                }
+            }
+            Self::Until(state, stop) => {
+                let value = value.is_true();
+                *state = Some(if value == *stop { value } else { state.unwrap_or(value) });
+            }
+        }
+    }
+
+    /// The result. Without any value it is `NULL`, or 0 for a count.
+    pub fn result(&self) -> Result<Value> {
+        Ok(match self {
+            Self::Count(count) => Value::Integer(*count),
+            Self::Integers(_, false) => Value::Null,
+            Self::Integers(sum, true) => Value::Integer(
+                i64::try_from(*sum).map_err(|_| err!(Runtime, "integer overflow in sum()"))?,
+            ),
+            Self::Reals(sum, _) => Value::Real(sum.total()?),
+            Self::Average(_, 0) => Value::Null,
+            Self::Average(sum, count) => Value::Real(sum.total()? / *count as f64),
+            Self::Best(best, _) => best.clone(),
+            Self::Texts(text, _) => text.as_deref().map_or(Value::Null, Value::text),
+            Self::Until(state, _) => state.map_or(Value::Null, Value::Boolean),
+        })
+    }
+}
+
+/// All aggregates of one group.
+pub struct Group(Vec<(Accumulator, Option<FastSet<Value>>)>);
+
+impl Group {
+    pub fn new(aggregates: &[Aggregate]) -> Self {
+        let start = |a: &Aggregate| {
+            let separator = a.separator.as_deref().unwrap_or_default();
+            (Accumulator::new(a.function, separator), a.distinct.then(FastSet::default))
+        };
+        Self(aggregates.iter().map(start).collect())
+    }
+
+    fn add(&mut self, aggregates: &[Aggregate], row: &[Value], ctx: &Ctx) -> Result<()> {
+        for (aggregate, (state, seen)) in aggregates.iter().zip(&mut self.0) {
+            if let Some(filter) = &aggregate.filter
+                && !passes(std::slice::from_ref(filter), row, ctx)?
+            {
+                continue;
+            }
+            let Some(arg) = &aggregate.arg else {
+                state.add(&Value::Null);
+                continue;
+            };
+            let value = arg.eval(row, ctx)?;
+            if value.is_null() {
+                continue;
+            }
+            if let Some(seen) = seen
+                && !seen.insert(value.clone())
+            {
+                continue;
+            }
+            state.add(&value);
+        }
+        Ok(())
+    }
+
+    fn finish(&self, mut key: Row) -> Result<Row> {
+        for (state, _) in &self.0 {
+            key.push(state.result()?);
+        }
+        Ok(key)
+    }
+}
+
+pub struct HashAggregate {
+    pub input: BoxedOperator,
+    pub keys: Vec<Scalar>,
+    pub aggregates: Vec<Aggregate>,
+    pub built: Option<(KeyTable, Vec<Group>)>,
+    pub at: usize,
+}
+
+impl Operator for HashAggregate {
+    fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
+        if self.built.is_none() {
+            let mut table = KeyTable::new(self.keys.len());
+            let mut groups = Vec::new();
+            let mut key = Vec::new();
+            while let Some(row) = self.input.next(ctx)? {
+                eval_into(&mut key, &self.keys, &row, ctx)?;
+                let (index, new) = table.insert(&mut key);
+                if new {
+                    groups.push(Group::new(&self.aggregates));
+                }
+                groups[index].add(&self.aggregates, &row, ctx)?;
+            }
+            self.built = Some((table, groups));
+        }
+        let (table, groups) = self.built.as_ref().expect("just built");
+        let Some(group) = groups.get(self.at) else { return Ok(None) };
+        self.at += 1;
+        group.finish(table.key(self.at - 1).to_vec()).map(Some)
+    }
+
+    fn reset(&mut self) {
+        self.input.reset();
+        self.built = None;
+        self.at = 0;
+    }
+}
+
+/// Needs rows of the same group to follow each other. Without keys all rows
+/// are one group, which exists even without rows.
+pub struct SortedAggregate {
+    pub input: BoxedOperator,
+    pub keys: Vec<Scalar>,
+    pub aggregates: Vec<Aggregate>,
+    pub current: Option<(Row, Group)>,
+    pub done: bool,
+}
+
+impl Operator for SortedAggregate {
+    fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.keys.is_empty() && self.current.is_none() {
+            self.current = Some((Vec::new(), Group::new(&self.aggregates)));
+        }
+        let mut key = Vec::new();
+        while let Some(row) = self.input.next(ctx)? {
+            eval_into(&mut key, &self.keys, &row, ctx)?;
+            if let Some((current, group)) = &mut self.current
+                && *current == key
+            {
+                group.add(&self.aggregates, &row, ctx)?;
+                continue;
+            }
+            let mut group = Group::new(&self.aggregates);
+            group.add(&self.aggregates, &row, ctx)?;
+            if let Some((key, done)) = self.current.replace((key, group)) {
+                return done.finish(key).map(Some);
+            }
+            key = Vec::new();
+        }
+        self.done = true;
+        self.current.take().map(|(key, group)| group.finish(key)).transpose()
+    }
+
+    fn reset(&mut self) {
+        self.input.reset();
+        self.current = None;
+        self.done = false;
+    }
+}

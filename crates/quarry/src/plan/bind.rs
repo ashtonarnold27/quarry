@@ -1,0 +1,1807 @@
+//! Binding: gives every name in a syntax tree a meaning, and checks types.
+
+use std::sync::Arc;
+
+use super::scalar::{Scalar, Subquery, SubqueryKind};
+use super::*;
+use crate::catalog::{Catalog, suggest};
+use crate::date;
+use crate::error::{Error, ErrorKind, Span, fail};
+use crate::exec::func::{self, Arg, FUNCTIONS, Function};
+use crate::sql::ast::{
+    BinaryOp, Cte, Expr, ExprKind, Ident, JoinKind, JoinOn, Query, Select, SelectItem, SetExpr,
+    TableRef, UnaryOp,
+};
+
+/// A common table expression is bound anew at each use, so a chain of them can
+/// grow very quickly. This stops it.
+const MAX_COLUMNS: usize = 20_000;
+
+/// A plan and the names of its columns.
+#[derive(Clone, Debug)]
+pub struct BoundQuery {
+    pub plan: Logical,
+    pub outputs: Vec<(String, ColId)>,
+}
+
+/// One table, or something like it, in a `FROM` clause.
+#[derive(Clone, Debug)]
+struct Source {
+    alias: String,
+    columns: Vec<(String, ColId)>,
+}
+
+/// The names that an expression can use.
+#[derive(Clone, Default)]
+struct Scope<'a> {
+    sources: Vec<Source>,
+    /// Columns that `USING` merged into one from another table.
+    hidden: Vec<ColId>,
+    /// Columns that belong to no table, made by `USING` in a full join.
+    merged: Vec<(String, ColId)>,
+    /// The query around a subquery.
+    outer: Option<&'a Scope<'a>>,
+}
+
+/// Which calls an expression may contain, and those found so far.
+struct Calls {
+    /// The clause, for errors.
+    place: &'static str,
+    aggregates: Option<Vec<(ColId, Aggregate)>>,
+    windows: Option<Vec<(ColId, WindowCall)>>,
+}
+
+impl Calls {
+    fn none(place: &'static str) -> Self {
+        Self { place, aggregates: None, windows: None }
+    }
+}
+
+#[derive(Clone)]
+struct CteBinding {
+    name: String,
+    kind: CteKind,
+}
+
+#[derive(Clone)]
+// There are few of them, and they do not live long.
+#[allow(clippy::large_enum_variant)]
+enum CteKind {
+    Query {
+        cte: Cte,
+        recursive: bool,
+    },
+    /// The query being defined, seen from inside itself.
+    Working {
+        id: u32,
+        columns: Vec<(String, Option<Type>)>,
+    },
+}
+
+pub struct Binder<'a> {
+    catalog: &'a Catalog,
+    params: &'a [Value],
+    pub columns: Columns,
+    ctes: Vec<CteBinding>,
+    views: Vec<String>,
+    next_working: u32,
+}
+
+/// Binds an expression that may not refer to anything.
+pub fn bind_constant(expr: &Expr, params: &[Value]) -> Result<Scalar> {
+    let catalog = Catalog::default();
+    let mut binder = Binder::new(&catalog, params);
+    let scalar = binder.expr(expr, &Scope::default(), &mut Calls::none("a constant expression"))?;
+    if scalar.has_subquery() || scalar.is_volatile() {
+        return Err(err!(Unsupported, "only constants are allowed here").at(expr.span));
+    }
+    Ok(scalar)
+}
+
+impl<'a> Binder<'a> {
+    pub fn new(catalog: &'a Catalog, params: &'a [Value]) -> Self {
+        Self {
+            catalog,
+            params,
+            columns: Columns::default(),
+            ctes: Vec::new(),
+            views: Vec::new(),
+            next_working: 0,
+        }
+    }
+
+    pub fn query(&mut self, query: &Query) -> Result<BoundQuery> {
+        self.bind_query(query, None)
+    }
+
+    // Queries.
+
+    fn bind_query(&mut self, query: &Query, outer: Option<&Scope>) -> Result<BoundQuery> {
+        if self.columns.len() > MAX_COLUMNS {
+            fail!(Unsupported, "this query expands to too many columns");
+        }
+        let visible = self.ctes.len();
+        for cte in &query.with {
+            let kind = CteKind::Query { cte: cte.clone(), recursive: query.recursive };
+            self.ctes.push(CteBinding { name: cte.name.name.clone(), kind });
+        }
+        let bound = self.bind_body(query, outer);
+        self.ctes.truncate(visible);
+        let BoundQuery { mut plan, outputs } = bound?;
+        let limit = self.row_count(query.limit.as_ref())?;
+        let offset = self.row_count(query.offset.as_ref())?.unwrap_or(0);
+        if limit.is_some() || offset > 0 {
+            // Limiting first is cheaper than computing columns for rows that
+            // are then thrown away.
+            plan = match plan {
+                Logical::Project { input, exprs } => {
+                    let input = Box::new(Logical::Limit { input, limit, offset });
+                    Logical::Project { input, exprs }
+                }
+                other => Logical::Limit { input: Box::new(other), limit, offset },
+            };
+        }
+        Ok(BoundQuery { plan, outputs })
+    }
+
+    fn row_count(&mut self, expr: Option<&Expr>) -> Result<Option<u64>> {
+        let Some(expr) = expr else { return Ok(None) };
+        let value = bind_constant(expr, self.params)?.eval(&[], &NoEnv)?;
+        match value {
+            Value::Null => Ok(None),
+            Value::Integer(n) if n >= 0 => Ok(Some(n as u64)),
+            _ => Err(err!(Type, "{value} is not a number of rows").at(expr.span)),
+        }
+    }
+
+    fn bind_body(&mut self, query: &Query, outer: Option<&Scope>) -> Result<BoundQuery> {
+        if let SetExpr::Select(select) = &query.body {
+            return self.select(select, &query.order_by, outer);
+        }
+        let BoundQuery { plan, outputs } = self.set_expr(&query.body, outer)?;
+        if query.order_by.is_empty() {
+            return Ok(BoundQuery { plan, outputs });
+        }
+        let source = Source { alias: String::new(), columns: outputs.clone() };
+        let scope = Scope { sources: vec![source], ..Scope::default() };
+        let mut keys = Vec::new();
+        for item in &query.order_by {
+            let expr = match ordinal(&item.expr, outputs.len(), "ORDER BY")? {
+                Some(i) => Scalar::Column(outputs[i].1),
+                None => self.expr(&item.expr, &scope, &mut Calls::none("ORDER BY"))?,
+            };
+            keys.push(sort_key(expr, item));
+        }
+        Ok(BoundQuery { plan: Logical::Sort { input: Box::new(plan), keys }, outputs })
+    }
+
+    fn set_expr(&mut self, body: &SetExpr, outer: Option<&Scope>) -> Result<BoundQuery> {
+        match body {
+            SetExpr::Select(select) => self.select(select, &[], outer),
+            SetExpr::Nested(query) => self.bind_query(query, outer),
+            SetExpr::Values(rows) => self.values(rows, outer),
+            SetExpr::Operation { op, all, left, right } => {
+                let left = self.set_expr(left, outer)?;
+                let right = self.set_expr(right, outer)?;
+                self.combine(*op, *all, left, right)
+            }
+        }
+    }
+
+    fn values(&mut self, rows: &[Vec<Expr>], outer: Option<&Scope>) -> Result<BoundQuery> {
+        let scope = Scope { outer, ..Scope::default() };
+        let width = rows[0].len();
+        let mut bound = Vec::new();
+        let mut types = vec![None; width];
+        for row in rows {
+            if row.len() != width {
+                let span = row[0].span;
+                return Err(err!(Type, "this row has {} values, not {width}", row.len()).at(span));
+            }
+            let mut scalars = Vec::new();
+            for (expr, ty) in row.iter().zip(&mut types) {
+                let scalar = self.expr(expr, &scope, &mut Calls::none("VALUES"))?;
+                *ty = unify(*ty, scalar.ty(&self.columns)).map_err(|e| e.at(expr.span))?;
+                scalars.push(scalar);
+            }
+            bound.push(scalars);
+        }
+        for row in &mut bound {
+            for (scalar, ty) in row.iter_mut().zip(&types) {
+                if let Some(ty) = ty {
+                    *scalar = coerce(std::mem::take(scalar), *ty, &self.columns)?;
+                }
+            }
+        }
+        let names = (1..=width).map(|i| format!("column{i}"));
+        let outputs: Vec<_> =
+            names.zip(types).map(|(n, ty)| (n.clone(), self.columns.add(n, ty))).collect();
+        let columns = outputs.iter().map(|(_, id)| *id).collect();
+        Ok(BoundQuery { plan: Logical::Values { columns, rows: bound }, outputs })
+    }
+
+    fn combine(
+        &mut self,
+        op: SetOp,
+        all: bool,
+        left: BoundQuery,
+        right: BoundQuery,
+    ) -> Result<BoundQuery> {
+        let (l, r) = (left.outputs.len(), right.outputs.len());
+        if l != r {
+            fail!(Type, "both sides of {} need as many columns; they have {l} and {r}", op.name());
+        }
+        let mut types = Vec::new();
+        for ((_, l), (_, r)) in left.outputs.iter().zip(&right.outputs) {
+            types.push(unify(self.columns.get(*l).ty, self.columns.get(*r).ty)?);
+        }
+        let left_plan = self.convert(left.plan, &left.outputs, &types)?;
+        let right_plan = self.convert(right.plan, &right.outputs, &types)?;
+        let outputs: Vec<_> = left
+            .outputs
+            .iter()
+            .zip(types)
+            .map(|((name, _), ty)| (name.clone(), self.columns.add(name, ty)))
+            .collect();
+        let columns: Vec<_> = outputs.iter().map(|(_, id)| *id).collect();
+        let plan = match op {
+            SetOp::Union => {
+                let union = Logical::Union {
+                    inputs: vec![left_plan, right_plan],
+                    columns: columns.clone(),
+                };
+                if all { union } else { distinct(union, &columns) }
+            }
+            _ => {
+                let boxed = |(plan, ids): (Logical, Vec<ColId>)| (Box::new(plan), ids);
+                Logical::SetOp {
+                    op,
+                    all,
+                    left: boxed(left_plan),
+                    right: boxed(right_plan),
+                    columns,
+                }
+            }
+        };
+        Ok(BoundQuery { plan, outputs })
+    }
+
+    /// Gives the columns of a query the wanted types.
+    fn convert(
+        &mut self,
+        plan: Logical,
+        outputs: &[(String, ColId)],
+        types: &[Option<Type>],
+    ) -> Result<(Logical, Vec<ColId>)> {
+        let ids: Vec<_> = outputs.iter().map(|(_, id)| *id).collect();
+        let fits = |(id, ty): (&ColId, &Option<Type>)| {
+            let own = self.columns.get(*id).ty;
+            own.is_none() || own == *ty
+        };
+        if ids.iter().zip(types).all(fits) {
+            return Ok((plan, ids));
+        }
+        let mut exprs: Vec<(ColId, Scalar)> = Vec::new();
+        let mut converted = Vec::new();
+        for ((name, id), ty) in outputs.iter().zip(types) {
+            let mut expr = Scalar::Column(*id);
+            if let Some(ty) = ty {
+                expr = coerce(expr, *ty, &self.columns)?;
+            }
+            let id = if expr == Scalar::Column(*id) { *id } else { self.columns.add(name, *ty) };
+            converted.push(id);
+            exprs.push((id, expr));
+        }
+        Ok((Logical::Project { input: Box::new(plan), exprs }, converted))
+    }
+
+    fn select(
+        &mut self,
+        select: &Select,
+        order_by: &[ast::OrderItem],
+        outer: Option<&Scope>,
+    ) -> Result<BoundQuery> {
+        let (mut plan, mut scope) = match &select.from {
+            Some(from) => self.table_ref(from, outer)?,
+            None => (Logical::Values { columns: vec![], rows: vec![vec![]] }, Scope::default()),
+        };
+        scope.outer = outer;
+        if let Some(filter) = &select.filter {
+            let filter = self.condition(filter, &scope, &mut Calls::none("WHERE"))?;
+            plan = plan.filter(vec![filter]);
+        }
+
+        let mut calls =
+            Calls { place: "SELECT", aggregates: Some(Vec::new()), windows: Some(Vec::new()) };
+        let mut items = Vec::new();
+        // The spans of items, to point at one that is not grouped.
+        let mut spans = Vec::new();
+        for item in &select.items {
+            self.select_item(item, &scope, &mut calls, &mut items)?;
+            let span = match item {
+                SelectItem::Expr { expr, .. } => expr.span,
+                SelectItem::Wildcard(span) => *span,
+                SelectItem::TableWildcard(table) => table.span,
+            };
+            spans.resize(items.len(), span);
+        }
+
+        let mut groups: Vec<(ColId, Scalar)> = Vec::new();
+        for expr in &select.group_by {
+            let group = match ordinal(expr, items.len(), "GROUP BY")? {
+                Some(i) => items[i].1.clone(),
+                None => self.group_expr(expr, &scope, &items)?,
+            };
+            if calls.aggregates.iter().flatten().any(|(id, _)| group.columns().contains(id)) {
+                return Err(err!(Name, "GROUP BY cannot contain an aggregate").at(expr.span));
+            }
+            if !groups.iter().any(|(_, g)| *g == group) {
+                groups.push((self.column_for(&group, &expr.to_string()), group));
+            }
+        }
+        calls.place = "HAVING";
+        let windows = calls.windows.take();
+        let mut having = match &select.having {
+            Some(having) => Some(self.condition(having, &scope, &mut calls)?),
+            None => None,
+        };
+        calls.windows = windows;
+        calls.place = "ORDER BY";
+        let mut keys = Vec::new();
+        for item in order_by {
+            keys.push(sort_key(self.order_expr(&item.expr, &scope, &items, &mut calls)?, item));
+        }
+
+        let aggregates = calls.aggregates.unwrap_or_default();
+        let mut windows = calls.windows.unwrap_or_default();
+        if !groups.is_empty() || !aggregates.is_empty() || having.is_some() {
+            // From here on only the groups and the aggregates exist.
+            let mut made: Vec<_> = aggregates.iter().map(|(id, _)| *id).collect();
+            made.extend(windows.iter().map(|(id, _)| *id));
+            let given = plan.columns();
+            let mut regroup =
+                |expr: &mut Scalar, span| self.regroup(expr, &mut groups, &made, &given, span);
+            for ((_, expr), span) in items.iter_mut().zip(&spans) {
+                regroup(expr, *span)?;
+            }
+            if let (Some(expr), Some(source)) = (&mut having, &select.having) {
+                regroup(expr, source.span)?;
+            }
+            for (key, item) in keys.iter_mut().zip(order_by) {
+                regroup(&mut key.expr, item.expr.span)?;
+            }
+            for (_, call) in &mut windows {
+                let exprs = call.args.iter_mut().chain(&mut call.partition);
+                for expr in exprs.chain(call.order.iter_mut().map(|key| &mut key.expr)) {
+                    regroup(expr, Span::default())?;
+                }
+            }
+            plan = Logical::Aggregate { input: Box::new(plan), groups, aggregates };
+            plan = plan.filter(having.into_iter().collect());
+        }
+        if !windows.is_empty() {
+            plan = Logical::Window { input: Box::new(plan), calls: windows };
+        }
+
+        let mut exprs: Vec<(ColId, Scalar)> = Vec::new();
+        let mut outputs = Vec::new();
+        for (name, expr) in items {
+            let id = match exprs.iter().find(|(_, e)| *e == expr) {
+                Some((id, _)) => *id,
+                None => {
+                    let id = self.column_for(&expr, &name);
+                    exprs.push((id, expr));
+                    id
+                }
+            };
+            outputs.push((name, id));
+        }
+        let shown = exprs.len();
+        // Sort by the output columns, and by extra ones where those are not
+        // enough.
+        for (key, item) in keys.iter_mut().zip(order_by) {
+            let expr = std::mem::take(&mut key.expr);
+            let id = match exprs.iter().find(|(_, e)| *e == expr) {
+                Some((id, _)) => *id,
+                None if select.distinct => {
+                    let error = err!(Name, "with DISTINCT, ORDER BY can only use selected columns");
+                    return Err(error.at(item.expr.span));
+                }
+                None => {
+                    let id = self.column_for(&expr, &item.expr.to_string());
+                    exprs.push((id, expr));
+                    id
+                }
+            };
+            key.expr = Scalar::Column(id);
+        }
+        let pass: Vec<_> =
+            exprs[..shown].iter().map(|(id, _)| (*id, Scalar::Column(*id))).collect();
+        let extra = exprs.len() > shown;
+        plan = Logical::Project { input: Box::new(plan), exprs };
+        if select.distinct {
+            let ids: Vec<_> = pass.iter().map(|(id, _)| *id).collect();
+            plan = distinct(plan, &ids);
+        }
+        if !keys.is_empty() {
+            plan = Logical::Sort { input: Box::new(plan), keys };
+        }
+        if extra {
+            plan = Logical::Project { input: Box::new(plan), exprs: pass };
+        }
+        Ok(BoundQuery { plan, outputs })
+    }
+
+    /// The id for the result of an expression. A plain column keeps its own.
+    fn column_for(&mut self, expr: &Scalar, name: &str) -> ColId {
+        match expr {
+            Scalar::Column(id) => *id,
+            _ => {
+                let ty = expr.ty(&self.columns);
+                self.columns.add(name, ty)
+            }
+        }
+    }
+
+    fn select_item(
+        &mut self,
+        item: &SelectItem,
+        scope: &Scope,
+        calls: &mut Calls,
+        items: &mut Vec<(String, Scalar)>,
+    ) -> Result<()> {
+        let column = |(name, id): &(String, ColId)| (name.clone(), Scalar::Column(*id));
+        match item {
+            SelectItem::Wildcard(span) => {
+                if scope.sources.is_empty() {
+                    return Err(err!(Name, "there is no table to select * from").at(*span));
+                }
+                items.extend(scope.merged.iter().map(column));
+                let all = scope.sources.iter().flat_map(|s| &s.columns);
+                items.extend(all.filter(|(_, id)| !scope.hidden.contains(id)).map(column));
+            }
+            SelectItem::TableWildcard(table) => {
+                let source = scope.sources.iter().find(|s| s.alias == table.name);
+                let source = source.ok_or_else(|| no_source(table, scope))?;
+                items.extend(source.columns.iter().map(column));
+            }
+            SelectItem::Expr { expr, alias } => {
+                let scalar = self.expr(expr, scope, calls)?;
+                let name = alias.as_ref().map_or_else(|| default_name(expr), |a| a.name.clone());
+                items.push((name, scalar));
+            }
+        }
+        Ok(())
+    }
+
+    /// `GROUP BY` sees input columns first, and then names given in `SELECT`.
+    fn group_expr(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        items: &[(String, Scalar)],
+    ) -> Result<Scalar> {
+        let result = self.expr(expr, scope, &mut Calls::none("GROUP BY"));
+        if let (Err(error), ExprKind::Column { table: None, name }) = (&result, &expr.kind)
+            && error.kind() == ErrorKind::Name
+            && let Some((_, item)) = items.iter().find(|(n, _)| *n == name.name)
+        {
+            return Ok(item.clone());
+        }
+        result
+    }
+
+    /// `ORDER BY` sees names given in `SELECT` first, and then input columns.
+    fn order_expr(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope,
+        items: &[(String, Scalar)],
+        calls: &mut Calls,
+    ) -> Result<Scalar> {
+        if let Some(i) = ordinal(expr, items.len(), "ORDER BY")? {
+            return Ok(items[i].1.clone());
+        }
+        if let ExprKind::Column { table: None, name } = &expr.kind
+            && let Some((_, item)) = items.iter().find(|(n, _)| *n == name.name)
+        {
+            return Ok(item.clone());
+        }
+        self.expr(expr, scope, calls)
+    }
+
+    /// Rewrites an expression over input rows to one over groups.
+    fn regroup(
+        &mut self,
+        expr: &mut Scalar,
+        groups: &mut Vec<(ColId, Scalar)>,
+        made: &[ColId],
+        given: &[ColId],
+        span: Span,
+    ) -> Result<()> {
+        replace_groups(expr, groups);
+        for id in expr.columns() {
+            let grouped = groups.iter().any(|(g, _)| *g == id);
+            if grouped || made.contains(&id) || !given.contains(&id) {
+                continue;
+            }
+            // All columns of a table are fixed once its primary key is, so
+            // grouping by the key allows every one of them.
+            if !self.is_determined(id, groups) {
+                let name = self.columns.label(id);
+                let error = err!(Name, "column {name} is not in GROUP BY").at(span);
+                return Err(error.hint(format!(
+                    "a group can have many values of {name}; group by it too, or pick one with \
+                     an aggregate such as max({name})"
+                )));
+            }
+            groups.push((id, Scalar::Column(id)));
+        }
+        Ok(())
+    }
+
+    fn is_determined(&self, id: ColId, groups: &[(ColId, Scalar)]) -> bool {
+        let Some(origin) = &self.columns.get(id).origin else { return false };
+        let key = &origin.table.primary_key;
+        let grouped = |part: &usize| {
+            groups.iter().any(|(_, group)| {
+                let Scalar::Column(group) = group else { return false };
+                self.columns.get(*group).origin.as_ref().is_some_and(|other| {
+                    other.instance == origin.instance && other.ordinal == *part
+                })
+            })
+        };
+        !key.is_empty() && key.iter().all(grouped)
+    }
+
+    // Tables.
+
+    fn table_ref<'s>(
+        &mut self,
+        table: &TableRef,
+        outer: Option<&Scope>,
+    ) -> Result<(Logical, Scope<'s>)> {
+        match table {
+            TableRef::Table { name, alias } => {
+                let alias = alias.as_ref().unwrap_or(name);
+                let bound = self.named(name, alias)?;
+                let source = Source { alias: alias.name.clone(), columns: bound.outputs };
+                Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
+            }
+            TableRef::Derived { query, alias, columns } => {
+                let bound = self.bind_query(query, None)?;
+                let columns = rename(bound.outputs, columns, alias)?;
+                self.name_columns(&columns, &alias.name);
+                let source = Source { alias: alias.name.clone(), columns };
+                Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
+            }
+            TableRef::Function { name, args, alias, columns } => {
+                if name.name != "generate_series" {
+                    let error = err!(Name, "there is no table function {name}").at(name.span);
+                    return Err(error.hint("the only one is generate_series(start, stop, step)"));
+                }
+                if !(2..=3).contains(&args.len()) {
+                    return Err(err!(Type, "{name} takes 2 or 3 numbers").at(name.span));
+                }
+                let scope = Scope { outer, ..Scope::default() };
+                let mut bound = Vec::new();
+                for arg in args {
+                    let scalar = self.expr(arg, &scope, &mut Calls::none("FROM"))?;
+                    bound.push(self.coerce_at(scalar, Type::Integer, arg.span)?);
+                }
+                let alias = alias.as_ref().unwrap_or(name);
+                let label = alias.name.clone();
+                let id = self.columns.add(&label, Some(Type::Integer));
+                let columns = rename(vec![(label, id)], columns, alias)?;
+                self.name_columns(&columns, &alias.name);
+                let source = Source { alias: alias.name.clone(), columns };
+                let scope = Scope { sources: vec![source], ..Scope::default() };
+                Ok((Logical::Series { column: id, args: bound }, scope))
+            }
+            TableRef::Join { kind, left, right, on } => self.join(*kind, left, right, on, outer),
+        }
+    }
+
+    /// Plans show columns with the name of the subquery that they come from.
+    fn name_columns(&mut self, columns: &[(String, ColId)], table: &str) {
+        for (name, id) in columns {
+            let info = &mut self.columns.list[*id as usize];
+            if info.table.is_none() {
+                info.name.clone_from(name);
+                info.table = Some(table.into());
+            }
+        }
+    }
+
+    fn join<'s>(
+        &mut self,
+        kind: JoinKind,
+        left: &TableRef,
+        right: &TableRef,
+        on: &JoinOn,
+        outer: Option<&Scope>,
+    ) -> Result<(Logical, Scope<'s>)> {
+        let (left, left_scope) = self.table_ref(left, outer)?;
+        let (right, right_scope) = self.table_ref(right, outer)?;
+        for source in &right_scope.sources {
+            if left_scope.sources.iter().any(|s| s.alias == source.alias) {
+                let alias = &source.alias;
+                let error = err!(Name, "two tables in FROM are called {alias}");
+                return Err(error.hint(format!("give one another name: {alias} AS other")));
+            }
+        }
+        let mut scope: Scope = left_scope.clone();
+        scope.sources.extend(right_scope.sources.iter().cloned());
+        scope.hidden.extend(&right_scope.hidden);
+        scope.merged.extend(right_scope.merged.iter().cloned());
+
+        let mut merged = Vec::new();
+        let on = match on {
+            JoinOn::Nothing => Vec::new(),
+            JoinOn::Expr(expr) => {
+                let scope = Scope { outer, ..scope.clone() };
+                vec![self.condition(expr, &scope, &mut Calls::none("ON"))?]
+            }
+            JoinOn::Using(names) => {
+                let mut on = Vec::new();
+                for name in names {
+                    let l = Scalar::Column(lookup(&left_scope, None, name)?);
+                    let r = Scalar::Column(lookup(&right_scope, None, name)?);
+                    let equal = self.compare(BinaryOp::Eq, l.clone(), r.clone());
+                    on.push(equal.map_err(|e| e.at(name.span))?);
+                    // The column of the side that is never missing speaks for
+                    // both. In a full join there is no such side.
+                    let (Scalar::Column(l_id), Scalar::Column(r_id)) = (&l, &r) else {
+                        unreachable!("both were just made")
+                    };
+                    match kind {
+                        JoinKind::Inner | JoinKind::Left => scope.hidden.push(*r_id),
+                        JoinKind::Right => scope.hidden.push(*l_id),
+                        JoinKind::Full => {
+                            scope.hidden.extend([*l_id, *r_id]);
+                            let ty = unify(l.ty(&self.columns), r.ty(&self.columns))?;
+                            let id = self.columns.add(&name.name, ty);
+                            merged.push((id, Scalar::Call(Function::Coalesce, vec![l, r])));
+                            scope.merged.push((name.name.clone(), id));
+                        }
+                    }
+                }
+                on
+            }
+        };
+        let (kind, left, right) = match kind {
+            JoinKind::Inner => (JoinType::Inner, left, right),
+            JoinKind::Left => (JoinType::Left, left, right),
+            JoinKind::Right => (JoinType::Left, right, left),
+            JoinKind::Full => (JoinType::Full, left, right),
+        };
+        let mut plan = Logical::Join { kind, left: Box::new(left), right: Box::new(right), on };
+        if !merged.is_empty() {
+            let mut exprs: Vec<_> =
+                plan.columns().into_iter().map(|id| (id, Scalar::Column(id))).collect();
+            exprs.extend(merged);
+            plan = Logical::Project { input: Box::new(plan), exprs };
+        }
+        Ok((plan, scope))
+    }
+
+    /// A common table expression, a table, a view or a system table.
+    fn named(&mut self, name: &Ident, alias: &Ident) -> Result<BoundQuery> {
+        if let Some(at) = self.ctes.iter().rposition(|c| c.name == name.name) {
+            return self.cte(at, alias);
+        }
+        if let Some(view) = self.catalog.views.get(&name.name) {
+            if self.views.contains(&view.name) {
+                return Err(err!(Name, "view {name} refers to itself").at(name.span));
+            }
+            // A view must not see the names of the query that uses it.
+            let hidden = std::mem::take(&mut self.ctes);
+            self.views.push(view.name.clone());
+            let bound = self.bind_query(&view.query, None);
+            self.views.pop();
+            self.ctes = hidden;
+            let bound = bound.map_err(|error| {
+                // The error points into the text of the view, not of the query.
+                err!(Name, "view {name} no longer works: {}", error.message()).at(name.span)
+            })?;
+            let outputs = rename(bound.outputs, &view.columns, alias)?;
+            self.name_columns(&outputs, &alias.name);
+            return Ok(BoundQuery { plan: bound.plan, outputs });
+        }
+        if let Some(bound) = self.system_table(&name.name) {
+            return Ok(bound);
+        }
+        let table = self.catalog.table(name)?.clone();
+        Ok(self.scan(&table, &alias.name, false).0)
+    }
+
+    /// Reads a whole table. Later rules drop the columns that nobody needs.
+    pub fn scan(
+        &mut self,
+        table: &Arc<Table>,
+        alias: &str,
+        with_rowid: bool,
+    ) -> (BoundQuery, Option<ColId>) {
+        let instance = self.columns.new_instance();
+        let mut outputs = Vec::new();
+        for (ordinal, column) in table.columns.iter().enumerate() {
+            let id = self.columns.push(ColumnInfo {
+                name: column.name.clone(),
+                table: Some(alias.into()),
+                ty: Some(column.ty),
+                origin: Some(Origin { table: table.clone(), ordinal, instance }),
+            });
+            outputs.push((column.name.clone(), id));
+        }
+        let rowid = with_rowid.then(|| self.columns.add("rowid", Some(Type::Integer)));
+        let columns = outputs.iter().enumerate().map(|(i, (_, id))| (i, *id)).collect();
+        let plan = Logical::Scan { table: table.clone(), alias: alias.into(), columns, rowid };
+        (BoundQuery { plan, outputs }, rowid)
+    }
+
+    fn cte(&mut self, at: usize, alias: &Ident) -> Result<BoundQuery> {
+        let binding = self.ctes[at].clone();
+        // The query sees only what was defined before it.
+        let later = self.ctes.split_off(at);
+        let bound = match binding.kind {
+            CteKind::Working { id, columns } => {
+                let outputs: Vec<_> = columns
+                    .into_iter()
+                    .map(|(name, ty)| (name.clone(), self.columns.add(name, ty)))
+                    .collect();
+                let columns = outputs.iter().map(|(_, id)| *id).collect();
+                let plan = Logical::Working { id, name: binding.name, columns };
+                Ok(BoundQuery { plan, outputs })
+            }
+            CteKind::Query { cte, recursive: true } if mentions(&cte.query, &cte.name.name) => {
+                self.recursive(&cte)
+            }
+            CteKind::Query { cte, .. } => self.bind_query(&cte.query, None).and_then(|bound| {
+                let outputs = rename(bound.outputs, &cte.columns, &cte.name)?;
+                Ok(BoundQuery { plan: bound.plan, outputs })
+            }),
+        };
+        self.ctes.extend(later);
+        let bound = bound?;
+        self.name_columns(&bound.outputs, &alias.name);
+        Ok(bound)
+    }
+
+    fn recursive(&mut self, cte: &Cte) -> Result<BoundQuery> {
+        let shape = || {
+            err!(Unsupported, "a recursive query must be: first rows UNION [ALL] next rows")
+                .at(cte.name.span)
+        };
+        let query = &cte.query;
+        let SetExpr::Operation { op: SetOp::Union, all, left, right } = &query.body else {
+            return Err(shape());
+        };
+        if !query.with.is_empty()
+            || !query.order_by.is_empty()
+            || query.limit.is_some()
+            || query.offset.is_some()
+        {
+            return Err(shape().hint("put ORDER BY and LIMIT in the query that uses it"));
+        }
+        let base = self.set_expr(left, None)?;
+        let names = rename(base.outputs.clone(), &cte.columns, &cte.name)?;
+        let columns: Vec<_> =
+            names.iter().map(|(name, id)| (name.clone(), self.columns.get(*id).ty)).collect();
+        self.next_working += 1;
+        let id = self.next_working;
+        let kind = CteKind::Working { id, columns: columns.clone() };
+        self.ctes.push(CteBinding { name: cte.name.name.clone(), kind });
+        let step = self.set_expr(right, None);
+        self.ctes.pop();
+        let step = step?;
+        if step.outputs.len() != columns.len() {
+            return Err(err!(
+                Type,
+                "both sides of the recursive query {} need as many columns",
+                cte.name
+            )
+            .at(cte.name.span));
+        }
+        let types: Vec<_> = columns.iter().map(|(_, ty)| *ty).collect();
+        for ((name, ty), (_, step)) in columns.iter().zip(&step.outputs) {
+            let next = self.columns.get(*step).ty;
+            if next.is_some() && unify(*ty, next).ok() != Some(*ty) {
+                let shown = |ty: Option<Type>| ty.map_or("NULL", Type::name);
+                return Err(err!(
+                    Type,
+                    "column {name} of {} starts as {} and becomes {}",
+                    cte.name,
+                    shown(*ty),
+                    shown(next)
+                )
+                .at(cte.name.span)
+                .hint("CAST the column in the first rows"));
+            }
+        }
+        let step = self.convert(step.plan, &step.outputs, &types)?;
+        let outputs: Vec<_> = columns
+            .into_iter()
+            .map(|(name, ty)| (name.clone(), self.columns.add(name, ty)))
+            .collect();
+        let base_ids = base.outputs.iter().map(|(_, id)| *id).collect();
+        let plan = Logical::Recursive {
+            id,
+            columns: outputs.iter().map(|(_, id)| *id).collect(),
+            base: (Box::new(base.plan), base_ids),
+            step: (Box::new(step.0), step.1),
+            all: *all,
+        };
+        Ok(BoundQuery { plan, outputs })
+    }
+
+    /// Tables about the database itself, made up on the spot.
+    fn system_table(&mut self, name: &str) -> Option<BoundQuery> {
+        use Type::{Boolean, Integer, Text};
+        let int = |n: usize| Value::Integer(n as i64);
+        let tables = self.catalog.tables.values();
+        let (names, rows): (&[(&str, Type)], Vec<Vec<Value>>) = match name {
+            "quarry_tables" => (
+                &[("name", Text), ("kind", Text), ("columns", Integer), ("root_page", Integer)],
+                tables
+                    .map(|t| {
+                        let name = Value::text(&*t.name);
+                        vec![name, "table".into(), int(t.columns.len()), int(t.root as usize)]
+                    })
+                    .chain(self.catalog.views.keys().map(|name| {
+                        vec![Value::text(&**name), "view".into(), Value::Null, Value::Null]
+                    }))
+                    .collect(),
+            ),
+            "quarry_columns" => (
+                &[
+                    ("table_name", Text),
+                    ("position", Integer),
+                    ("name", Text),
+                    ("type", Text),
+                    ("not_null", Boolean),
+                    ("primary_key", Boolean),
+                ],
+                tables
+                    .flat_map(|t| {
+                        t.columns.iter().enumerate().map(|(i, c)| {
+                            vec![
+                                Value::text(&*t.name),
+                                int(i + 1),
+                                Value::text(&*c.name),
+                                c.ty.name().into(),
+                                c.not_null.into(),
+                                t.primary_key.contains(&i).into(),
+                            ]
+                        })
+                    })
+                    .collect(),
+            ),
+            "quarry_indexes" => (
+                &[
+                    ("name", Text),
+                    ("table_name", Text),
+                    ("columns", Text),
+                    ("is_unique", Boolean),
+                    ("root_page", Integer),
+                ],
+                tables
+                    .flat_map(|t| {
+                        t.indexes.iter().map(|i| {
+                            vec![
+                                Value::text(&*i.name),
+                                Value::text(&*t.name),
+                                Value::text(t.column_names(&i.columns)),
+                                i.unique.into(),
+                                int(i.root as usize),
+                            ]
+                        })
+                    })
+                    .collect(),
+            ),
+            _ => return None,
+        };
+        let outputs: Vec<_> = names
+            .iter()
+            .map(|(name, ty)| (name.to_string(), self.columns.add(*name, Some(*ty))))
+            .collect();
+        let columns = outputs.iter().map(|(_, id)| *id).collect();
+        let rows = rows.into_iter().map(|r| r.into_iter().map(Scalar::Const).collect()).collect();
+        Some(BoundQuery { plan: Logical::Values { columns, rows }, outputs })
+    }
+
+    // Changes to tables.
+
+    /// The rows that `UPDATE` or `DELETE` touches: the row id, all columns as
+    /// they are, and the new values.
+    pub fn target(
+        &mut self,
+        table: &Arc<Table>,
+        alias: Option<&Ident>,
+        filter: Option<&Expr>,
+        set: &[(Ident, Expr)],
+    ) -> Result<(BoundQuery, Vec<usize>)> {
+        let alias = alias.map_or(&table.name, |a| &a.name).clone();
+        let (BoundQuery { mut plan, outputs }, rowid) = self.scan(table, &alias, true);
+        let scope =
+            Scope { sources: vec![Source { alias, columns: outputs.clone() }], ..Scope::default() };
+        if let Some(filter) = filter {
+            plan = plan.filter(vec![self.condition(filter, &scope, &mut Calls::none("WHERE"))?]);
+        }
+        let rowid = rowid.expect("the scan was asked for it");
+        let mut exprs = vec![(rowid, Scalar::Column(rowid))];
+        exprs.extend(outputs.iter().map(|(_, id)| (*id, Scalar::Column(*id))));
+        let mut targets = Vec::new();
+        for (name, expr) in set {
+            let column = table.column(name)?;
+            if targets.contains(&column) {
+                return Err(err!(Name, "column {name} is set twice").at(name.span));
+            }
+            targets.push(column);
+            let scalar = self.expr(expr, &scope, &mut Calls::none("SET"))?;
+            let ty = table.columns[column].ty;
+            let scalar = self.assign(scalar, ty, name, expr.span)?;
+            exprs.push((self.columns.add(&name.name, Some(ty)), scalar));
+        }
+        let named = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
+        let outputs = named.collect();
+        let plan = Logical::Project { input: Box::new(plan), exprs };
+        Ok((BoundQuery { plan, outputs }, targets))
+    }
+
+    /// The rows that `INSERT` adds, with the types of the columns they go to.
+    pub fn insert_source(
+        &mut self,
+        table: &Table,
+        targets: &[usize],
+        query: &Query,
+    ) -> Result<BoundQuery> {
+        let BoundQuery { plan, outputs } = self.query(query)?;
+        if outputs.len() != targets.len() {
+            let (found, wanted) = (outputs.len(), targets.len());
+            fail!(Type, "table {} expects {wanted} values here, not {found}", table.name);
+        }
+        // Convert literals inside VALUES, so that a wrong one is found early
+        // and a text can stand for a date.
+        let (plan, outputs) = match plan {
+            Logical::Values { mut rows, columns } => {
+                for row in &mut rows {
+                    for (scalar, &column) in row.iter_mut().zip(targets) {
+                        let column = &table.columns[column];
+                        let name = Ident::new(&column.name);
+                        let expr = std::mem::take(scalar);
+                        *scalar = self.assign(expr, column.ty, &name, Span::default())?;
+                    }
+                }
+                for (id, &column) in columns.iter().zip(targets) {
+                    self.columns.list[*id as usize].ty = Some(table.columns[column].ty);
+                }
+                (Logical::Values { rows, columns }, outputs)
+            }
+            plan => (plan, outputs),
+        };
+        let mut exprs = Vec::new();
+        for ((_, id), &column) in outputs.iter().zip(targets) {
+            let column = &table.columns[column];
+            let name = Ident::new(&column.name);
+            let expr = self.assign(Scalar::Column(*id), column.ty, &name, Span::default())?;
+            exprs.push((self.columns.add(&column.name, Some(column.ty)), expr));
+        }
+        let outputs = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
+        let outputs = outputs.collect();
+        Ok(BoundQuery { plan: Logical::Project { input: Box::new(plan), exprs }, outputs })
+    }
+
+    /// Fits a value to the column that it will be stored in.
+    fn assign(&mut self, expr: Scalar, ty: Type, name: &Ident, span: Span) -> Result<Scalar> {
+        let found = expr.ty(&self.columns);
+        coerce(expr, ty, &self.columns).map_err(|error| {
+            let found = found.map_or("NULL", Type::name);
+            let hint = error.hint_text().map(String::from);
+            let error =
+                err!(Type, "column {name} has type {ty}, but the value is {found}").at(span);
+            match hint {
+                Some(hint) => error.hint(hint),
+                None if found == "REAL" => error.hint("round it with CAST(… AS INTEGER)"),
+                None => error,
+            }
+        })
+    }
+
+    /// Expressions over one row of a table, resolved to positions: first the
+    /// table's columns, then those of `extra`, for `ON CONFLICT` and `CHECK`.
+    pub fn row_exprs(
+        &mut self,
+        table: &Arc<Table>,
+        extra: Option<&str>,
+        exprs: &[(&Expr, Option<Type>)],
+        place: &'static str,
+    ) -> Result<Vec<Scalar>> {
+        let mut sources = Vec::new();
+        let mut ids = Vec::new();
+        for alias in std::iter::once(table.name.as_str()).chain(extra) {
+            let (bound, _) = self.scan(table, alias, false);
+            ids.extend(bound.outputs.iter().map(|(_, id)| *id));
+            sources.push(Source { alias: alias.into(), columns: bound.outputs });
+        }
+        let mut scope = Scope { sources, ..Scope::default() };
+        if let Some(extra) = scope.sources.get(1) {
+            // A bare name means the row in the table.
+            scope.hidden = extra.columns.iter().map(|(_, id)| *id).collect();
+        }
+        let mut bound = Vec::new();
+        for (expr, ty) in exprs {
+            let mut scalar = self.expr(expr, &scope, &mut Calls::none(place))?;
+            if scalar.has_subquery() {
+                return Err(err!(Unsupported, "{place} cannot contain a subquery").at(expr.span));
+            }
+            if let Some(ty) = ty {
+                scalar = self.coerce_at(scalar, *ty, expr.span)?;
+            }
+            scalar.substitute(&|id| ids.iter().position(|i| *i == id).map(Scalar::Slot));
+            bound.push(scalar);
+        }
+        Ok(bound)
+    }
+
+    /// `RETURNING`: expressions over a row of the table.
+    pub fn returning(
+        &mut self,
+        table: &Arc<Table>,
+        alias: Option<&Ident>,
+        items: &[SelectItem],
+    ) -> Result<Vec<(String, Scalar)>> {
+        let alias = alias.map_or(table.name.as_str(), |a| &a.name);
+        let (bound, _) = self.scan(table, alias, false);
+        let ids: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
+        let source = Source { alias: alias.into(), columns: bound.outputs };
+        let scope = Scope { sources: vec![source], ..Scope::default() };
+        let mut bound = Vec::new();
+        for item in items {
+            self.select_item(item, &scope, &mut Calls::none("RETURNING"), &mut bound)?;
+        }
+        for (_, scalar) in &mut bound {
+            if scalar.has_subquery() {
+                fail!(Unsupported, "RETURNING cannot contain a subquery");
+            }
+            scalar.substitute(&|id| ids.iter().position(|i| *i == id).map(Scalar::Slot));
+        }
+        Ok(bound)
+    }
+
+    // Expressions.
+
+    fn condition(&mut self, expr: &Expr, scope: &Scope, calls: &mut Calls) -> Result<Scalar> {
+        let scalar = self.expr(expr, scope, calls)?;
+        match scalar.ty(&self.columns) {
+            None | Some(Type::Boolean) => Ok(scalar),
+            Some(ty) => {
+                Err(err!(Type, "a condition must be true or false, not {ty}").at(expr.span))
+            }
+        }
+    }
+
+    fn coerce_at(&self, expr: Scalar, ty: Type, span: Span) -> Result<Scalar> {
+        coerce(expr, ty, &self.columns).map_err(|e| e.at(span))
+    }
+
+    fn compare(&self, op: BinaryOp, left: Scalar, right: Scalar) -> Result<Scalar> {
+        let (left, right) = self.same_type(left, right)?;
+        Ok(Scalar::binary(op, left, right))
+    }
+
+    fn same_type(&self, left: Scalar, right: Scalar) -> Result<(Scalar, Scalar)> {
+        let (l, r) = (left.ty(&self.columns), right.ty(&self.columns));
+        // A quoted text can stand for a date: day > '2024-01-01'.
+        if l == Some(Type::Date) && matches!(right, Scalar::Const(Value::Text(_))) {
+            return Ok((left, coerce(right, Type::Date, &self.columns)?));
+        }
+        if r == Some(Type::Date) && matches!(left, Scalar::Const(Value::Text(_))) {
+            return Ok((coerce(left, Type::Date, &self.columns)?, right));
+        }
+        match unify(l, r)? {
+            Some(ty) => Ok((coerce(left, ty, &self.columns)?, coerce(right, ty, &self.columns)?)),
+            None => Ok((left, right)),
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr, scope: &Scope, calls: &mut Calls) -> Result<Scalar> {
+        // Errors about types point at the innermost expression that has a
+        // place in the text.
+        self.expr_kind(expr, scope, calls).map_err(|error| error.at(expr.span))
+    }
+
+    fn boxed(&mut self, expr: &Expr, scope: &Scope, calls: &mut Calls) -> Result<Box<Scalar>> {
+        self.expr(expr, scope, calls).map(Box::new)
+    }
+
+    fn expr_kind(&mut self, expr: &Expr, scope: &Scope, calls: &mut Calls) -> Result<Scalar> {
+        let not = |scalar: Scalar, negated| if negated { scalar.negated() } else { scalar };
+        Ok(match &expr.kind {
+            ExprKind::Literal(value) => Scalar::Const(value.clone()),
+            ExprKind::Param(index) => match self.params.get(*index) {
+                Some(value) => Scalar::Const(value.clone()),
+                None => fail!(Name, "parameter ${} has no value", index + 1),
+            },
+            ExprKind::Column { table, name } => {
+                Scalar::Column(lookup(scope, table.as_ref(), name)?)
+            }
+            ExprKind::Unary { op: UnaryOp::Not, expr } => {
+                self.condition(expr, scope, calls)?.negated()
+            }
+            ExprKind::Unary { op: UnaryOp::Negate, expr } => {
+                let scalar = self.boxed(expr, scope, calls)?;
+                match scalar.ty(&self.columns) {
+                    None | Some(Type::Integer | Type::Real) => Scalar::Negate(scalar),
+                    Some(ty) => fail!(Type, "{ty} has no negative"),
+                }
+            }
+            ExprKind::Binary { op: op @ (BinaryOp::And | BinaryOp::Or), left, right } => {
+                let left = self.condition(left, scope, calls)?;
+                Scalar::binary(*op, left, self.condition(right, scope, calls)?)
+            }
+            ExprKind::Binary { op, left, right } => {
+                let left = self.expr(left, scope, calls)?;
+                let right = self.expr(right, scope, calls)?;
+                match op {
+                    BinaryOp::Concat => {
+                        let text = |e: Scalar| match e.ty(&self.columns) {
+                            Some(Type::Text) | None => e,
+                            _ => Scalar::Cast(Box::new(e), Type::Text),
+                        };
+                        Scalar::binary(*op, text(left), text(right))
+                    }
+                    BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::Divide
+                    | BinaryOp::Modulo => self.arithmetic(*op, left, right)?,
+                    _ => self.compare(*op, left, right)?,
+                }
+            }
+            ExprKind::IsNull { expr, negated } => {
+                not(Scalar::IsNull(self.boxed(expr, scope, calls)?), *negated)
+            }
+            ExprKind::Like { expr, pattern, negated, ignore_case } => {
+                let expr = self.boxed(expr, scope, calls)?;
+                let pattern = self.boxed(pattern, scope, calls)?;
+                for side in [&expr, &pattern] {
+                    if let Some(ty) = side.ty(&self.columns).filter(|ty| *ty != Type::Text) {
+                        fail!(Type, "LIKE compares texts, not {ty}");
+                    }
+                }
+                not(Scalar::Like { expr, pattern, ignore_case: *ignore_case }, *negated)
+            }
+            ExprKind::Between { expr, low, high, negated } => {
+                let value = self.expr(expr, scope, calls)?;
+                let low = self.expr(low, scope, calls)?;
+                let high = self.expr(high, scope, calls)?;
+                let above = self.compare(BinaryOp::GreaterEq, value.clone(), low)?;
+                let below = self.compare(BinaryOp::LessEq, value, high)?;
+                not(Scalar::binary(BinaryOp::And, above, below), *negated)
+            }
+            ExprKind::InList { expr, list, negated } => {
+                let mut value = self.expr(expr, scope, calls)?;
+                let mut items = Vec::new();
+                for item in list {
+                    let scalar = self.expr(item, scope, calls)?;
+                    let (v, scalar) = self.same_type(value, scalar).map_err(|e| e.at(item.span))?;
+                    value = v;
+                    items.push(scalar);
+                }
+                // An early item may have the narrower type.
+                if let Some(ty) = value.ty(&self.columns) {
+                    items = items
+                        .into_iter()
+                        .map(|item| coerce(item, ty, &self.columns))
+                        .collect::<Result<_>>()?;
+                }
+                not(Scalar::InList { expr: Box::new(value), list: items }, *negated)
+            }
+            ExprKind::InQuery { expr, query, negated } => {
+                let value = self.expr(expr, scope, calls)?;
+                let bound = self.bind_query(query, Some(scope))?;
+                let (plan, id) = one_column(bound, query)?;
+                let (value, wanted) = self.same_type(value, Scalar::Column(id))?;
+                let (plan, id) = match wanted {
+                    Scalar::Column(id) => (plan, id),
+                    converted => {
+                        let id = self.column_for(&converted, "value");
+                        let exprs = vec![(id, converted)];
+                        (Logical::Project { input: Box::new(plan), exprs }, id)
+                    }
+                };
+                let kind = SubqueryKind::In(value);
+                let subquery = Subquery { kind, plan, column: Some(id), index: None };
+                not(Scalar::Subquery(Box::new(subquery)), *negated)
+            }
+            ExprKind::Exists(query) => {
+                let plan = self.bind_query(query, Some(scope))?.plan;
+                let subquery =
+                    Subquery { kind: SubqueryKind::Exists, plan, column: None, index: None };
+                Scalar::Subquery(Box::new(subquery))
+            }
+            ExprKind::Subquery(query) => {
+                let bound = self.bind_query(query, Some(scope))?;
+                let (plan, id) = one_column(bound, query)?;
+                let subquery =
+                    Subquery { kind: SubqueryKind::Scalar, plan, column: Some(id), index: None };
+                Scalar::Subquery(Box::new(subquery))
+            }
+            ExprKind::Case { operand, branches, otherwise } => {
+                self.case(operand.as_deref(), branches, otherwise.as_deref(), scope, calls)?
+            }
+            ExprKind::Cast { expr, ty } => {
+                let scalar = self.expr(expr, scope, calls)?;
+                match scalar.ty(&self.columns) {
+                    Some(from) if from == *ty => scalar,
+                    Some(from) if !crate::exec::eval::can_cast(from, *ty) => {
+                        fail!(Type, "{from} cannot become {ty}")
+                    }
+                    _ => Scalar::Cast(Box::new(scalar), *ty),
+                }
+            }
+            ExprKind::Call(call) => self.call(call, scope, calls)?,
+        })
+    }
+
+    fn arithmetic(&self, op: BinaryOp, left: Scalar, right: Scalar) -> Result<Scalar> {
+        use Type::{Date, Integer, Real};
+        let (l, r) = (left.ty(&self.columns), right.ty(&self.columns));
+        Ok(match (l, r) {
+            (Some(Date), Some(Integer) | None) | (Some(Integer) | None, Some(Date))
+                if op == BinaryOp::Add =>
+            {
+                Scalar::binary(op, left, right)
+            }
+            (Some(Date), Some(Integer | Date) | None) if op == BinaryOp::Subtract => {
+                Scalar::binary(op, left, right)
+            }
+            (Some(Integer | Real) | None, Some(Integer | Real) | None) => {
+                let (left, right) = self.same_type(left, right)?;
+                Scalar::binary(op, left, right)
+            }
+            (l, r) => {
+                let name = |ty: Option<Type>| ty.map_or("NULL", Type::name);
+                let error = err!(Type, "cannot compute {} {} {}", name(l), op.symbol(), name(r));
+                let texts = [l, r].contains(&Some(Type::Text));
+                return Err(if texts && op == BinaryOp::Add {
+                    error.hint("join texts with ||")
+                } else {
+                    error
+                });
+            }
+        })
+    }
+
+    fn case(
+        &mut self,
+        operand: Option<&Expr>,
+        branches: &[(Expr, Expr)],
+        otherwise: Option<&Expr>,
+        scope: &Scope,
+        calls: &mut Calls,
+    ) -> Result<Scalar> {
+        let operand = match operand {
+            Some(operand) => Some(self.expr(operand, scope, calls)?),
+            None => None,
+        };
+        let mut bound = Vec::new();
+        let mut ty = None;
+        for (when, then) in branches {
+            let condition = match &operand {
+                Some(operand) => {
+                    let value = self.expr(when, scope, calls)?;
+                    self.compare(BinaryOp::Eq, operand.clone(), value)
+                        .map_err(|e| e.at(when.span))?
+                }
+                None => self.condition(when, scope, calls)?,
+            };
+            let result = self.expr(then, scope, calls)?;
+            ty = unify(ty, result.ty(&self.columns)).map_err(|e| e.at(then.span))?;
+            bound.push((condition, result));
+        }
+        let mut otherwise = match otherwise {
+            Some(expr) => {
+                let result = self.expr(expr, scope, calls)?;
+                ty = unify(ty, result.ty(&self.columns)).map_err(|e| e.at(expr.span))?;
+                result
+            }
+            None => Scalar::Const(Value::Null),
+        };
+        if let Some(ty) = ty {
+            for (_, result) in &mut bound {
+                *result = coerce(std::mem::take(result), ty, &self.columns)?;
+            }
+            otherwise = coerce(otherwise, ty, &self.columns)?;
+        }
+        Ok(Scalar::Case { branches: bound, otherwise: Box::new(otherwise) })
+    }
+
+    fn call(&mut self, call: &ast::Call, scope: &Scope, calls: &mut Calls) -> Result<Scalar> {
+        let name = call.name.name.as_str();
+        let aggregate = aggregate_named(name, call.star);
+        if let Some(over) = &call.over {
+            return self.window(call, over, aggregate, scope, calls);
+        }
+        if let Some(function) = aggregate {
+            if calls.aggregates.is_none() {
+                return Err(err!(Name, "{name}() is not allowed in {}", calls.place)
+                    .hint("aggregates run after WHERE and GROUP BY; filter them with HAVING"));
+            }
+            let aggregate = self.aggregate(function, call, scope)?;
+            let name = call.to_string();
+            let found = calls.aggregates.as_mut().expect("checked above");
+            if let Some((id, _)) = found.iter().find(|(_, a)| *a == aggregate) {
+                return Ok(Scalar::Column(*id));
+            }
+            let ty = aggregate_type(function, aggregate.arg.as_ref(), &self.columns);
+            let id = self.columns.add(name, ty);
+            found.push((id, aggregate));
+            return Ok(Scalar::Column(id));
+        }
+        if window_named(name).is_some() {
+            let error = err!(Name, "{name}() needs an OVER clause");
+            return Err(error.hint(format!("for example {name}() OVER (ORDER BY …)")));
+        }
+        let Some(signature) = func::find(name) else {
+            let aggregates = ["count", "sum", "avg", "min", "max", "string_agg"];
+            let names: Vec<_> = FUNCTIONS.iter().map(|s| s.name).chain(aggregates).collect();
+            let error = err!(Name, "there is no function {name}").at(call.name.span);
+            return Err(suggest(error, name, &names));
+        };
+        if call.star || call.distinct || call.filter.is_some() {
+            fail!(Syntax, "{name}() is not an aggregate");
+        }
+        let given = call.args.len();
+        let most = signature.args.len();
+        let least = most - signature.optional;
+        if given < least || (given > most && !signature.variadic) {
+            let count =
+                if least == most { least.to_string() } else { format!("{least} or {most}") };
+            fail!(Type, "{name}() takes {count} arguments, not {given}");
+        }
+        let mut args = Vec::new();
+        let mut shared = None;
+        for expr in &call.args {
+            args.push(self.expr(expr, scope, calls)?);
+        }
+        let wanted = |i: usize| signature.args[i.min(most - 1)];
+        for (i, arg) in args.iter().enumerate() {
+            if wanted(i) == Arg::Any {
+                let ty = arg.ty(&self.columns);
+                shared = unify(shared, ty).map_err(|e| e.at(call.args[i].span))?;
+            }
+        }
+        for (i, arg) in args.iter_mut().enumerate() {
+            let ty = match wanted(i) {
+                Arg::Is(ty) => Some(ty),
+                Arg::Any => shared,
+                Arg::Number => match arg.ty(&self.columns) {
+                    None | Some(Type::Integer | Type::Real) => None,
+                    Some(ty) => {
+                        let span = call.args[i].span;
+                        return Err(err!(Type, "{name}() needs a number, not {ty}").at(span));
+                    }
+                },
+            };
+            if let Some(ty) = ty {
+                *arg = self.coerce_at(std::mem::take(arg), ty, call.args[i].span)?;
+            }
+        }
+        Ok(Scalar::Call(signature.function, args))
+    }
+
+    fn aggregate(
+        &mut self,
+        function: AggregateFunction,
+        call: &ast::Call,
+        scope: &Scope,
+    ) -> Result<Aggregate> {
+        let name = &call.name;
+        let wanted = match function {
+            AggregateFunction::CountRows => 0,
+            AggregateFunction::StringAgg => 2,
+            _ => 1,
+        };
+        if call.args.len() != wanted {
+            fail!(Type, "{name}() takes {wanted} arguments, not {}", call.args.len());
+        }
+        let mut inner = Calls::none("an aggregate");
+        let mut arg = match call.args.first() {
+            Some(arg) => Some(self.expr(arg, scope, &mut inner)?),
+            None => None,
+        };
+        let ty = arg.as_ref().and_then(|a| a.ty(&self.columns));
+        match function {
+            AggregateFunction::Sum | AggregateFunction::Avg => match ty {
+                None | Some(Type::Real) => {}
+                Some(Type::Integer) if function == AggregateFunction::Sum => {}
+                Some(Type::Integer) => {
+                    arg = arg.map(|a| Scalar::Cast(Box::new(a), Type::Real));
+                }
+                Some(ty) => fail!(Type, "{name}() needs numbers, not {ty}"),
+            },
+            AggregateFunction::BoolAnd | AggregateFunction::BoolOr => {
+                if let Some(ty) = ty.filter(|ty| *ty != Type::Boolean) {
+                    fail!(Type, "{name}() needs conditions, not {ty}");
+                }
+            }
+            AggregateFunction::StringAgg if ty != Some(Type::Text) => {
+                arg = arg.map(|a| Scalar::Cast(Box::new(a), Type::Text));
+            }
+            _ => {}
+        }
+        let separator = match call.args.get(1) {
+            Some(expr) => match self.expr(expr, scope, &mut inner)? {
+                Scalar::Const(Value::Text(text)) => Some(text),
+                _ => return Err(err!(Type, "the separator must be a text").at(expr.span)),
+            },
+            None => None,
+        };
+        let filter = match &call.filter {
+            Some(filter) => Some(self.condition(filter, scope, &mut Calls::none("FILTER"))?),
+            None => None,
+        };
+        // The smallest of the distinct values is the smallest of all values.
+        let same = matches!(function, AggregateFunction::Min | AggregateFunction::Max);
+        Ok(Aggregate { function, arg, separator, distinct: call.distinct && !same, filter })
+    }
+
+    fn window(
+        &mut self,
+        call: &ast::Call,
+        over: &ast::WindowSpec,
+        aggregate: Option<AggregateFunction>,
+        scope: &Scope,
+        calls: &mut Calls,
+    ) -> Result<Scalar> {
+        let name = &call.name;
+        let Some(mut found) = calls.windows.take() else {
+            return Err(err!(Name, "window functions are not allowed in {}", calls.place)
+                .hint("compute it in a subquery and use its result outside"));
+        };
+        if call.distinct || call.filter.is_some() {
+            fail!(Unsupported, "window functions cannot use DISTINCT or FILTER");
+        }
+        let mut args = Vec::new();
+        for arg in &call.args {
+            args.push(self.expr(arg, scope, calls)?);
+        }
+        let function = match (aggregate, window_named(&name.name)) {
+            (Some(AggregateFunction::StringAgg), _) | (None, None) => {
+                return Err(err!(Name, "{name} is not a window function").at(name.span));
+            }
+            (Some(function), _) => {
+                let wanted = usize::from(function != AggregateFunction::CountRows);
+                if args.len() != wanted {
+                    fail!(Type, "{name}() takes {wanted} arguments, not {}", args.len());
+                }
+                let ty = args.first().and_then(|a| a.ty(&self.columns));
+                if matches!(function, AggregateFunction::Sum | AggregateFunction::Avg)
+                    && let Some(ty) = ty.filter(|ty| !ty.is_numeric())
+                {
+                    fail!(Type, "{name}() needs numbers, not {ty}");
+                }
+                if function == AggregateFunction::Avg {
+                    args =
+                        args.into_iter().map(|a| Scalar::Cast(Box::new(a), Type::Real)).collect();
+                }
+                WindowFunction::Aggregate(function)
+            }
+            (None, Some((function, least, most))) => {
+                if !(least..=most).contains(&args.len()) {
+                    fail!(Type, "{name}() does not take {} arguments", args.len());
+                }
+                let number = match function {
+                    WindowFunction::Ntile => 0,
+                    _ => 1,
+                };
+                if matches!(
+                    function,
+                    WindowFunction::Ntile | WindowFunction::Lag | WindowFunction::Lead
+                ) && let Some(arg) = args.get_mut(number)
+                {
+                    *arg = coerce(std::mem::take(arg), Type::Integer, &self.columns)?;
+                }
+                if args.len() == 3 {
+                    let fallback = args.pop().expect("there are three");
+                    let (value, fallback) = self.same_type(args[0].clone(), fallback)?;
+                    args[0] = value;
+                    args.push(fallback);
+                }
+                function
+            }
+        };
+        let mut partition = Vec::new();
+        for expr in &over.partition_by {
+            partition.push(self.expr(expr, scope, calls)?);
+        }
+        let mut order = Vec::new();
+        for item in &over.order_by {
+            order.push(sort_key(self.expr(&item.expr, scope, calls)?, item));
+        }
+        let bound = WindowCall { function, args, partition, order, frame: over.frame };
+        let id = match found.iter().find(|(_, w)| *w == bound) {
+            Some((id, _)) => *id,
+            None => {
+                let ty = match function {
+                    WindowFunction::Aggregate(f) => {
+                        aggregate_type(f, bound.args.first(), &self.columns)
+                    }
+                    WindowFunction::Lag
+                    | WindowFunction::Lead
+                    | WindowFunction::FirstValue
+                    | WindowFunction::LastValue => bound.args[0].ty(&self.columns),
+                    _ => Some(Type::Integer),
+                };
+                let id = self.columns.add(call.to_string(), ty);
+                found.push((id, bound));
+                id
+            }
+        };
+        calls.windows = Some(found);
+        Ok(Scalar::Column(id))
+    }
+}
+
+impl Default for Scalar {
+    fn default() -> Self {
+        Self::Const(Value::Null)
+    }
+}
+
+fn aggregate_named(name: &str, star: bool) -> Option<AggregateFunction> {
+    Some(match name {
+        "count" if star => AggregateFunction::CountRows,
+        "count" => AggregateFunction::Count,
+        "sum" => AggregateFunction::Sum,
+        "avg" => AggregateFunction::Avg,
+        "min" => AggregateFunction::Min,
+        "max" => AggregateFunction::Max,
+        "string_agg" | "group_concat" => AggregateFunction::StringAgg,
+        "bool_and" => AggregateFunction::BoolAnd,
+        "bool_or" => AggregateFunction::BoolOr,
+        _ => return None,
+    })
+}
+
+/// A window function, with the fewest and the most arguments.
+fn window_named(name: &str) -> Option<(WindowFunction, usize, usize)> {
+    Some(match name {
+        "row_number" => (WindowFunction::RowNumber, 0, 0),
+        "rank" => (WindowFunction::Rank, 0, 0),
+        "dense_rank" => (WindowFunction::DenseRank, 0, 0),
+        "ntile" => (WindowFunction::Ntile, 1, 1),
+        "lag" => (WindowFunction::Lag, 1, 3),
+        "lead" => (WindowFunction::Lead, 1, 3),
+        "first_value" => (WindowFunction::FirstValue, 1, 1),
+        "last_value" => (WindowFunction::LastValue, 1, 1),
+        _ => return None,
+    })
+}
+
+fn aggregate_type(
+    function: AggregateFunction,
+    arg: Option<&Scalar>,
+    columns: &Columns,
+) -> Option<Type> {
+    match function {
+        AggregateFunction::CountRows | AggregateFunction::Count => Some(Type::Integer),
+        AggregateFunction::Avg => Some(Type::Real),
+        AggregateFunction::StringAgg => Some(Type::Text),
+        AggregateFunction::BoolAnd | AggregateFunction::BoolOr => Some(Type::Boolean),
+        AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max => {
+            arg.and_then(|a| a.ty(columns))
+        }
+    }
+}
+
+fn distinct(plan: Logical, columns: &[ColId]) -> Logical {
+    let mut groups: Vec<(ColId, Scalar)> = Vec::new();
+    for &id in columns {
+        if !groups.iter().any(|(g, _)| *g == id) {
+            groups.push((id, Scalar::Column(id)));
+        }
+    }
+    Logical::Aggregate { input: Box::new(plan), groups, aggregates: Vec::new() }
+}
+
+/// Replaces the largest parts that equal a group by the group's column.
+fn replace_groups(expr: &mut Scalar, groups: &[(ColId, Scalar)]) {
+    // Visiting goes from the inside out. A small part may be a group as well as
+    // the whole, so look at the whole first.
+    if let Some((id, _)) = groups.iter().find(|(_, group)| group == expr) {
+        *expr = Scalar::Column(*id);
+        return;
+    }
+    let again = |part: &mut Scalar| replace_groups(part, groups);
+    match expr {
+        Scalar::Binary { left, right, .. } => {
+            again(left);
+            again(right);
+        }
+        Scalar::Not(e) | Scalar::Negate(e) | Scalar::IsNull(e) | Scalar::Cast(e, _) => again(e),
+        Scalar::Like { expr, pattern, .. } => {
+            again(expr);
+            again(pattern);
+        }
+        Scalar::InList { expr, list } => {
+            again(expr);
+            list.iter_mut().for_each(again);
+        }
+        Scalar::Case { branches, otherwise } => {
+            for (when, then) in branches {
+                again(when);
+                again(then);
+            }
+            again(otherwise);
+        }
+        Scalar::Call(_, args) => args.iter_mut().for_each(again),
+        Scalar::Subquery(subquery) => {
+            if let SubqueryKind::In(expr) = &mut subquery.kind {
+                again(expr);
+            }
+            subquery.plan.visit_all_exprs_mut(&mut |expr| replace_groups(expr, groups));
+        }
+        _ => {}
+    }
+}
+
+fn sort_key(expr: Scalar, item: &ast::OrderItem) -> SortKey {
+    let nulls_first = item.nulls_first.unwrap_or(!item.descending);
+    SortKey { expr, descending: item.descending, nulls_first }
+}
+
+/// A bare number in `ORDER BY` or `GROUP BY` counts the selected columns.
+fn ordinal(expr: &Expr, count: usize, clause: &str) -> Result<Option<usize>> {
+    let ExprKind::Literal(Value::Integer(n)) = expr.kind else { return Ok(None) };
+    if n < 1 || n > count as i64 {
+        return Err(err!(Name, "{clause} {n} is not one of the {count} columns").at(expr.span));
+    }
+    Ok(Some(n as usize - 1))
+}
+
+fn default_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Column { name, .. } => name.name.clone(),
+        ExprKind::Call(call) => call.name.name.clone(),
+        ExprKind::Case { .. } => "case".into(),
+        ExprKind::Cast { expr, .. } => default_name(expr),
+        _ => expr.to_string(),
+    }
+}
+
+fn rename(
+    outputs: Vec<(String, ColId)>,
+    names: &[Ident],
+    table: &Ident,
+) -> Result<Vec<(String, ColId)>> {
+    if names.is_empty() {
+        return Ok(outputs);
+    }
+    if names.len() != outputs.len() {
+        let (given, wanted) = (names.len(), outputs.len());
+        return Err(err!(Name, "{table} has {wanted} columns, but {given} names").at(table.span));
+    }
+    Ok(outputs.into_iter().zip(names).map(|((_, id), name)| (name.name.clone(), id)).collect())
+}
+
+fn one_column(bound: BoundQuery, query: &Query) -> Result<(Logical, ColId)> {
+    match bound.outputs[..] {
+        [(_, id)] => Ok((bound.plan, id)),
+        _ => {
+            let span = match &query.body {
+                SetExpr::Select(select) => match select.items.first() {
+                    Some(SelectItem::Expr { expr, .. }) => expr.span,
+                    Some(SelectItem::Wildcard(span)) => *span,
+                    _ => Span::default(),
+                },
+                _ => Span::default(),
+            };
+            let count = bound.outputs.len();
+            Err(err!(Type, "this subquery must give one column, not {count}").at(span))
+        }
+    }
+}
+
+fn no_source(table: &Ident, scope: &Scope) -> Error {
+    let error = err!(Name, "there is no table {table} in this query").at(table.span);
+    let names: Vec<_> = scope.sources.iter().map(|s| s.alias.as_str()).collect();
+    suggest(error, &table.name, &names)
+}
+
+/// Finds a column by name, in this query or in the ones around it.
+fn lookup(scope: &Scope, table: Option<&Ident>, name: &Ident) -> Result<ColId> {
+    let mut level = Some(scope);
+    while let Some(scope) = level {
+        if let Some(table) = table {
+            if let Some(source) = scope.sources.iter().find(|s| s.alias == table.name) {
+                let found = source.columns.iter().find(|(n, _)| *n == name.name);
+                return found.map(|(_, id)| *id).ok_or_else(|| {
+                    let names: Vec<_> = source.columns.iter().map(|(n, _)| n.as_str()).collect();
+                    let error = err!(Name, "{table} has no column {name}").at(name.span);
+                    suggest(error, &name.name, &names)
+                });
+            }
+        } else {
+            let columns = || {
+                let shown = scope.sources.iter().flat_map(|s| &s.columns);
+                shown.filter(|(_, id)| !scope.hidden.contains(id)).chain(&scope.merged)
+            };
+            let mut found = columns().filter(|(n, _)| *n == name.name).map(|(_, id)| *id);
+            if let Some(first) = found.next() {
+                if found.any(|id| id != first) {
+                    let owners = scope
+                        .sources
+                        .iter()
+                        .filter(|s| s.columns.iter().any(|(n, _)| *n == name.name));
+                    let choices: Vec<_> = owners.map(|s| format!("{}.{name}", s.alias)).collect();
+                    let error = err!(Name, "column {name} is ambiguous").at(name.span);
+                    return Err(error.hint(format!("write {}", choices.join(" or "))));
+                }
+                return Ok(first);
+            }
+        }
+        level = scope.outer;
+    }
+    if let Some(table) = table {
+        return Err(no_source(table, scope));
+    }
+    let names: Vec<_> =
+        scope.sources.iter().flat_map(|s| &s.columns).map(|(n, _)| n.as_str()).collect();
+    let error = err!(Name, "there is no column {name}").at(name.span);
+    Err(suggest(error, &name.name, &names))
+}
+
+/// Whether a query reads from a table of this name.
+fn mentions(query: &Query, name: &str) -> bool {
+    fn table(source: &TableRef, name: &str) -> bool {
+        match source {
+            TableRef::Table { name: other, .. } => other.name == name,
+            TableRef::Function { .. } => false,
+            TableRef::Derived { query, .. } => mentions(query, name),
+            TableRef::Join { left, right, .. } => table(left, name) || table(right, name),
+        }
+    }
+    fn body(set: &SetExpr, name: &str) -> bool {
+        match set {
+            SetExpr::Select(select) => select.from.as_ref().is_some_and(|from| table(from, name)),
+            SetExpr::Values(_) => false,
+            SetExpr::Operation { left, right, .. } => body(left, name) || body(right, name),
+            SetExpr::Nested(query) => mentions(query, name),
+        }
+    }
+    body(&query.body, name) || query.with.iter().any(|cte| mentions(&cte.query, name))
+}
+
+/// The one type that can hold values of both.
+fn unify(a: Option<Type>, b: Option<Type>) -> Result<Option<Type>> {
+    match (a, b) {
+        (None, ty) | (ty, None) => Ok(ty),
+        (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(a), Some(b)) if a.is_numeric() && b.is_numeric() => Ok(Some(Type::Real)),
+        (Some(a), Some(b)) => Err(err!(Type, "{a} and {b} do not go together")
+            .hint("convert one of them with CAST(… AS …)")),
+    }
+}
+
+/// Converts an expression to a type, if that needs no guessing.
+pub fn coerce(expr: Scalar, to: Type, columns: &Columns) -> Result<Scalar> {
+    match (expr.ty(columns), &expr) {
+        (None, _) => Ok(expr),
+        (Some(from), _) if from == to => Ok(expr),
+        (Some(Type::Integer), Scalar::Const(Value::Integer(i))) if to == Type::Real => {
+            Ok(Scalar::Const(Value::Real(*i as f64)))
+        }
+        (Some(Type::Integer), _) if to == Type::Real => {
+            Ok(Scalar::Cast(Box::new(expr), Type::Real))
+        }
+        (_, Scalar::Const(Value::Text(text))) if to == Type::Date => match date::parse(text) {
+            Some(day) => Ok(Scalar::Const(Value::Date(day))),
+            None => {
+                Err(err!(Type, "'{text}' is not a date").hint("dates are written as '2024-02-29'"))
+            }
+        },
+        (Some(from), _) => Err(err!(Type, "expected {to}, found {from}")),
+    }
+}

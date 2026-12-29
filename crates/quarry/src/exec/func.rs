@@ -1,0 +1,380 @@
+//! The built-in functions.
+
+use std::sync::Arc;
+
+use super::eval::Env;
+use crate::date;
+use crate::error::{Result, err, fail};
+use crate::value::{Type, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Function {
+    Abs,
+    Ceil,
+    Coalesce,
+    DateTrunc,
+    Day,
+    Exp,
+    Floor,
+    Greatest,
+    Instr,
+    Least,
+    Length,
+    Ln,
+    Lower,
+    Ltrim,
+    Month,
+    Nullif,
+    Power,
+    Quarter,
+    Random,
+    Repeat,
+    Replace,
+    Reverse,
+    Round,
+    Rtrim,
+    Sign,
+    Sqrt,
+    StartsWith,
+    Substr,
+    Trim,
+    TypeOf,
+    Upper,
+    Weekday,
+    Year,
+}
+
+/// What a function takes: a list of types, of which the last `optional` may be
+/// left out. `Any` stands for one type that all such arguments share.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Arg {
+    Is(Type),
+    /// An integer or a real, unchanged.
+    Number,
+    Any,
+}
+
+pub struct Signature {
+    pub function: Function,
+    pub name: &'static str,
+    pub args: &'static [Arg],
+    pub optional: usize,
+    /// The last argument can be repeated.
+    pub variadic: bool,
+    pub about: &'static str,
+}
+
+const TEXT: Arg = Arg::Is(Type::Text);
+const INTEGER: Arg = Arg::Is(Type::Integer);
+const REAL: Arg = Arg::Is(Type::Real);
+const DATE: Arg = Arg::Is(Type::Date);
+
+macro_rules! functions {
+    ($($function:ident $name:literal [$($arg:expr),*] $optional:literal $variadic:literal $about:literal;)*) => {
+        &[$(Signature {
+            function: Function::$function,
+            name: $name,
+            args: &[$($arg),*],
+            optional: $optional,
+            variadic: $variadic,
+            about: $about,
+        }),*]
+    };
+}
+
+pub const FUNCTIONS: &[Signature] = functions! {
+    Abs "abs" [Arg::Number] 0 false "The number without its sign";
+    Ceil "ceil" [REAL] 0 false "The next whole number up";
+    Coalesce "coalesce" [Arg::Any] 0 true "The first argument that is not NULL";
+    DateTrunc "date_trunc" [TEXT, DATE] 0 false "The first day of the 'week', 'month', 'quarter' or 'year'";
+    Day "day" [DATE] 0 false "The day of the month";
+    Exp "exp" [REAL] 0 false "e raised to a power";
+    Floor "floor" [REAL] 0 false "The next whole number down";
+    Greatest "greatest" [Arg::Any] 0 true "The largest argument, ignoring NULL";
+    Instr "instr" [TEXT, TEXT] 0 false "Where the second text begins in the first, or 0";
+    Least "least" [Arg::Any] 0 true "The smallest argument, ignoring NULL";
+    Length "length" [TEXT] 0 false "The number of characters";
+    Ln "ln" [REAL] 0 false "The natural logarithm";
+    Lower "lower" [TEXT] 0 false "The text in lower case";
+    Ltrim "ltrim" [TEXT] 0 false "The text without spaces at the start";
+    Month "month" [DATE] 0 false "The month, from 1 to 12";
+    Nullif "nullif" [Arg::Any, Arg::Any] 0 false "NULL if both are equal, otherwise the first";
+    Power "power" [REAL, REAL] 0 false "The first number raised to the second";
+    Quarter "quarter" [DATE] 0 false "The quarter, from 1 to 4";
+    Random "random" [] 0 false "A random number from 0 up to 1";
+    Repeat "repeat" [TEXT, INTEGER] 0 false "The text several times over";
+    Replace "replace" [TEXT, TEXT, TEXT] 0 false "The first text with the second changed to the third";
+    Reverse "reverse" [TEXT] 0 false "The text backwards";
+    Round "round" [REAL, INTEGER] 1 false "The number rounded to some decimal places";
+    Rtrim "rtrim" [TEXT] 0 false "The text without spaces at the end";
+    Sign "sign" [Arg::Number] 0 false "-1, 0 or 1";
+    Sqrt "sqrt" [REAL] 0 false "The square root";
+    StartsWith "starts_with" [TEXT, TEXT] 0 false "Whether the first text begins with the second";
+    Substr "substr" [TEXT, INTEGER, INTEGER] 1 false "Characters from a position, which counts from 1, and how many";
+    Trim "trim" [TEXT] 0 false "The text without spaces at either end";
+    TypeOf "typeof" [Arg::Any] 0 false "The name of the type";
+    Upper "upper" [TEXT] 0 false "The text in upper case";
+    Weekday "weekday" [DATE] 0 false "The day of the week, from 1 for Monday to 7";
+    Year "year" [DATE] 0 false "The year";
+};
+
+/// Other names for the same functions.
+const ALIASES: [(&str, &str); 8] = [
+    ("ceiling", "ceil"),
+    ("char_length", "length"),
+    ("ifnull", "coalesce"),
+    ("isodow", "weekday"),
+    ("len", "length"),
+    ("pow", "power"),
+    ("strpos", "instr"),
+    ("substring", "substr"),
+];
+
+pub fn find(name: &str) -> Option<&'static Signature> {
+    let name = ALIASES.iter().find(|(alias, _)| *alias == name).map_or(name, |(_, name)| name);
+    FUNCTIONS.iter().find(|s| s.name == name)
+}
+
+const MAX_TEXT: usize = 1 << 20;
+
+fn number(value: f64) -> Result<Value> {
+    if value.is_finite() {
+        Ok(Value::Real(value + 0.0))
+    } else {
+        Err(err!(Runtime, "the result is out of range"))
+    }
+}
+
+impl Function {
+    fn signature(self) -> &'static Signature {
+        FUNCTIONS.iter().find(|s| s.function == self).expect("every function has a signature")
+    }
+
+    pub fn name(self) -> &'static str {
+        self.signature().name
+    }
+
+    pub fn is_volatile(self) -> bool {
+        self == Self::Random
+    }
+
+    pub fn can_fail(self) -> bool {
+        use Function::*;
+        matches!(self, Abs | DateTrunc | Exp | Ln | Power | Repeat | Replace | Round | Sqrt)
+    }
+
+    pub fn returns(self, args: &[Option<Type>]) -> Option<Type> {
+        use Function::*;
+        Some(match self {
+            Abs | Coalesce | Greatest | Least | Nullif => return args.iter().find_map(|t| *t),
+            Ceil | Exp | Floor | Ln | Power | Random | Round | Sqrt => Type::Real,
+            Day | Instr | Length | Month | Quarter | Sign | Weekday | Year => Type::Integer,
+            Lower | Ltrim | Repeat | Replace | Reverse | Rtrim | Substr | Trim | TypeOf | Upper => {
+                Type::Text
+            }
+            DateTrunc => Type::Date,
+            StartsWith => Type::Boolean,
+        })
+    }
+
+    /// Runs the function. The arguments have the types of its signature.
+    pub fn call(self, args: &[Value], env: &dyn Env) -> Result<Value> {
+        use Function::*;
+        match self {
+            // These do something useful with NULL.
+            Greatest => return Ok(args.iter().max().cloned().unwrap_or_default()),
+            Least => {
+                let least = args.iter().filter(|v| !v.is_null()).min();
+                return Ok(least.cloned().unwrap_or_default());
+            }
+            Nullif => {
+                let equal = args[0].compare(&args[1]).is_some_and(|o| o.is_eq());
+                return Ok(if equal { Value::Null } else { args[0].clone() });
+            }
+            TypeOf => {
+                return Ok(Value::text(args[0].type_of().map_or("NULL", Type::name)));
+            }
+            Random => return Ok(Value::Real(env.random())),
+            _ => {}
+        }
+        if args.iter().any(Value::is_null) {
+            return Ok(Value::Null);
+        }
+        match args {
+            [Value::Integer(i)] => Ok(Value::Integer(match self {
+                Abs => i.checked_abs().ok_or_else(|| err!(Runtime, "integer overflow"))?,
+                _ => i.signum(),
+            })),
+            [Value::Real(r)] => self.of_real(*r),
+            [Value::Real(r), Value::Integer(places)] => round(*r, *places),
+            [Value::Real(base), Value::Real(exponent)] => number(base.powf(*exponent)),
+            [Value::Text(text)] => Ok(self.of_text(text)),
+            [Value::Date(day)] => Ok(Value::Integer(self.of_date(*day))),
+            [Value::Text(unit), Value::Date(day)] => truncate(unit, *day),
+            [Value::Text(a), Value::Text(b)] => Ok(match self {
+                StartsWith => Value::Boolean(a.starts_with(&**b)),
+                _ => {
+                    Value::Integer(a.find(&**b).map_or(0, |at| a[..at].chars().count() as i64 + 1))
+                }
+            }),
+            [Value::Text(text), Value::Integer(start), rest @ ..] if self == Substr => {
+                let count = rest.first().map(|v| if let Value::Integer(n) = v { *n } else { 0 });
+                Ok(substring(text, *start, count))
+            }
+            [Value::Text(text), Value::Integer(times)] => {
+                let times = (*times).max(0) as usize;
+                if text.len().saturating_mul(times) > MAX_TEXT {
+                    fail!(Runtime, "the repeated text would be too long");
+                }
+                Ok(Value::text(text.repeat(times)))
+            }
+            [Value::Text(text), Value::Text(from), Value::Text(to)] => {
+                if from.is_empty() {
+                    return Ok(args[0].clone());
+                }
+                let found = text.matches(&**from).count();
+                if text.len() + found * to.len() > MAX_TEXT {
+                    fail!(Runtime, "the replaced text would be too long");
+                }
+                Ok(Value::text(text.replace(&**from, to)))
+            }
+            _ => fail!(Type, "{} cannot be called like this", self.name()),
+        }
+    }
+
+    fn of_real(self, r: f64) -> Result<Value> {
+        match self {
+            Self::Abs => number(r.abs()),
+            Self::Ceil => number(r.ceil()),
+            Self::Floor => number(r.floor()),
+            Self::Exp => number(r.exp()),
+            Self::Sign => Ok(Value::Integer(i64::from(r > 0.0) - i64::from(r < 0.0))),
+            Self::Sqrt if r < 0.0 => fail!(Runtime, "{r:?} has no square root"),
+            Self::Sqrt => number(r.sqrt()),
+            Self::Ln if r <= 0.0 => fail!(Runtime, "{r:?} has no logarithm"),
+            Self::Ln => number(r.ln()),
+            _ => round(r, 0),
+        }
+    }
+
+    fn of_text(self, text: &Arc<str>) -> Value {
+        match self {
+            Self::Length => Value::Integer(text.chars().count() as i64),
+            Self::Lower => Value::text(text.to_lowercase()),
+            Self::Upper => Value::text(text.to_uppercase()),
+            Self::Ltrim => Value::text(text.trim_start_matches(' ')),
+            Self::Rtrim => Value::text(text.trim_end_matches(' ')),
+            Self::Reverse => Value::text(text.chars().rev().collect::<String>()),
+            _ => Value::text(text.trim_matches(' ')),
+        }
+    }
+
+    fn of_date(self, day: i32) -> i64 {
+        let (year, month, day_of_month) = date::to_ymd(day);
+        match self {
+            Self::Year => i64::from(year),
+            Self::Quarter => i64::from(month.div_ceil(3)),
+            Self::Month => i64::from(month),
+            Self::Day => i64::from(day_of_month),
+            _ => i64::from(weekday(day)),
+        }
+    }
+}
+
+/// 1970-01-01 was a Thursday.
+fn weekday(day: i32) -> i32 {
+    (day + 3).rem_euclid(7) + 1
+}
+
+fn round(value: f64, places: i64) -> Result<Value> {
+    if places == 0 {
+        return number(value.round());
+    }
+    let places = places.clamp(-300, 300) as i32;
+    // Formatting rounds the exact binary value, where multiplying by a power
+    // of ten would first add an error of its own.
+    if places > 0 {
+        let scale = 10f64.powi(places);
+        let shifted = value * scale;
+        // Halves go away from zero, also when the binary value is a hair off.
+        let nudged = shifted + shifted.signum() * shifted.abs() * f64::EPSILON;
+        return if shifted.abs() < 1e15 { number(nudged.round() / scale) } else { number(value) };
+    }
+    let scale = 10f64.powi(-places);
+    number((value / scale).round() * scale)
+}
+
+fn truncate(unit: &str, day: i32) -> Result<Value> {
+    let (year, month, _) = date::to_ymd(day);
+    let first = match unit.to_lowercase().as_str() {
+        "day" => return Ok(Value::Date(day)),
+        "week" => return Ok(Value::Date((day - weekday(day) + 1).max(date::MIN))),
+        "month" => (month, 1),
+        "quarter" => ((month - 1) / 3 * 3 + 1, 1),
+        "year" => (1, 1),
+        _ => fail!(Runtime, "'{unit}' is not day, week, month, quarter or year"),
+    };
+    let day = date::from_ymd(year, first.0, first.1);
+    day.map(Value::Date).ok_or_else(|| err!(Runtime, "the date is out of range"))
+}
+
+/// Positions count from 1. A start before the text shortens the result, as the
+/// SQL standard says.
+fn substring(text: &str, start: i64, count: Option<i64>) -> Value {
+    let from = start.max(1);
+    let end = count.map_or(i64::MAX, |n| start.saturating_add(n.max(0)));
+    let kept = usize::try_from(end - from).unwrap_or(0);
+    Value::text(text.chars().skip(from as usize - 1).take(kept).collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::eval::NoEnv;
+
+    #[test]
+    fn functions_are_listed_in_order_and_found() {
+        assert!(FUNCTIONS.is_sorted_by_key(|s| s.name));
+        for signature in FUNCTIONS {
+            assert_eq!(find(signature.name).unwrap().function, signature.function);
+        }
+        assert_eq!(find("substring").unwrap().function, Function::Substr);
+    }
+
+    #[test]
+    fn rounding_goes_away_from_zero() {
+        let round = |r: f64, n| Function::Round.call(&[r.into(), Value::Integer(n)], &NoEnv);
+        for (value, places, expected) in [
+            (2.5, 0, 3.0),
+            (-2.5, 0, -3.0),
+            (1.005, 2, 1.01),
+            (1234.5678, 2, 1234.57),
+            (1234.5678, -2, 1200.0),
+            (0.1 + 0.2, 10, 0.3),
+        ] {
+            assert_eq!(round(value, places).unwrap(), Value::Real(expected));
+        }
+    }
+
+    #[test]
+    fn dates_know_their_place_in_the_calendar() {
+        let day = date::parse("2024-08-15").unwrap();
+        assert_eq!(weekday(day), 4);
+        for (unit, first) in [
+            ("week", "2024-08-12"),
+            ("month", "2024-08-01"),
+            ("quarter", "2024-07-01"),
+            ("year", "2024-01-01"),
+        ] {
+            assert_eq!(truncate(unit, day).unwrap().to_string(), first);
+        }
+    }
+
+    #[test]
+    fn substrings_count_from_one() {
+        let cases = [(1, Some(2), "hé"), (2, None, "éllo"), (-1, Some(3), "h"), (9, None, "")];
+        for (start, count, expected) in cases {
+            assert_eq!(substring("héllo", start, count), Value::text(expected));
+        }
+    }
+}

@@ -1,0 +1,432 @@
+//! What the database contains: tables, indexes, views and statistics.
+//!
+//! The catalog is a B+tree like any other. Each entry holds the SQL that
+//! created the object, so there is no second format to keep up to date: opening
+//! a database parses its own definitions.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::codec::{decode_key, decode_record, encode_key, encode_record};
+use crate::error::{Error, Result, err, fail};
+use crate::plan::stats::TableStats;
+use crate::sql::ast::*;
+use crate::sql::parser::{nearest, parse_one};
+use crate::storage::btree::BTree;
+use crate::storage::page::PageId;
+use crate::storage::txn::Txn;
+use crate::value::{Type, Value};
+
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    pub ty: Type,
+    pub not_null: bool,
+    pub default: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct Table {
+    pub name: String,
+    pub root: PageId,
+    pub columns: Vec<Column>,
+    /// The `INTEGER PRIMARY KEY` column, which is the row id by another name.
+    pub rowid_column: Option<usize>,
+    pub primary_key: Vec<usize>,
+    pub checks: Vec<Expr>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub indexes: Vec<Arc<Index>>,
+    pub stats: Option<Arc<TableStats>>,
+    pub definition: CreateTable,
+}
+
+#[derive(Clone, Debug)]
+pub struct ForeignKey {
+    pub columns: Vec<usize>,
+    pub parent: String,
+    /// Names, or empty for the primary key of the parent.
+    pub parent_columns: Vec<String>,
+    pub on_delete: OnDelete,
+}
+
+#[derive(Clone, Debug)]
+pub struct Index {
+    pub name: String,
+    pub table: String,
+    pub root: PageId,
+    pub columns: Vec<usize>,
+    pub unique: bool,
+    /// Made by a constraint of the table, so it cannot be dropped by itself.
+    pub automatic: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct View {
+    pub name: String,
+    pub columns: Vec<Ident>,
+    pub query: Query,
+}
+
+impl Table {
+    pub fn tree(&self) -> BTree {
+        BTree { root: self.root }
+    }
+
+    pub fn column(&self, name: &Ident) -> Result<usize> {
+        self.columns.iter().position(|c| c.name == name.name).ok_or_else(|| {
+            let names: Vec<_> = self.columns.iter().map(|c| c.name.as_str()).collect();
+            let error = err!(Name, "table {} has no column {}", self.name, name.name).at(name.span);
+            suggest(error, &name.name, &names)
+        })
+    }
+
+    fn columns(&self, names: &[Ident]) -> Result<Vec<usize>> {
+        let mut found = Vec::new();
+        for name in names {
+            let column = self.column(name)?;
+            if found.contains(&column) {
+                return Err(err!(Name, "column {name} is named twice").at(name.span));
+            }
+            found.push(column);
+        }
+        Ok(found)
+    }
+
+    /// Checks a definition and works out what it means.
+    pub fn from_definition(definition: &CreateTable, root: PageId) -> Result<Self> {
+        let mut table = Self {
+            name: definition.name.name.clone(),
+            root,
+            columns: Vec::new(),
+            rowid_column: None,
+            primary_key: Vec::new(),
+            checks: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            stats: None,
+            definition: definition.clone(),
+        };
+        if definition.columns.is_empty() {
+            return Err(err!(Syntax, "a table needs a column").at(definition.name.span));
+        }
+        for column in &definition.columns {
+            if table.columns.iter().any(|c| c.name == column.name.name) {
+                let name = &column.name;
+                return Err(err!(Name, "there are two columns named {name}").at(name.span));
+            }
+            let default = match &column.default {
+                Some(expr) => crate::plan::constant(expr, column.ty)?,
+                None => Value::Null,
+            };
+            table.columns.push(Column {
+                name: column.name.name.clone(),
+                ty: column.ty,
+                not_null: column.not_null,
+                default,
+            });
+            table.checks.extend(column.check.clone());
+        }
+        let mut keys = Vec::new();
+        for (i, column) in definition.columns.iter().enumerate() {
+            if column.primary_key {
+                keys.push(vec![i]);
+            }
+            if let Some(references) = &column.references {
+                table.add_foreign_key(vec![i], references)?;
+            }
+        }
+        for constraint in &definition.constraints {
+            match constraint {
+                TableConstraint::PrimaryKey(names) => keys.push(table.columns(names)?),
+                TableConstraint::Unique(names) => drop(table.columns(names)?),
+                TableConstraint::Check(expr) => table.checks.push(expr.clone()),
+                TableConstraint::ForeignKey { columns, references } => {
+                    let columns = table.columns(columns)?;
+                    table.add_foreign_key(columns, references)?;
+                }
+            }
+        }
+        if keys.len() > 1 {
+            let name = &definition.name;
+            return Err(err!(Syntax, "table {name} has more than one primary key").at(name.span));
+        }
+        table.primary_key = keys.pop().unwrap_or_default();
+        for &i in &table.primary_key {
+            table.columns[i].not_null = true;
+        }
+        if let [only] = table.primary_key[..]
+            && table.columns[only].ty == Type::Integer
+        {
+            table.rowid_column = Some(only);
+        }
+        Ok(table)
+    }
+
+    fn add_foreign_key(&mut self, columns: Vec<usize>, references: &References) -> Result<()> {
+        if !references.columns.is_empty() && references.columns.len() != columns.len() {
+            let span = references.table.span;
+            return Err(err!(Syntax, "a foreign key needs as many columns on both sides").at(span));
+        }
+        self.foreign_keys.push(ForeignKey {
+            columns,
+            parent: references.table.name.clone(),
+            parent_columns: references.columns.iter().map(|c| c.name.clone()).collect(),
+            on_delete: references.on_delete,
+        });
+        Ok(())
+    }
+
+    /// The columns that must be unique and so need an index, except a primary
+    /// key that is the row id.
+    pub fn unique_keys(&self) -> Result<Vec<Vec<usize>>> {
+        let mut keys = Vec::new();
+        if self.rowid_column.is_none() && !self.primary_key.is_empty() {
+            keys.push(self.primary_key.clone());
+        }
+        for (i, column) in self.definition.columns.iter().enumerate() {
+            if column.unique {
+                keys.push(vec![i]);
+            }
+        }
+        for constraint in &self.definition.constraints {
+            if let TableConstraint::Unique(names) = constraint {
+                keys.push(self.columns(names)?);
+            }
+        }
+        let mut distinct: Vec<Vec<usize>> = Vec::new();
+        for key in keys {
+            if !distinct.contains(&key) && self.rowid_column.is_none_or(|r| key != [r]) {
+                distinct.push(key);
+            }
+        }
+        Ok(distinct)
+    }
+
+    /// A row as it is stored. The row id is the key, so a column that shares
+    /// its value is left out.
+    pub fn encode_row(&self, row: &[Value]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(64);
+        match self.rowid_column {
+            Some(column) => {
+                let mut stored = row.to_vec();
+                stored[column] = Value::Null;
+                encode_record(&mut bytes, &stored);
+            }
+            None => encode_record(&mut bytes, row),
+        }
+        bytes
+    }
+
+    pub fn decode_row(&self, rowid: i64, bytes: &[u8]) -> Result<Vec<Value>> {
+        let mut row = decode_record(bytes)?;
+        // Columns that were added after the row was written.
+        row.extend(self.columns.iter().skip(row.len()).map(|c| c.default.clone()));
+        if let Some(column) = self.rowid_column {
+            row[column] = Value::Integer(rowid);
+        }
+        Ok(row)
+    }
+
+    pub fn column_names(&self, columns: &[usize]) -> String {
+        let names: Vec<_> = columns.iter().map(|&i| self.columns[i].name.as_str()).collect();
+        names.join(", ")
+    }
+}
+
+impl Index {
+    pub fn tree(&self) -> BTree {
+        BTree { root: self.root }
+    }
+}
+
+pub fn suggest(error: Error, name: &str, choices: &[&str]) -> Error {
+    match nearest(name, choices) {
+        Some(choice) => error.hint(format!("did you mean {choice}?")),
+        None => error,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub tables: BTreeMap<String, Arc<Table>>,
+    pub views: BTreeMap<String, Arc<View>>,
+}
+
+fn entry_key(kind: &str, name: &str) -> Vec<u8> {
+    let mut key = Vec::new();
+    encode_key(&mut key, &kind.into());
+    encode_key(&mut key, &name.into());
+    key
+}
+
+impl View {
+    pub fn from_definition(view: &CreateView) -> Self {
+        Self {
+            name: view.name.name.clone(),
+            columns: view.columns.clone(),
+            query: view.query.clone(),
+        }
+    }
+
+    fn definition(&self) -> Statement {
+        Statement::CreateView(CreateView {
+            name: Ident::new(&self.name),
+            columns: self.columns.clone(),
+            query: self.query.clone(),
+        })
+    }
+}
+
+impl Catalog {
+    pub fn load(txn: &Txn) -> Result<Self> {
+        let mut catalog = Self::default();
+        if txn.meta.catalog == 0 {
+            return Ok(catalog);
+        }
+        let mut entries = Vec::new();
+        let mut cursor = BTree { root: txn.meta.catalog }.cursor();
+        cursor.first(txn)?;
+        while let Some(entry) = cursor.entry() {
+            let mut at = 0;
+            let kind = decode_key(entry.key, &mut at, Type::Text)?.to_string();
+            let name = decode_key(entry.key, &mut at, Type::Text)?.to_string();
+            // Indexes and statistics can only attach to a table that is there.
+            let order = usize::from(kind != "table");
+            entries.push((order, kind, name, decode_record(&entry.value(txn)?)?));
+            cursor.next(txn)?;
+        }
+        entries.sort_by_key(|(order, ..)| *order);
+        for (_, kind, name, row) in entries {
+            catalog.add_entry(&kind, &name, &row)?;
+        }
+        Ok(catalog)
+    }
+
+    fn add_entry(&mut self, kind: &str, name: &str, row: &[Value]) -> Result<()> {
+        match (kind, row) {
+            ("table", [Value::Integer(root), Value::Text(sql)]) => {
+                if let Statement::CreateTable(definition) = parse_one(sql)? {
+                    let table = Table::from_definition(&definition, *root as PageId)?;
+                    self.tables.insert(name.into(), Arc::new(table));
+                    return Ok(());
+                }
+            }
+            ("index", [Value::Integer(root), Value::Boolean(automatic), Value::Text(sql)]) => {
+                if let Statement::CreateIndex(definition) = parse_one(sql)? {
+                    let table = self.table_mut(&definition.table)?;
+                    let index = Index {
+                        name: name.into(),
+                        table: table.name.clone(),
+                        root: *root as PageId,
+                        columns: table.columns(&definition.columns)?,
+                        unique: definition.unique,
+                        automatic: *automatic,
+                    };
+                    table.indexes.push(Arc::new(index));
+                    return Ok(());
+                }
+            }
+            ("stats", row) => {
+                self.table_mut(&Ident::new(name))?.stats = Some(Arc::new(TableStats::decode(row)?));
+                return Ok(());
+            }
+            ("view", [Value::Text(sql)]) => {
+                if let Statement::CreateView(view) = parse_one(sql)? {
+                    self.views.insert(name.into(), Arc::new(View::from_definition(&view)));
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        fail!(Corrupt, "the catalog entry for {kind} {name} makes no sense")
+    }
+
+    pub fn table(&self, name: &Ident) -> Result<&Arc<Table>> {
+        self.tables.get(&name.name).ok_or_else(|| self.no_table(name))
+    }
+
+    fn no_table(&self, name: &Ident) -> Error {
+        if self.views.contains_key(&name.name) {
+            return err!(Name, "{} is a view, not a table", name.name).at(name.span);
+        }
+        let names: Vec<_> = self.tables.keys().chain(self.views.keys()).map(|n| &**n).collect();
+        suggest(err!(Name, "there is no table {}", name.name).at(name.span), &name.name, &names)
+    }
+
+    pub fn table_mut(&mut self, name: &Ident) -> Result<&mut Table> {
+        if !self.tables.contains_key(&name.name) {
+            return Err(self.no_table(name));
+        }
+        Ok(Arc::make_mut(self.tables.get_mut(&name.name).expect("it was just found")))
+    }
+
+    pub fn index(&self, name: &str) -> Option<&Arc<Index>> {
+        self.tables.values().flat_map(|t| &t.indexes).find(|i| i.name == name)
+    }
+
+    /// Tables, indexes and views share one set of names.
+    pub fn check_free(&self, name: &Ident) -> Result<()> {
+        let kind = if self.tables.contains_key(&name.name) {
+            "table"
+        } else if self.views.contains_key(&name.name) {
+            "view"
+        } else if self.index(&name.name).is_some() {
+            "index"
+        } else {
+            return Ok(());
+        };
+        Err(err!(Name, "there is already a {kind} named {}", name.name).at(name.span))
+    }
+
+    /// The tables with a foreign key to this one, and those keys.
+    pub fn children(&self, parent: &str) -> Vec<(Arc<Table>, ForeignKey)> {
+        let keys = |t: &Arc<Table>| {
+            let keys = t.foreign_keys.iter().filter(|k| k.parent == parent);
+            keys.map(|k| (t.clone(), k.clone())).collect::<Vec<_>>()
+        };
+        self.tables.values().flat_map(keys).collect()
+    }
+}
+
+/// Writes one entry of the catalog tree.
+fn put(txn: &mut Txn, kind: &str, name: &str, row: &[Value]) -> Result<()> {
+    let mut value = Vec::new();
+    encode_record(&mut value, row);
+    BTree { root: txn.meta.catalog }.insert(txn, &entry_key(kind, name), &value)?;
+    txn.meta.schema_version = txn.meta.schema_version.wrapping_add(1);
+    Ok(())
+}
+
+pub fn remove(txn: &mut Txn, kind: &str, name: &str) -> Result<()> {
+    BTree { root: txn.meta.catalog }.delete(txn, &entry_key(kind, name))?;
+    txn.meta.schema_version = txn.meta.schema_version.wrapping_add(1);
+    Ok(())
+}
+
+pub fn save_table(txn: &mut Txn, table: &Table) -> Result<()> {
+    let sql = Statement::CreateTable(table.definition.clone()).to_string();
+    let row = [Value::Integer(table.root.into()), Value::text(sql)];
+    put(txn, "table", &table.name, &row)
+}
+
+pub fn save_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
+    let columns = index.columns.iter().map(|&i| Ident::new(&table.columns[i].name));
+    let sql = Statement::CreateIndex(CreateIndex {
+        name: Ident::new(&index.name),
+        table: Ident::new(&table.name),
+        columns: columns.collect(),
+        unique: index.unique,
+        if_not_exists: false,
+    });
+    let root = Value::Integer(index.root.into());
+    let row = [root, Value::Boolean(index.automatic), Value::text(sql.to_string())];
+    put(txn, "index", &index.name, &row)
+}
+
+pub fn save_view(txn: &mut Txn, view: &View) -> Result<()> {
+    put(txn, "view", &view.name, &[Value::text(view.definition().to_string())])
+}
+
+pub fn save_stats(txn: &mut Txn, table: &str, stats: &TableStats) -> Result<()> {
+    put(txn, "stats", table, &stats.encode())
+}

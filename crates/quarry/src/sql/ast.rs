@@ -381,7 +381,7 @@ impl ObjectKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableChange {
-    AddColumn(ColumnDef),
+    AddColumn(Box<ColumnDef>),
     RenameTo(Ident),
     RenameColumn { from: Ident, to: Ident },
 }

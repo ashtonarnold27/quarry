@@ -573,7 +573,7 @@ impl Parser {
         let table = self.name("a table name")?;
         let change = if self.take_word("add") {
             self.take_word("column");
-            TableChange::AddColumn(self.column_def()?)
+            TableChange::AddColumn(Box::new(self.column_def()?))
         } else if self.take_words(&["rename", "to"]) {
             TableChange::RenameTo(self.name("a table name")?)
         } else if self.take_word("rename") {

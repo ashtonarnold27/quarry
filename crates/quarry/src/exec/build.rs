@@ -1,0 +1,363 @@
+//! Turns a physical plan into operators.
+//!
+//! This is where columns become positions: each expression is rewritten for the
+//! layout of the rows that it will see.
+
+use std::cell::RefCell;
+
+use super::access::{Reader, Scan};
+use super::aggregate::{HashAggregate, SortedAggregate};
+use super::join::{HashJoin, IndexJoin, MergeJoin, NestedLoop};
+use super::keys::SortBy;
+use super::relational::*;
+use super::window::{Call, Window};
+use super::{BoxedOperator, Ctx, Event, OpStats, Probe, RunOptions, SubPlanKind, SubPlanState};
+use crate::error::Result;
+use crate::plan::physical::{KeyRange, Op, Plan, QueryPlan};
+use crate::plan::{Aggregate, ColId, Scalar, SortKey, SubqueryKind};
+use crate::storage::txn::Txn;
+use crate::value::{Row, Value};
+
+/// A query that is ready to run.
+pub struct Execution<'a> {
+    ctx: Ctx<'a>,
+    root: BoxedOperator,
+    slots: Vec<usize>,
+}
+
+/// Everything that was measured, by the number of the operator. Numbers count
+/// the plan from the top down, then each subquery.
+#[derive(Clone, Debug, Default)]
+pub struct Measured {
+    pub stats: Vec<OpStats>,
+    pub events: Vec<Event>,
+}
+
+impl<'a> Execution<'a> {
+    pub fn new(plan: &QueryPlan, outputs: &[ColId], txn: &'a Txn, options: RunOptions<'a>) -> Self {
+        let mut builder = Builder {
+            plan,
+            params: Vec::new(),
+            states: plan.subplans.iter().map(|_| None).collect(),
+            first: Vec::new(),
+            measure: options.clock.is_some(),
+        };
+        let mut next = count(&plan.root);
+        for subplan in &plan.subplans {
+            builder.first.push(next);
+            next += count(&subplan.plan);
+        }
+        let root = builder.build(&plan.root, &mut 0);
+        let slots = positions(outputs, &plan.root.columns);
+        let mut ctx = Ctx::new(txn, options, next);
+        ctx.subplans =
+            builder.states.into_iter().map(|s| RefCell::new(s.unwrap_or_default())).collect();
+        txn.watch(options.trace > 0);
+        Self { ctx, root, slots }
+    }
+
+    pub fn next_row(&mut self) -> Result<Option<Row>> {
+        let row = self.root.next(&self.ctx)?;
+        Ok(row.map(|row| self.slots.iter().map(|&slot| row[slot].clone()).collect()))
+    }
+
+    pub fn finish(self) -> Measured {
+        self.ctx.txn.watch(false);
+        Measured { stats: self.ctx.stats.into_inner(), events: self.ctx.events.into_inner() }
+    }
+}
+
+pub fn count(plan: &Plan) -> usize {
+    1 + plan.inputs().into_iter().map(count).sum::<usize>()
+}
+
+impl Default for SubPlanState {
+    fn default() -> Self {
+        Self {
+            kind: SubPlanKind::Exists,
+            params: Vec::new(),
+            operator: None,
+            slot: 0,
+            cache: Default::default(),
+        }
+    }
+}
+
+fn positions(wanted: &[ColId], layout: &[ColId]) -> Vec<usize> {
+    let place = |id: &ColId| layout.iter().position(|other| other == id);
+    wanted.iter().map(|id| place(id).expect("the planner keeps needed columns")).collect()
+}
+
+struct Builder<'p> {
+    plan: &'p QueryPlan,
+    /// The outer columns that the subquery being built depends on.
+    params: Vec<ColId>,
+    states: Vec<Option<SubPlanState>>,
+    /// The number of the first operator of each subquery.
+    first: Vec<usize>,
+    measure: bool,
+}
+
+impl Builder<'_> {
+    fn build(&mut self, plan: &Plan, number: &mut usize) -> BoxedOperator {
+        let id = *number;
+        *number += 1;
+        let inner: BoxedOperator = match &plan.op {
+            Op::Scan(access) => {
+                let ranges = self.ranges(access.ranges.as_deref(), &[]);
+                Box::new(Scan {
+                    reader: Reader::new(access, ranges),
+                    filter: self.resolve_all(&access.filter, &plan.columns),
+                    started: false,
+                    row: Vec::new(),
+                })
+            }
+            Op::Values { rows } => {
+                let rows = rows.iter().map(|row| self.resolve_all(row, &[])).collect();
+                Box::new(Values { rows, at: 0 })
+            }
+            Op::Series { args } => {
+                Box::new(Series { args: self.resolve_all(args, &[]), state: None })
+            }
+            Op::Filter { input, predicates } => {
+                let predicates = self.resolve_all(predicates, &input.columns);
+                Box::new(Filter { input: self.build(input, number), predicates })
+            }
+            Op::Project { input, exprs } => {
+                let exprs = exprs.iter().map(|(_, e)| self.resolve(e, &input.columns)).collect();
+                Box::new(Project { input: self.build(input, number), exprs })
+            }
+            Op::HashJoin { kind, left, right, keys, on } => {
+                let both = [&left.columns[..], &right.columns].concat();
+                Box::new(HashJoin {
+                    kind: *kind,
+                    left_keys: keys.iter().map(|(k, _)| self.resolve(k, &left.columns)).collect(),
+                    right_keys: keys.iter().map(|(_, k)| self.resolve(k, &right.columns)).collect(),
+                    on: self.resolve_all(on, &both),
+                    left_width: left.columns.len(),
+                    right_width: right.columns.len(),
+                    left: self.build(left, number),
+                    right: self.build(right, number),
+                    built: None,
+                    probe: None,
+                    leftover: 0,
+                    scratch: Vec::new(),
+                })
+            }
+            Op::MergeJoin { left, right, keys, on } => {
+                let both = [&left.columns[..], &right.columns].concat();
+                Box::new(MergeJoin {
+                    left_key: self.resolve(&keys[0].0, &left.columns),
+                    right_key: self.resolve(&keys[0].1, &right.columns),
+                    on: self.resolve_all(on, &both),
+                    left: self.build(left, number),
+                    right: self.build(right, number),
+                    started: false,
+                    next_right: None,
+                    current_left: None,
+                    group: Vec::new(),
+                    group_key: Value::Null,
+                    at: 0,
+                })
+            }
+            Op::IndexJoin { kind, left, right } => {
+                let own = right.columns.iter().map(|(_, id)| *id).chain(right.rowid);
+                let both: Vec<_> = left.columns.iter().copied().chain(own).collect();
+                let ranges = self.ranges(right.ranges.as_deref(), &left.columns);
+                Box::new(IndexJoin {
+                    kind: *kind,
+                    reader: Reader::new(right, ranges),
+                    filter: self.resolve_all(&right.filter, &both),
+                    right_width: both.len() - left.columns.len(),
+                    left: self.build(left, number),
+                    current: None,
+                })
+            }
+            Op::NestedLoop { kind, left, right, on } => {
+                let both = [&left.columns[..], &right.columns].concat();
+                Box::new(NestedLoop {
+                    kind: *kind,
+                    on: self.resolve_all(on, &both),
+                    left_width: left.columns.len(),
+                    right_width: right.columns.len(),
+                    left: self.build(left, number),
+                    right: self.build(right, number),
+                    rows: None,
+                    matched_right: Vec::new(),
+                    current: None,
+                    at: 0,
+                    leftover: 0,
+                })
+            }
+            Op::Sort { input, keys, limit } => Box::new(Sort {
+                keys: self.sort_keys(keys, &input.columns),
+                input: self.build(input, number),
+                limit: *limit,
+                sorted: None,
+            }),
+            Op::Limit { input, limit, offset } => Box::new(Limit {
+                input: self.build(input, number),
+                limit: limit.unwrap_or(u64::MAX),
+                offset: *offset,
+                seen: 0,
+            }),
+            Op::HashAggregate { input, groups, aggregates } => Box::new(HashAggregate {
+                keys: groups.iter().map(|(_, g)| self.resolve(g, &input.columns)).collect(),
+                aggregates: self.aggregates(aggregates, &input.columns),
+                input: self.build(input, number),
+                built: None,
+                at: 0,
+            }),
+            Op::SortedAggregate { input, groups, aggregates } => Box::new(SortedAggregate {
+                keys: groups.iter().map(|(_, g)| self.resolve(g, &input.columns)).collect(),
+                aggregates: self.aggregates(aggregates, &input.columns),
+                input: self.build(input, number),
+                current: None,
+                done: false,
+            }),
+            Op::Window { input, calls } => {
+                let mut built = Vec::new();
+                for (_, call) in calls {
+                    let by = |expr: &Scalar| SortKey {
+                        expr: expr.clone(),
+                        descending: false,
+                        nulls_first: true,
+                    };
+                    let partition: Vec<_> = call.partition.iter().map(by).collect();
+                    built.push(Call {
+                        function: call.function,
+                        args: self.resolve_all(&call.args, &input.columns),
+                        partition: self.sort_keys(&partition, &input.columns),
+                        order: self.sort_keys(&call.order, &input.columns),
+                        frame: call.frame,
+                    });
+                }
+                Box::new(Window { input: self.build(input, number), calls: built, rows: None })
+            }
+            Op::Union { inputs } => {
+                let inputs = inputs.iter().map(|input| self.arranged(input, number)).collect();
+                Box::new(Union { inputs, at: 0 })
+            }
+            Op::SetOp { op, all, left, right } => Box::new(SetOperation {
+                left: self.arranged(left, number),
+                right: self.arranged(right, number),
+                except: *op == crate::sql::ast::SetOp::Except,
+                all: *all,
+                counts: None,
+            }),
+            Op::Recursive { id, base, step, all } => Box::new(Recursive {
+                id: *id,
+                base: self.arranged(base, number),
+                step: self.arranged(step, number),
+                seen: None,
+                all: *all,
+                in_step: false,
+                fresh: Vec::new(),
+            }),
+            Op::Working { id, .. } => Box::new(Working { id: *id, rows: None, at: 0 }),
+        };
+        if self.measure { Box::new(Probe { id, inner, started: false }) } else { inner }
+    }
+
+    fn arranged(&mut self, (plan, columns): &(Plan, Vec<ColId>), number: &mut usize) -> Arranged {
+        let slots = positions(columns, &plan.columns);
+        Arranged { input: self.build(plan, number), slots }
+    }
+
+    fn ranges(&mut self, ranges: Option<&[KeyRange]>, layout: &[ColId]) -> Option<Vec<KeyRange>> {
+        let mut limit = |limit: &Option<(Scalar, bool)>| {
+            limit.as_ref().map(|(expr, inclusive)| (self.resolve(expr, layout), *inclusive))
+        };
+        let mut resolved = Vec::new();
+        for range in ranges? {
+            let (low, high) = (limit(&range.low), limit(&range.high));
+            resolved.push(KeyRange { equal: range.equal.clone(), low, high });
+        }
+        for range in &mut resolved {
+            range.equal = self.resolve_all(&range.equal, layout);
+        }
+        Some(resolved)
+    }
+
+    fn sort_keys(&mut self, keys: &[SortKey], layout: &[ColId]) -> Vec<SortBy> {
+        let by = |key: &SortKey| SortBy {
+            expr: self.resolve(&key.expr, layout),
+            descending: key.descending,
+            nulls_first: key.nulls_first,
+        };
+        keys.iter().map(by).collect()
+    }
+
+    fn aggregates(&mut self, list: &[(ColId, Aggregate)], layout: &[ColId]) -> Vec<Aggregate> {
+        let mut resolved = Vec::new();
+        for (_, aggregate) in list {
+            resolved.push(Aggregate {
+                arg: aggregate.arg.as_ref().map(|e| self.resolve(e, layout)),
+                filter: aggregate.filter.as_ref().map(|e| self.resolve(e, layout)),
+                separator: aggregate.separator.clone(),
+                ..*aggregate
+            });
+        }
+        resolved
+    }
+
+    fn resolve_all(&mut self, exprs: &[Scalar], layout: &[ColId]) -> Vec<Scalar> {
+        exprs.iter().map(|expr| self.resolve(expr, layout)).collect()
+    }
+
+    fn resolve(&mut self, expr: &Scalar, layout: &[ColId]) -> Scalar {
+        let mut expr = expr.clone();
+        expr.visit_mut(&mut |part| match part {
+            Scalar::Column(id) => *part = self.place(*id, layout),
+            Scalar::Subquery(subquery) => {
+                let index = subquery.index.expect("every subquery was planned");
+                self.subplan(index, layout);
+                *part = Scalar::SubPlan(index);
+            }
+            _ => {}
+        });
+        expr
+    }
+
+    fn place(&self, id: ColId, layout: &[ColId]) -> Scalar {
+        if let Some(slot) = layout.iter().position(|other| *other == id) {
+            return Scalar::Slot(slot);
+        }
+        let slot = self.params.iter().position(|other| *other == id);
+        Scalar::Outer(slot.unwrap_or_else(|| {
+            panic!("column {} is not available here", self.plan.columns.label(id))
+        }))
+    }
+
+    /// Builds a subquery. `layout` is the row of the query around it.
+    fn subplan(&mut self, index: usize, layout: &[ColId]) {
+        let subplan = &self.plan.subplans[index];
+        let kind = match &subplan.kind {
+            SubqueryKind::Scalar => SubPlanKind::Scalar,
+            SubqueryKind::Exists => SubPlanKind::Exists,
+            SubqueryKind::In(value) => SubPlanKind::In(self.resolve(value, layout)),
+        };
+        let params = subplan.params.iter().map(|id| self.place(*id, layout)).collect();
+        let outer = std::mem::replace(&mut self.params, subplan.params.clone());
+        let operator = Some(self.build(&subplan.plan, &mut self.first[index].clone()));
+        self.params = outer;
+        let slot = subplan.column.map_or(0, |id| positions(&[id], &subplan.plan.columns)[0]);
+        self.states[index] =
+            Some(SubPlanState { kind, params, operator, slot, cache: Default::default() });
+    }
+}
+
+/// Runs a plan to the end and collects its rows.
+pub fn run(
+    plan: &QueryPlan,
+    outputs: &[ColId],
+    txn: &Txn,
+    options: RunOptions,
+) -> Result<Vec<Row>> {
+    let mut execution = Execution::new(plan, outputs, txn, options);
+    let mut rows = Vec::new();
+    while let Some(row) = execution.next_row()? {
+        rows.push(row);
+    }
+    Ok(rows)
+}
