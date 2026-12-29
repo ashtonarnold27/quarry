@@ -38,8 +38,16 @@ pub struct Generator {
 
 pub struct Query {
     pub sql: String,
+    /// The same for SQLite, if it has to be said in other words there.
+    pub theirs: Option<String>,
     /// The columns that the result is ordered by.
     pub sorted_by: Vec<usize>,
+}
+
+/// A list of columns named `c0`, `c1` and so on.
+fn named(exprs: &[String]) -> String {
+    let list: Vec<_> = exprs.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
+    list.join(", ")
 }
 
 impl Generator {
@@ -476,11 +484,99 @@ impl Generator {
         }
         // A date that comes from an aggregate that fell back to a count.
         let distinct = if self.chance(15) { "DISTINCT " } else { "" };
-        let list: Vec<_> = exprs.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
-        (format!("SELECT {distinct}{} FROM {from}{filter}{tail}", list.join(", ")), types)
+        (format!("SELECT {distinct}{} FROM {from}{filter}{tail}", named(&exprs)), types)
+    }
+
+    /// Grouping by several sets of columns at once. SQLite can only group by
+    /// one after the other.
+    fn grouping_sets(&mut self) -> Query {
+        let most = 1 + self.below(2);
+        let (from, scope) = self.from(&Vec::new(), most);
+        let filter = self.condition(&scope, 1);
+        let mut keys: Vec<String> = Vec::new();
+        for _ in 0..1 + self.below(3) {
+            let ty = self.pick(&TYPES);
+            let mut key = self.column(ty, &scope).expect("every scope has every type");
+            if ty == Ty::Int && self.chance(20) {
+                key = format!("({key} % 3)");
+            }
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        let count = keys.len();
+        let (how, sets): (String, Vec<Vec<usize>>) = match self.below(3) {
+            0 => {
+                let sets = (0..=count).map(|n| (0..n).collect()).collect();
+                (format!("ROLLUP ({})", keys.join(", ")), sets)
+            }
+            1 => {
+                let chosen = |bits: usize| (0..count).filter(|i| bits >> i & 1 == 1).collect();
+                (format!("CUBE ({})", keys.join(", ")), (0..1 << count).map(chosen).collect())
+            }
+            _ => {
+                let mut sets = Vec::new();
+                for _ in 0..1 + self.below(3) {
+                    sets.push((0..count).filter(|_| self.chance(50)).collect::<Vec<_>>());
+                }
+                let shown = |set: &Vec<usize>| {
+                    let names: Vec<_> = set.iter().map(|&i| keys[i].clone()).collect();
+                    format!("({})", names.join(", "))
+                };
+                let shown: Vec<_> = sets.iter().map(shown).collect();
+                (format!("GROUPING SETS ({})", shown.join(", ")), sets)
+            }
+        };
+        let used = |i: &usize| sets.iter().any(|set| set.contains(i));
+        let mut shown: Vec<usize> = (0..count).filter(used).collect();
+        shown.retain(|_| self.chance(85));
+        let mut aggregates = vec![self.aggregate(Ty::Int, &scope, 1)];
+        if self.chance(50) {
+            aggregates.push(self.aggregate(Ty::Text, &scope, 0));
+        }
+        let tested = self.aggregate(Ty::Int, &scope, 0);
+        let having = match self.below(4) {
+            0 => format!(" HAVING {tested} > {}", self.literal(Ty::Int)),
+            // The column has other values here than under the aggregate.
+            1 if !shown.is_empty() => format!(" HAVING {} IS NOT NULL", keys[shown[0]]),
+            _ => String::new(),
+        };
+        let ours = shown.iter().map(|&i| keys[i].clone()).chain(aggregates.clone());
+        let ours = ours.chain(shown.iter().map(|&i| format!("grouping({})", keys[i])));
+        let ours: Vec<_> = ours.collect();
+        let sql =
+            format!("SELECT {} FROM {from} WHERE {filter} GROUP BY {how}{having}", named(&ours));
+        let one = |set: &Vec<usize>| {
+            let key = |i: &usize| if set.contains(i) { keys[*i].clone() } else { "NULL".into() };
+            let list = shown.iter().map(key).chain(aggregates.clone());
+            let bit = |i: &usize| i32::from(!set.contains(i)).to_string();
+            let list: Vec<_> = list.chain(shown.iter().map(bit)).collect();
+            let by: Vec<_> = set.iter().map(|&i| keys[i].clone()).collect();
+            let by =
+                if by.is_empty() { String::new() } else { format!(" GROUP BY {}", by.join(", ")) };
+            let having = match shown.first() {
+                Some(first) if having.ends_with("IS NOT NULL") && !set.contains(first) => {
+                    " HAVING count(*) < 0".into()
+                }
+                _ => having.clone(),
+            };
+            format!("SELECT {} FROM {from} WHERE {filter}{by}{having}", named(&list))
+        };
+        let theirs: Vec<_> = sets.iter().map(one).collect();
+        let theirs = theirs.join(" UNION ALL ");
+        // A filter from outside must not reach what makes the total.
+        let around = |sql: String, on: bool, test: &str| {
+            if on { format!("SELECT * FROM ({sql}) AS g WHERE c0 {test}") } else { sql }
+        };
+        let (on, test) = (self.chance(40), self.pick(&["IS NULL", "IS NOT NULL", "= c0"]));
+        let (sql, theirs) = (around(sql, on, test), around(theirs, on, test));
+        Query { sql, theirs: Some(theirs), sorted_by: Vec::new() }
     }
 
     pub fn query(&mut self) -> Query {
+        if self.chance(6) {
+            return self.grouping_sets();
+        }
         let depth = self.below(3);
         let (mut sql, types) = self.select(depth);
         if self.chance(12) {
@@ -517,7 +613,7 @@ impl Generator {
                 }
             }
         }
-        Query { sql, sorted_by }
+        Query { sql, theirs: None, sorted_by }
     }
 
     /// A statement that changes one table.

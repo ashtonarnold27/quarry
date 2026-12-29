@@ -147,6 +147,8 @@ pub enum Op {
         input: Plan,
         groups: Vec<(ColId, Scalar)>,
         aggregates: Vec<(ColId, Aggregate)>,
+        /// Groups that exist even without rows.
+        always: Vec<Vec<Value>>,
     },
     /// For rows that are sorted by group: holds one group at a time.
     SortedAggregate {
@@ -647,8 +649,8 @@ impl<'a> Planner<'a> {
             }
             Logical::Join { kind: JoinType::Inner, .. } => self.inner_joins(logical)?,
             Logical::Join { kind, left, right, on } => self.other_join(*kind, left, right, on)?,
-            Logical::Aggregate { input, groups, aggregates } => {
-                self.aggregates(input, groups, aggregates)?
+            Logical::Aggregate { input, groups, aggregates, always } => {
+                self.aggregates(input, groups, aggregates, always)?
             }
             Logical::Window { input, calls } => {
                 let window = |input: &Plan| {
@@ -1300,7 +1302,7 @@ impl<'a> Planner<'a> {
             }
         }
         let inputs: Vec<_> = right.plans.iter().map(|plan| self.without_repeats(plan)).collect();
-        let distinct = self.hash_aggregate(&cheapest(&inputs), &groups, &[]);
+        let distinct = self.hash_aggregate(&cheapest(&inputs), &groups, &[], &[]);
         let distinct =
             JoinSet { tables: 0, rows: distinct.rows, plans: vec![distinct], leaf: None };
         self.index_joins(JoinType::Inner, &distinct, left, on, rows, found);
@@ -1495,6 +1497,7 @@ impl<'a> Planner<'a> {
         input: &Logical,
         groups: &[(ColId, Scalar)],
         aggregates: &[(ColId, Aggregate)],
+        always: &[Vec<Value>],
     ) -> Result<Vec<Plan>> {
         let mut inputs = self.plans(input)?;
         if ignores_repeats(groups, aggregates) {
@@ -1510,7 +1513,8 @@ impl<'a> Planner<'a> {
             .collect();
         for input in &inputs {
             // Without groups all rows are one group, which needs no hash table.
-            if groups.is_empty() || (keys.len() == groups.len() && input.order.groups(&keys)) {
+            let sorted = keys.len() == groups.len() && input.order.groups(&keys);
+            if groups.is_empty() || (sorted && always.is_empty()) {
                 let rows = self.group_count(input, groups);
                 let work = groups.len() + aggregates.len();
                 let cost = input.cost + input.rows * work as f64 * OPERATOR + rows * ROW;
@@ -1526,7 +1530,7 @@ impl<'a> Planner<'a> {
             }
         }
         if !groups.is_empty() {
-            plans.push(self.hash_aggregate(&cheapest(&inputs), groups, aggregates));
+            plans.push(self.hash_aggregate(&cheapest(&inputs), groups, aggregates, always));
             for plan in &plans {
                 self.consider("Group rows", plan);
             }
@@ -1571,6 +1575,7 @@ impl<'a> Planner<'a> {
         input: &Plan,
         groups: &[(ColId, Scalar)],
         aggregates: &[(ColId, Aggregate)],
+        always: &[Vec<Value>],
     ) -> Plan {
         let rows = self.group_count(input, groups);
         let work = (groups.len() + aggregates.len()) as f64;
@@ -1579,6 +1584,7 @@ impl<'a> Planner<'a> {
             input: input.clone(),
             groups: groups.to_vec(),
             aggregates: aggregates.to_vec(),
+            always: always.to_vec(),
         };
         let columns = [ids(groups), ids(aggregates)].concat();
         make(op, columns, rows, built, built + rows * ROW, Order::default())
@@ -2039,8 +2045,12 @@ impl Physical {
             | Op::SortedAggregate { groups, aggregates, .. } => {
                 let (groups, aggregates) = (groups.clone(), aggregates.clone());
                 let grouped = !groups.is_empty();
-                let (name, detail) =
-                    same(Logical::Aggregate { input: nothing(), groups, aggregates });
+                let (name, detail) = same(Logical::Aggregate {
+                    input: nothing(),
+                    groups,
+                    aggregates,
+                    always: vec![],
+                });
                 let how = match &self.op {
                     Op::HashAggregate { .. } => "Hash ",
                     _ if grouped => "Sorted ",

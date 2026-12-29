@@ -268,3 +268,87 @@ error: Not supported: an index can only look at the row itself
 CREATE INDEX odd ON chores (owner) WHERE owner;
 ----
 error: Type error: a condition must be true or false, not TEXT
+
+CREATE TABLE sales (region TEXT, product TEXT, year INTEGER, amount INTEGER);
+INSERT INTO sales VALUES ('north', 'tea', 2023, 10), ('north', 'tea', 2024, 20), ('north', 'milk', 2024, 5), ('south', 'tea', 2023, 7), ('south', NULL, 2024, 3);
+----
+Created table sales
+5 rows changed
+
+SELECT region, product, sum(amount) AS total, grouping(region, product) AS level FROM sales GROUP BY ROLLUP (region, product) ORDER BY level, region, product;
+----
+region | product | total | level
+north | milk | 5 | 0
+north | tea | 30 | 0
+south | NULL | 3 | 0
+south | tea | 7 | 0
+north | NULL | 35 | 1
+south | NULL | 10 | 1
+NULL | NULL | 45 | 3
+
+SELECT region, year, count(*) FROM sales GROUP BY CUBE (region, year) ORDER BY grouping(region), grouping(year), 1, 2;
+----
+region | year | count
+north | 2023 | 1
+north | 2024 | 2
+south | 2023 | 1
+south | 2024 | 1
+north | NULL | 3
+south | NULL | 2
+NULL | 2023 | 2
+NULL | 2024 | 3
+NULL | NULL | 5
+
+SELECT CASE grouping(product) WHEN 1 THEN 'all' ELSE coalesce(product, 'unknown') END AS product, sum(amount) FROM sales GROUP BY GROUPING SETS ((product), ()) ORDER BY 2;
+----
+product | sum
+unknown | 3
+milk | 5
+tea | 37
+all | 45
+
+SELECT year, region, sum(amount) FROM sales GROUP BY year, ROLLUP (region) HAVING sum(amount) > 7 ORDER BY 1, 2 NULLS LAST;
+----
+year | region | sum
+2023 | north | 10
+2023 | NULL | 17
+2024 | north | 25
+2024 | NULL | 28
+
+SELECT region, count(*), sum(amount) FROM sales WHERE year = 1999 GROUP BY ROLLUP (region);
+----
+region | count | sum
+NULL | 0 | NULL
+
+SELECT count(*) FROM sales WHERE year = 1999 GROUP BY ();
+----
+count
+0
+
+SELECT region, sum(amount), rank() OVER (ORDER BY sum(amount) DESC) AS place FROM sales GROUP BY ROLLUP (region) ORDER BY place;
+----
+region | sum | place
+NULL | 45 | 1
+north | 35 | 2
+south | 10 | 3
+
+SELECT product FROM sales GROUP BY ROLLUP (region);
+----
+error: Name error: column product is not in GROUP BY
+hint: a group can have many values of product; group by it too, or pick one with an aggregate such as max(product)
+
+SELECT grouping(year), count(*) FROM sales GROUP BY region;
+----
+error: Name error: grouping() takes expressions that are in GROUP BY
+
+SELECT grouping(region) FROM sales;
+----
+error: Name error: grouping() needs a GROUP BY
+
+EXPLAIN SELECT region, product, sum(amount) FROM sales GROUP BY ROLLUP (region, product);
+----
+plan
+Hash Aggregate by CASE WHEN grouping set IN (0, 1) THEN region ELSE NULL END AS region, CASE WHEN grouping set = 0 THEN product ELSE NULL END AS product, grouping set: sum(amount)  (cost 2.0, about 15 rows)
+  -> Nested Loop  (cost 1.3, about 15 rows)
+    -> Values 3 rows  (cost 0.0, about 3 rows)
+    -> Table Scan sales  (cost 1.1, about 5 rows)

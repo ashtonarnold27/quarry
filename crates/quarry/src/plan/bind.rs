@@ -9,8 +9,8 @@ use crate::date;
 use crate::error::{Error, ErrorKind, Span, fail};
 use crate::exec::func::{self, Arg, FUNCTIONS, Function};
 use crate::sql::ast::{
-    BinaryOp, Cte, Delete, Expr, ExprKind, Ident, JoinKind, JoinOn, Query, Select, SelectItem,
-    SetExpr, TableRef, UnaryOp, Update,
+    BinaryOp, Cte, Delete, Expr, ExprKind, Grouping, Ident, JoinKind, JoinOn, Query, Select,
+    SelectItem, SetExpr, TableRef, UnaryOp, Update,
 };
 
 /// A common table expression is bound anew at each use, so a chain of them can
@@ -49,11 +49,13 @@ struct Calls {
     place: &'static str,
     aggregates: Option<Vec<(ColId, Aggregate)>>,
     windows: Option<Vec<(ColId, WindowCall)>>,
+    /// Calls of `grouping()`, which only make sense once the groups are known.
+    groupings: Vec<(ColId, Vec<Scalar>, Span)>,
 }
 
 impl Calls {
     fn none(place: &'static str) -> Self {
-        Self { place, aggregates: None, windows: None }
+        Self { place, aggregates: None, windows: None, groupings: Vec::new() }
     }
 }
 
@@ -338,8 +340,12 @@ impl<'a> Binder<'a> {
             plan = plan.filter(vec![filter]);
         }
 
-        let mut calls =
-            Calls { place: "SELECT", aggregates: Some(Vec::new()), windows: Some(Vec::new()) };
+        let mut calls = Calls {
+            place: "SELECT",
+            aggregates: Some(Vec::new()),
+            windows: Some(Vec::new()),
+            groupings: Vec::new(),
+        };
         let mut items = Vec::new();
         // The spans of items, to point at one that is not grouped.
         let mut spans = Vec::new();
@@ -354,8 +360,12 @@ impl<'a> Binder<'a> {
         }
 
         let own = plan.columns();
+        let sets = grouping_sets(&select.group_by)?;
+        let several = sets.len() > 1;
         let mut groups: Vec<(ColId, Scalar)> = Vec::new();
-        for expr in &select.group_by {
+        // The place in `groups` of each expression, in the order of `sets`.
+        let mut places = Vec::new();
+        for expr in sets.iter().flatten() {
             let group = match ordinal(expr, items.len(), "GROUP BY")? {
                 Some(i) => items[i].1.clone(),
                 None => self.group_expr(expr, &scope, &items)?,
@@ -363,8 +373,12 @@ impl<'a> Binder<'a> {
             if calls.aggregates.iter().flatten().any(|(id, _)| group.columns().contains(id)) {
                 return Err(err!(Name, "GROUP BY cannot contain an aggregate").at(expr.span));
             }
-            if !groups.iter().any(|(_, g)| *g == group) {
-                groups.push((self.column_for(&group, &own, &expr.to_string()), group));
+            let place = groups.iter().position(|(_, g)| *g == group);
+            places.push(place.unwrap_or(groups.len()));
+            if place.is_none() {
+                // A column that is NULL in some sets is not the column itself.
+                let known = if several { &[][..] } else { &own };
+                groups.push((self.column_for(&group, known, &expr.to_string()), group));
             }
         }
         calls.place = "HAVING";
@@ -388,15 +402,33 @@ impl<'a> Binder<'a> {
             selected.push(place);
         }
 
+        let mut places = places.into_iter();
+        let sets: Vec<Vec<usize>> =
+            sets.iter().map(|set| places.by_ref().take(set.len()).collect()).collect();
+        let groupings = std::mem::take(&mut calls.groupings);
+        if let (true, Some((_, _, span))) = (sets.is_empty(), groupings.first()) {
+            return Err(err!(Name, "grouping() needs a GROUP BY").at(*span));
+        }
         let aggregates = calls.aggregates.unwrap_or_default();
         let mut windows = calls.windows.unwrap_or_default();
-        if !groups.is_empty() || !aggregates.is_empty() || having.is_some() {
+        if !sets.is_empty() || !aggregates.is_empty() || having.is_some() {
             // From here on only the groups and the aggregates exist.
             let mut made: Vec<_> = aggregates.iter().map(|(id, _)| *id).collect();
             made.extend(windows.iter().map(|(id, _)| *id));
             let given = plan.columns();
-            let mut regroup =
-                |expr: &mut Scalar, span| self.regroup(expr, &mut groups, &made, &given, span);
+            made.extend(groupings.iter().map(|(id, ..)| *id));
+            let set = several.then(|| self.columns.add("grouping set", Some(Type::Integer)));
+            let mut meanings = Vec::new();
+            for (id, args, span) in &groupings {
+                meanings.push((*id, meaning(args, &groups, &sets, set, *span)?));
+            }
+            let mut regroup = |expr: &mut Scalar, span| {
+                self.regroup(expr, &mut groups, &made, &given, several, span)?;
+                expr.substitute(&|id| {
+                    meanings.iter().find(|(other, _)| *other == id).map(|(_, to)| to.clone())
+                });
+                Result::Ok(())
+            };
             for ((_, expr), span) in items.iter_mut().zip(&spans) {
                 regroup(expr, *span)?;
             }
@@ -412,7 +444,11 @@ impl<'a> Binder<'a> {
                     regroup(expr, Span::default())?;
                 }
             }
-            plan = Logical::Aggregate { input: Box::new(plan), groups, aggregates };
+            let mut always = Vec::new();
+            if let Some(set) = set {
+                (plan, always) = self.expand(plan, &mut groups, &sets, set);
+            }
+            plan = Logical::Aggregate { input: Box::new(plan), groups, aggregates, always };
             plan = plan.filter(having.into_iter().collect());
         }
         if !windows.is_empty() {
@@ -542,6 +578,7 @@ impl<'a> Binder<'a> {
         groups: &mut Vec<(ColId, Scalar)>,
         made: &[ColId],
         given: &[ColId],
+        several: bool,
         span: Span,
     ) -> Result<()> {
         replace_groups(expr, groups);
@@ -552,7 +589,7 @@ impl<'a> Binder<'a> {
             }
             // All columns of a table are fixed once its primary key is, so
             // grouping by the key allows every one of them.
-            if !self.is_determined(id, groups) {
+            if several || !self.is_determined(id, groups) {
                 let name = self.columns.label(id);
                 let error = err!(Name, "column {name} is not in GROUP BY").at(span);
                 return Err(error.hint(format!(
@@ -563,6 +600,42 @@ impl<'a> Binder<'a> {
             groups.push((id, Scalar::Column(id)));
         }
         Ok(())
+    }
+
+    /// Lets every row take part once in each grouping set: joins it with the
+    /// numbers of the sets, and makes the keys that a set leaves out `NULL`.
+    /// Then one pass of plain grouping does them all. Also gives the groups
+    /// that exist even without rows, for the sets without keys.
+    fn expand(
+        &mut self,
+        plan: Logical,
+        groups: &mut Vec<(ColId, Scalar)>,
+        sets: &[Vec<usize>],
+        set: ColId,
+    ) -> (Logical, Vec<Vec<Value>>) {
+        for (i, (_, expr)) in groups.iter_mut().enumerate() {
+            let within = (0..sets.len()).filter(|n| sets[*n].contains(&i)).map(number);
+            let within: Vec<_> = within.collect();
+            if within.len() < sets.len() {
+                let kept = Scalar::InList { expr: Box::new(Scalar::Column(set)), list: within };
+                let otherwise = Box::new(Scalar::Const(Value::Null));
+                *expr = Scalar::Case { branches: vec![(kept, std::mem::take(expr))], otherwise };
+            }
+        }
+        // Keeps equal keys of different sets apart.
+        groups.push((set, Scalar::Column(set)));
+        let empty = (0..sets.len()).filter(|n| sets[*n].is_empty());
+        let always = empty
+            .map(|n| {
+                let mut key = vec![Value::Null; groups.len()];
+                key[groups.len() - 1] = Value::Integer(n as i64);
+                key
+            })
+            .collect();
+        let rows = (0..sets.len()).map(|n| vec![number(n)]).collect();
+        let numbers = Logical::Values { columns: vec![set], rows };
+        let (left, right) = (Box::new(plan), Box::new(numbers));
+        (Logical::Join { kind: JoinType::Inner, left, right, on: Vec::new() }, always)
     }
 
     fn is_determined(&self, id: ColId, groups: &[(ColId, Scalar)]) -> bool {
@@ -1406,6 +1479,17 @@ impl<'a> Binder<'a> {
         if let Some(over) = &call.over {
             return self.window(call, over, aggregate, scope, calls);
         }
+        if name == "grouping" && !call.args.is_empty() {
+            if calls.aggregates.is_none() {
+                return Err(err!(Name, "grouping() is not allowed in {}", calls.place));
+            }
+            let mut inner = Calls::none("grouping()");
+            let args = call.args.iter().map(|arg| self.expr(arg, scope, &mut inner));
+            let args = args.collect::<Result<_>>()?;
+            let id = self.columns.add(call.to_string(), Some(Type::Integer));
+            calls.groupings.push((id, args, call.name.span));
+            return Ok(Scalar::Column(id));
+        }
         if let Some(function) = aggregate {
             if calls.aggregates.is_none() {
                 return Err(err!(Name, "{name}() is not allowed in {}", calls.place)
@@ -1681,10 +1765,79 @@ fn distinct(plan: Logical, columns: &[ColId]) -> Logical {
             groups.push((id, Scalar::Column(id)));
         }
     }
-    Logical::Aggregate { input: Box::new(plan), groups, aggregates: Vec::new() }
+    let (input, aggregates, always) = (Box::new(plan), Vec::new(), Vec::new());
+    Logical::Aggregate { input, groups, aggregates, always }
 }
 
 /// Replaces the largest parts that equal a group by the group's column.
+fn number(n: usize) -> Scalar {
+    Scalar::Const(Value::Integer(n as i64))
+}
+
+/// Every set of expressions to group by. None at all means no `GROUP BY`.
+fn grouping_sets(parts: &[Grouping]) -> Result<Vec<Vec<&Expr>>> {
+    const MOST: usize = 256;
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all: Vec<Vec<&Expr>> = vec![Vec::new()];
+    for part in parts {
+        let sets: Vec<Vec<&Expr>> = match part {
+            Grouping::By(expr) => vec![vec![expr]],
+            Grouping::Sets(lists) => lists.iter().map(|list| list.iter().collect()).collect(),
+            Grouping::Rollup(lists) => {
+                (0..=lists.len()).rev().map(|n| lists[..n].iter().flatten().collect()).collect()
+            }
+            Grouping::Cube(lists) if lists.len() < 9 => {
+                let last = lists.len();
+                let chosen = |bits: usize| {
+                    let on = (0..last).filter(move |i| bits >> (last - 1 - i) & 1 == 1);
+                    on.flat_map(|i| &lists[i]).collect()
+                };
+                (0..1usize << last).rev().map(chosen).collect()
+            }
+            Grouping::Cube(_) => fail!(Unsupported, "there are too many grouping sets"),
+        };
+        all = all
+            .iter()
+            .flat_map(|done| sets.iter().map(move |set| [&done[..], set].concat()))
+            .collect();
+        if all.len() > MOST {
+            fail!(Unsupported, "there are too many grouping sets");
+        }
+    }
+    Ok(all)
+}
+
+/// What `grouping(a, b)` stands for: a bit for each argument that the set of
+/// this row does not group by.
+fn meaning(
+    args: &[Scalar],
+    groups: &[(ColId, Scalar)],
+    sets: &[Vec<usize>],
+    set: Option<ColId>,
+    span: Span,
+) -> Result<Scalar> {
+    let mut places = Vec::new();
+    for arg in args {
+        let place = groups.iter().position(|(_, group)| group == arg);
+        places.push(place.ok_or_else(|| {
+            err!(Name, "grouping() takes expressions that are in GROUP BY").at(span)
+        })?);
+    }
+    let bits = |keys: &Vec<usize>| {
+        places.iter().fold(0, |bits, place| bits * 2 + usize::from(!keys.contains(place)))
+    };
+    let Some(set) = set else { return Ok(number(bits(&sets[0]))) };
+    let branch = |(n, keys)| {
+        (Scalar::binary(BinaryOp::Eq, Scalar::Column(set), number(n)), number(bits(keys)))
+    };
+    Ok(Scalar::Case {
+        branches: sets.iter().enumerate().map(branch).collect(),
+        otherwise: Box::new(Scalar::Const(Value::Null)),
+    })
+}
+
 fn replace_groups(expr: &mut Scalar, groups: &[(ColId, Scalar)]) {
     // Visiting goes from the inside out. A small part may be a group as well as
     // the whole, so look at the whole first.

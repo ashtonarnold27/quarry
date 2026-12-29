@@ -273,6 +273,22 @@ impl Display for Select {
     }
 }
 
+impl Display for Grouping {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        let (word, lists) = match self {
+            Self::By(expr) => return expr.fmt(f),
+            Self::Rollup(lists) => ("ROLLUP", lists),
+            Self::Cube(lists) => ("CUBE", lists),
+            Self::Sets(lists) => ("GROUPING SETS", lists),
+        };
+        write!(f, "{word} (")?;
+        for (i, list) in lists.iter().enumerate() {
+            write!(f, "{}({})", if i > 0 { ", " } else { "" }, commas(list))?;
+        }
+        f.write_str(")")
+    }
+}
+
 impl Display for SelectItem {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {

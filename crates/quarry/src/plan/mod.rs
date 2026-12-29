@@ -219,6 +219,9 @@ pub enum Logical {
         input: Box<Logical>,
         groups: Vec<(ColId, Scalar)>,
         aggregates: Vec<(ColId, Aggregate)>,
+        /// Groups that exist even if no row goes in, by their keys. Totals
+        /// need them. Without `groups` there is always one.
+        always: Vec<Vec<Value>>,
     },
     Window {
         input: Box<Logical>,
@@ -346,8 +349,8 @@ impl Logical {
             | Self::Working { .. } => self,
             Self::Filter { input, predicates } => Self::Filter { input: boxed(input), predicates },
             Self::Project { input, exprs } => Self::Project { input: boxed(input), exprs },
-            Self::Aggregate { input, groups, aggregates } => {
-                Self::Aggregate { input: boxed(input), groups, aggregates }
+            Self::Aggregate { input, groups, aggregates, always } => {
+                Self::Aggregate { input: boxed(input), groups, aggregates, always }
             }
             Self::Window { input, calls } => Self::Window { input: boxed(input), calls },
             Self::Sort { input, keys } => Self::Sort { input: boxed(input), keys },

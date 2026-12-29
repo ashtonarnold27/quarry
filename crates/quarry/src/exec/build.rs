@@ -228,7 +228,8 @@ impl Builder<'_> {
                 offset: *offset,
                 seen: 0,
             }),
-            Op::HashAggregate { input, groups, aggregates } => Box::new(HashAggregate {
+            Op::HashAggregate { input, groups, aggregates, always } => Box::new(HashAggregate {
+                always: always.clone(),
                 keys: groups.iter().map(|(_, g)| self.resolve(g, &input.columns)).collect(),
                 aggregates: self.aggregates(aggregates, &input.columns),
                 input: self.build(input, number),

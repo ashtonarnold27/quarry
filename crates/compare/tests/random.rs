@@ -105,7 +105,7 @@ fn queries_agree_with_sqlite_under_every_planner() {
         for _ in 0..25 {
             let query = generator.query();
             let sql = &query.sql;
-            let expected = sqlite_rows_soon(&mut theirs, sql);
+            let expected = sqlite_rows_soon(&mut theirs, query.theirs.as_ref().unwrap_or(sql));
             // Some join three tables on nothing.
             let Some(expected) = expected.map_err(|e| format!("SQLite: {sql}\n{e}"))? else {
                 continue;

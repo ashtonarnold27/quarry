@@ -191,6 +191,8 @@ pub struct HashAggregate {
     pub input: BoxedOperator,
     pub keys: Vec<Scalar>,
     pub aggregates: Vec<Aggregate>,
+    /// The keys of groups that exist even without rows.
+    pub always: Vec<Row>,
     pub built: Option<(KeyTable, Vec<Group>)>,
     pub at: usize,
     pub held: Held,
@@ -203,6 +205,11 @@ impl Operator for HashAggregate {
             let mut groups = Vec::new();
             let mut key = Vec::new();
             let mut row = Vec::new();
+            for group in &self.always {
+                key.clone_from(group);
+                table.insert(&mut key);
+                groups.push(Group::new(&self.aggregates));
+            }
             while self.input.next_into(ctx, &mut row)? {
                 eval_into(&mut key, &self.keys, &row, ctx)?;
                 let (index, new) = table.insert(&mut key);

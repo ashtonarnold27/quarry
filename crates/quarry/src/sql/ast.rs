@@ -272,8 +272,20 @@ pub struct Select {
     pub items: Vec<SelectItem>,
     pub from: Option<TableRef>,
     pub filter: Option<Expr>,
-    pub group_by: Vec<Expr>,
+    pub group_by: Vec<Grouping>,
     pub having: Option<Expr>,
+}
+
+/// One part of `GROUP BY`. Several parts combine in every way.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Grouping {
+    By(Expr),
+    /// `ROLLUP (a, b)`: by a and b, by a, and all together.
+    Rollup(Vec<Vec<Expr>>),
+    /// `CUBE (a, b)`: by every choice of them.
+    Cube(Vec<Vec<Expr>>),
+    /// `GROUPING SETS ((a, b), ())`: by each of these.
+    Sets(Vec<Vec<Expr>>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

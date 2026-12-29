@@ -568,9 +568,10 @@ fn pull_up(plan: Logical, any_order: bool) -> Option<(Logical, Vec<Scalar>)> {
             Some((Logical::Join { kind, left: Box::new(left), right, on }, out))
         }
         // Duplicates make no difference to a semi join.
-        Logical::Aggregate { input, aggregates, groups }
+        Logical::Aggregate { input, aggregates, groups, always }
             if any_order
                 && aggregates.is_empty()
+                && always.is_empty()
                 && groups.iter().all(|(id, e)| *e == Scalar::Column(*id)) =>
         {
             pull_up(*input, any_order)
@@ -617,7 +618,7 @@ fn unnest_scalar(
     if free.is_empty() || value.has_subquery() || value.columns().iter().any(|c| free.contains(c)) {
         return None;
     }
-    if let Logical::Aggregate { input, groups, aggregates } = &**input
+    if let Logical::Aggregate { input, groups, aggregates, .. } = &**input
         && groups.is_empty()
     {
         let (inner, conditions) = pull_up((**input).clone(), false)?;
@@ -654,7 +655,8 @@ fn unnest_scalar(
             counts.contains(&id).then_some(Scalar::Call(Function::Coalesce, args))
         });
         let aggregates = aggregates.clone();
-        let plan = Logical::Aggregate { input: Box::new(inner), groups, aggregates };
+        let input = Box::new(inner);
+        let plan = Logical::Aggregate { input, groups, aggregates, always: Vec::new() };
         return Some((plan, on, value));
     }
     // Without an aggregate it must be certain that one row at most matches.
@@ -803,12 +805,13 @@ fn push_down(plan: Logical, mut above: Vec<Scalar>) -> Logical {
             Logical::Project { input, exprs }.filter(stay)
         }
         Logical::Join { kind, left, right, on } => push_into_join(kind, *left, *right, on, above),
-        Logical::Aggregate { input, groups, aggregates } => {
+        Logical::Aggregate { input, groups, aggregates, always } => {
             let ids: Vec<_> = groups.iter().map(|(id, _)| *id).collect();
             // Without groups there is a row even if no row goes in, so a
             // filter above is not the same as one below.
-            let (go, stay): (Vec<_>, Vec<_>) =
-                above.into_iter().partition(|p| !p.columns().is_empty() && p.uses_only(&ids));
+            let (go, stay): (Vec<_>, Vec<_>) = above
+                .into_iter()
+                .partition(|p| always.is_empty() && !p.columns().is_empty() && p.uses_only(&ids));
             let go = go.into_iter().map(|mut predicate| {
                 predicate.substitute(&|id| {
                     groups.iter().find(|(other, _)| *other == id).map(|(_, e)| e.clone())
@@ -816,7 +819,7 @@ fn push_down(plan: Logical, mut above: Vec<Scalar>) -> Logical {
                 predicate
             });
             let input = Box::new(push_down(*input, go.collect()));
-            Logical::Aggregate { input, groups, aggregates }.filter(stay)
+            Logical::Aggregate { input, groups, aggregates, always }.filter(stay)
         }
         Logical::Window { input, calls } => {
             // Whole partitions may go, but no single row of one.
@@ -1031,14 +1034,14 @@ fn prune(plan: Logical, needed: &FastSet<ColId>) -> Logical {
             }
             Logical::Project { input: Box::new(input), exprs }
         }
-        Logical::Aggregate { input, groups, mut aggregates } => {
+        Logical::Aggregate { input, groups, mut aggregates, always } => {
             let had = !aggregates.is_empty();
             aggregates.retain(|(id, _)| needed.contains(id));
             if had && aggregates.is_empty() && groups.is_empty() {
                 // There is always exactly one row.
                 return Logical::Values { columns: Vec::new(), rows: vec![Vec::new()] };
             }
-            let mut plan = Logical::Aggregate { input, groups, aggregates };
+            let mut plan = Logical::Aggregate { input, groups, aggregates, always };
             let mut used = FastSet::default();
             plan.visit_exprs(&mut |expr| used.extend(expr.columns()));
             plan.for_each_input_mut(&mut |input| {

@@ -203,7 +203,11 @@ impl<'a> Parser<'a> {
     }
 
     fn is_symbol(&self, symbol: &str) -> bool {
-        matches!(self.peek().kind, TokenKind::Symbol(s) if s == symbol)
+        self.symbol_at(0, symbol)
+    }
+
+    fn symbol_at(&self, ahead: usize, symbol: &str) -> bool {
+        matches!(self.peek_at(ahead).kind, TokenKind::Symbol(s) if s == symbol)
     }
 
     fn take_symbol(&mut self, symbol: &str) -> bool {
@@ -708,10 +712,56 @@ impl<'a> Parser<'a> {
         let items = self.commas(Self::select_item)?;
         let from = if self.take_word("from") { Some(self.from()?) } else { None };
         let filter = self.filter()?;
-        let group_by =
-            if self.take_words(&["group", "by"]) { self.commas(Self::expr)? } else { Vec::new() };
+        let group_by = if self.take_words(&["group", "by"]) {
+            self.commas(Self::grouping)?
+        } else {
+            Vec::new()
+        };
         let having = if self.take_word("having") { Some(self.expr()?) } else { None };
         Ok(Select { distinct, items, from, filter, group_by, having })
+    }
+
+    fn grouping(&mut self) -> Result<Grouping> {
+        let is_call = |p: &Self, word| p.is_word(word) && p.symbol_at(1, "(");
+        let make = if is_call(self, "rollup") {
+            Grouping::Rollup
+        } else if is_call(self, "cube") {
+            Grouping::Cube
+        } else if self.take_words(&["grouping", "sets"]) {
+            let sets = self.key_lists()?;
+            return Ok(Grouping::Sets(sets));
+        } else if self.is_symbol("(") && self.symbol_at(1, ")") {
+            self.advance();
+            self.advance();
+            return Ok(Grouping::Sets(vec![Vec::new()]));
+        } else {
+            return self.expr().map(Grouping::By);
+        };
+        self.advance();
+        self.key_lists().map(make)
+    }
+
+    /// `(a, (b, c), ())`
+    fn key_lists(&mut self) -> Result<Vec<Vec<Expr>>> {
+        self.expect_symbol("(")?;
+        let lists = self.commas(|p| {
+            let start = p.at;
+            if p.take_symbol("(") {
+                if p.take_symbol(")") {
+                    return Ok(Vec::new());
+                }
+                let list = p.commas(Self::expr)?;
+                p.expect_symbol(")")?;
+                if list.len() > 1 || p.is_symbol(",") || p.is_symbol(")") {
+                    return Ok(list);
+                }
+                // It was the beginning of an expression, such as (a + b) * 2.
+                p.at = start;
+            }
+            Ok(vec![p.expr()?])
+        })?;
+        self.expect_symbol(")")?;
+        Ok(lists)
     }
 
     fn select_item(&mut self) -> Result<SelectItem> {
@@ -1254,6 +1304,8 @@ mod tests {
             "create unique index if not exists i on t (a, b)",
             "create view v (a) as select 1",
             "drop table if exists t",
+            "select a, grouping(a) from t group by rollup (a, (b, c)), cube (d), grouping sets ((a), (), (a + 1) * 2), e",
+            "select count(*) from t group by ()",
             "create unique index i on t (a, b) where c is null and a > 5",
             "create table if not exists t as select 1 as a",
             "alter table t drop column x",
