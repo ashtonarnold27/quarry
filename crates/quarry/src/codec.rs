@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use crate::decimal::Decimal;
 use crate::error::{Error, Result, err};
+use crate::time::{self, Interval};
 use crate::value::{Type, Value};
 
 pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -66,6 +67,8 @@ const FALSE: u8 = 4;
 const TRUE: u8 = 5;
 const DATE: u8 = 6;
 const DECIMAL: u8 = 7;
+const TIMESTAMP: u8 = 8;
+const INTERVAL: u8 = 9;
 /// Added to the scale of a decimal number whose mantissa takes 12 bytes.
 const LONG_MANTISSA: u8 = 32;
 /// Texts up to this length keep their length in the tag.
@@ -113,6 +116,17 @@ pub fn encode_record(out: &mut Vec<u8>, values: &[Value]) {
                 out.push(DATE);
                 put_varint(out, zigzag(i64::from(*d)));
             }
+            // Eight bytes are no longer than what a time of today would need.
+            Value::Timestamp(t) => {
+                out.push(TIMESTAMP);
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+            Value::Interval(i) => {
+                out.push(INTERVAL);
+                out.extend_from_slice(&i.months.to_le_bytes());
+                out.extend_from_slice(&i.days.to_le_bytes());
+                out.extend_from_slice(&i.micros.to_le_bytes());
+            }
         }
     }
 }
@@ -138,6 +152,8 @@ pub enum Raw<'a> {
     Text(&'a [u8]),
     Boolean(bool),
     Date(i32),
+    Timestamp(i64),
+    Interval(Interval),
 }
 
 impl<'a> Raw<'a> {
@@ -150,6 +166,8 @@ impl<'a> Raw<'a> {
             Value::Text(text) => Self::Text(text.as_bytes()),
             Value::Boolean(b) => Self::Boolean(*b),
             Value::Date(d) => Self::Date(*d),
+            Value::Timestamp(t) => Self::Timestamp(*t),
+            Value::Interval(i) => Self::Interval(*i),
         }
     }
 
@@ -162,6 +180,8 @@ impl<'a> Raw<'a> {
             Self::Text(raw) => Value::Text(utf8(raw)?),
             Self::Boolean(b) => Value::Boolean(b),
             Self::Date(d) => Value::Date(d),
+            Self::Timestamp(t) => Value::Timestamp(t),
+            Self::Interval(i) => Value::Interval(i),
         })
     }
 
@@ -172,6 +192,7 @@ impl<'a> Raw<'a> {
             (Self::Null, _) | (_, Raw::Null) => None,
             (Self::Integer(a), Raw::Integer(b)) => Some(a.cmp(&b)),
             (Self::Date(a), Raw::Date(b)) => Some(a.cmp(&b)),
+            (Self::Timestamp(a), Raw::Timestamp(b)) => Some(a.cmp(&b)),
             (Self::Real(a), Raw::Real(b)) => a.partial_cmp(&b),
             (Self::Decimal(a), Raw::Decimal(b)) => Some(a.cmp(&b)),
             // The bytes of UTF-8 sort as the characters do.
@@ -206,6 +227,19 @@ fn read_raw<'a>(bytes: &'a [u8], at: &mut usize) -> Result<Raw<'a>> {
         FALSE => Raw::Boolean(false),
         TRUE => Raw::Boolean(true),
         DATE => Raw::Date(unzigzag(read_varint(bytes, at)?) as i32),
+        TIMESTAMP => {
+            let time = i64::from_le_bytes(take(bytes, at, 8)?.try_into().expect("eight bytes"));
+            Raw::Timestamp(time.clamp(time::MIN, time::MAX))
+        }
+        INTERVAL => {
+            let mut four = || {
+                let raw = take(bytes, at, 4)?.try_into().expect("four bytes");
+                Ok::<i32, Error>(i32::from_le_bytes(raw))
+            };
+            let (months, days) = (four()?, four()?);
+            let micros = take(bytes, at, 8)?.try_into().expect("eight bytes");
+            Raw::Interval(Interval { months, days, micros: i64::from_le_bytes(micros) })
+        }
         TEXT | SHORT_TEXT.. => {
             let len = if tag == TEXT {
                 read_varint(bytes, at)? as usize
@@ -236,7 +270,8 @@ fn skip_raw(bytes: &[u8], at: &mut usize) -> Result<()> {
             }
             *at += 1;
         }
-        REAL => *at += 8,
+        REAL | TIMESTAMP => *at += 8,
+        INTERVAL => *at += 16,
         NULL | FALSE | TRUE => {}
         TEXT => {
             let len = read_varint(bytes, at)? as usize;
@@ -342,6 +377,11 @@ pub fn encode_key(out: &mut Vec<u8>, value: &Value) {
         }
         Value::Boolean(b) => out.push(u8::from(*b)),
         Value::Date(d) => out.extend_from_slice(&((*d as u32) ^ (1 << 31)).to_be_bytes()),
+        Value::Timestamp(t) => out.extend_from_slice(&rowid_key(*t)),
+        // Equal intervals such as one day and 24 hours have the same key.
+        Value::Interval(i) => {
+            out.extend_from_slice(&(i.length() + (1 << 95)).to_be_bytes()[4..]);
+        }
     }
 }
 
@@ -378,6 +418,14 @@ pub fn decode_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Resul
             let bits = if bits >> 63 == 1 { bits ^ (1 << 63) } else { !bits };
             Value::Real(f64::from_bits(bits))
         }
+        Type::Timestamp => Value::Timestamp((eight()? ^ (1 << 63)) as i64),
+        Type::Interval => {
+            let mut key = [0; 16];
+            key[4..].copy_from_slice(take(bytes, at, 12)?);
+            key[4..].iter_mut().for_each(|byte| *byte ^= flip);
+            let interval = Interval::from_length(i128::from_be_bytes(key) - (1 << 95));
+            Value::Interval(interval.ok_or_else(|| err!(Corrupt, "an interval is too long"))?)
+        }
         Type::Decimal => {
             let mut key: [u8; 24] = take(bytes, at, 24)?.try_into().expect("24 bytes");
             key.iter_mut().for_each(|byte| *byte ^= flip);
@@ -410,7 +458,8 @@ pub fn skip_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Result<
         return Ok(());
     }
     let len = match ty {
-        Type::Integer | Type::Real => 8,
+        Type::Integer | Type::Real | Type::Timestamp => 8,
+        Type::Interval => 12,
         Type::Decimal => 24,
         Type::Date => 4,
         Type::Boolean => 1,
@@ -470,6 +519,14 @@ mod tests {
             .boxed(),
             Type::Boolean => any::<bool>().prop_map(Value::Boolean).boxed(),
             Type::Date => any::<i32>().prop_map(Value::Date).boxed(),
+            Type::Timestamp => (time::MIN..=time::MAX).prop_map(Value::Timestamp).boxed(),
+            Type::Interval => (any::<i16>(), any::<i16>(), any::<i32>())
+                .prop_map(|(months, days, seconds)| {
+                    let micros = i64::from(seconds) * time::SECOND;
+                    let (months, days) = (months.into(), days.into());
+                    Value::Interval(Interval { months, days, micros })
+                })
+                .boxed(),
         };
         prop_oneof![1 => Just(Value::Null), 6 => some].boxed()
     }
@@ -481,7 +538,9 @@ mod tests {
             Just(Type::Decimal),
             Just(Type::Text),
             Just(Type::Boolean),
-            Just(Type::Date)
+            Just(Type::Date),
+            Just(Type::Timestamp),
+            Just(Type::Interval)
         ]
     }
 

@@ -141,6 +141,11 @@ impl Scalar {
                 | BinaryOp::Divide
                 | BinaryOp::Modulo => match (left.ty(columns), right.ty(columns)) {
                     (Some(Type::Date), Some(Type::Date)) => Some(Type::Integer),
+                    (Some(Type::Timestamp), Some(Type::Timestamp)) => Some(Type::Interval),
+                    (Some(Type::Timestamp), _) | (_, Some(Type::Timestamp)) => {
+                        Some(Type::Timestamp)
+                    }
+                    (Some(Type::Interval), _) | (_, Some(Type::Interval)) => Some(Type::Interval),
                     (Some(Type::Date), _) | (_, Some(Type::Date)) => Some(Type::Date),
                     (left, right) => left.or(right),
                 },
@@ -279,6 +284,15 @@ impl Scalar {
 
     pub fn is_volatile(&self) -> bool {
         self.any(&|e| matches!(e, Self::Call(function, _) if function.is_volatile()))
+    }
+
+    /// Whether it gives the same value every time.
+    pub fn is_pure(&self) -> bool {
+        !self.any(&|e| match e {
+            Self::Call(function, _) => !function.is_pure(),
+            Self::Subquery(_) => true,
+            _ => false,
+        })
     }
 
     /// Whether evaluating it could stop the query with an error. Such an

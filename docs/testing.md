@@ -50,6 +50,12 @@ cargo run --release -p compare --example logic -- /tmp/logic/test
 
 The first run found one wrong answer. `nullif(53, avg(x)) / 71` was divided as a real number, because `nullif` took the type of both arguments instead of the first. It also showed what was missing: descending indexes, `VARCHAR(30)`, `max(ALL x)`, and joins of more than 30 tables.
 
+## Calculations against PostgreSQL
+
+SQLite has no decimal numbers, times or intervals, so it cannot judge them. [`tools/against_postgres.py`](../tools/against_postgres.py) sends random calculations to PostgreSQL and to Quarry's server and compares the text of the answers, digit by digit: divisions with their number of decimal places, a month after January 31, a third of an interval, week 53, patterns of `to_char`. **Of 150,000 calculations all agree**, apart from the 0.4% that need more than the 28 digits that Quarry keeps.
+
+The first run showed what was not there yet, such as `DY` in a pattern, and that `max` of 0.50 and 0.5 keeps the later one.
+
 ## TPC-H
 
 The 22 queries of [TPC-H](https://www.tpc.org/tpch/) are the standard test for analytical queries. A test runs all of them on a small database in Quarry and in SQLite and compares the answers. The [benchmark](performance.md) uses the same data on a larger scale.

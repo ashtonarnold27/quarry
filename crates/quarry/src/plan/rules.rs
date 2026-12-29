@@ -417,7 +417,7 @@ fn simplify_part(expr: &mut Scalar) {
                     [only] => Some(only.clone()),
                     _ => None,
                 }
-            } else if !function.is_volatile() && args.iter().all(is_const) {
+            } else if function.is_pure() && args.iter().all(is_const) {
                 fold(expr)
             } else {
                 None

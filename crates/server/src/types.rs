@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use quarry::{Error, ErrorKind, Result, Type, Value, date, decimal::Decimal};
+use quarry::{Error, ErrorKind, Result, Type, Value, date, decimal::Decimal, time, time::Interval};
 
 use crate::wire::Out;
 
@@ -22,6 +22,8 @@ pub fn oid(ty: Option<Type>) -> (i32, i16) {
         Some(Type::Decimal) => (1700, -1),
         Some(Type::Boolean) => (16, 1),
         Some(Type::Date) => (1082, 4),
+        Some(Type::Timestamp) => (1114, 8),
+        Some(Type::Interval) => (1186, 16),
         Some(Type::Text) | None => (25, -1),
     }
 }
@@ -34,6 +36,9 @@ pub fn type_of(oid: i32) -> Result<Option<Type>> {
         1700 => Type::Decimal,
         16 => Type::Boolean,
         1082 => Type::Date,
+        // Times with a zone come in UTC, and that is how they stay.
+        1114 | 1184 => Type::Timestamp,
+        1186 => Type::Interval,
         18 | 19 | 25 | 1042 | 1043 => Type::Text,
         0 | 705 => return Ok(None),
         other => {
@@ -73,6 +78,16 @@ pub fn read(bytes: &[u8], format: i16, sent: i32, wanted: Option<Type>) -> Resul
             let days = i32::from_be_bytes([*a, *b, *c, *d]);
             Value::Date(days.checked_add(EPOCH).ok_or_else(wrong)?)
         }
+        (Type::Timestamp, _) => {
+            let micros = i64::from_be_bytes(bytes.try_into().map_err(|_| wrong())?);
+            let time = time::checked(micros.checked_add(time::from_day(EPOCH)));
+            Value::Timestamp(time.ok_or_else(wrong)?)
+        }
+        (Type::Interval, _) if bytes.len() == 16 => {
+            let four = |at: usize| i32::from_be_bytes(bytes[at..at + 4].try_into().expect("four"));
+            let micros = i64::from_be_bytes(bytes[..8].try_into().expect("eight bytes"));
+            Value::Interval(Interval { months: four(12), days: four(8), micros })
+        }
         (Type::Text, _) => {
             return parse(
                 std::str::from_utf8(bytes).map_err(|_| wrong())?,
@@ -96,6 +111,11 @@ fn parse(text: &str, ty: Type) -> Result<Value> {
         Type::Real => word.parse().ok().filter(|r: &f64| r.is_finite()).map(Value::Real),
         Type::Decimal => Decimal::parse(word).map(Value::Decimal),
         Type::Date => date::parse(word).map(Value::Date),
+        Type::Timestamp => {
+            // The zone of a client that works in UTC.
+            time::parse(word.strip_suffix("+00").unwrap_or(word)).map(Value::Timestamp)
+        }
+        Type::Interval => Interval::parse(word).map(Value::Interval),
         Type::Boolean => match &*word.to_lowercase() {
             "t" | "true" | "y" | "yes" | "on" | "1" => Some(Value::Boolean(true)),
             "f" | "false" | "n" | "no" | "off" | "0" => Some(Value::Boolean(false)),
@@ -137,6 +157,12 @@ pub fn write(out: &mut Out, value: &Value, ty: Option<Type>, format: i16) {
             Value::Text(text) => out.extend(text.as_bytes()),
             Value::Boolean(b) => out.push(u8::from(*b)),
             Value::Date(d) => out.extend((d - EPOCH).to_be_bytes()),
+            Value::Timestamp(t) => out.extend((t - time::from_day(EPOCH)).to_be_bytes()),
+            Value::Interval(i) => {
+                out.extend(i.micros.to_be_bytes());
+                out.extend(i.days.to_be_bytes());
+                out.extend(i.months.to_be_bytes());
+            }
         }
     });
 }
@@ -205,6 +231,9 @@ mod tests {
             Value::text("ä 'x'"),
             Value::Boolean(true),
             Value::Date(0),
+            Value::Timestamp(time::parse("2024-02-29 18:30:00.25").unwrap()),
+            Value::Timestamp(time::MIN),
+            Value::Interval(Interval::parse("1 year -3 days 04:05:06").unwrap()),
         ];
         for value in values {
             let ty = value.type_of();

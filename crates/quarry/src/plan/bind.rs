@@ -97,6 +97,8 @@ pub struct Binder<'a> {
     ctes: Vec<CteBinding>,
     views: Vec<String>,
     next_working: u32,
+    /// Whether a list of `VALUES` goes straight into a table.
+    inserts: bool,
 }
 
 /// Binds an expression that may not refer to anything.
@@ -104,10 +106,21 @@ pub fn bind_constant(expr: &Expr, params: &[Value]) -> Result<Scalar> {
     let catalog = Catalog::default();
     let mut binder = Binder::new(&catalog, params);
     let scalar = binder.expr(expr, &Scope::default(), &mut Calls::none("a constant expression"))?;
-    if scalar.has_subquery() || scalar.is_volatile() {
+    if !scalar.is_pure() {
         return Err(err!(Unsupported, "only constants are allowed here").at(expr.span));
     }
     Ok(scalar)
+}
+
+/// Binds the `DEFAULT` of a column, which can be `now()`.
+pub fn bind_default(expr: &Expr, column: &Column) -> Result<Scalar> {
+    let catalog = Catalog::default();
+    let mut binder = Binder::new(&catalog, &[]);
+    let scalar = binder.expr(expr, &Scope::default(), &mut Calls::none("DEFAULT"))?;
+    if scalar.has_subquery() {
+        return Err(err!(Unsupported, "DEFAULT cannot contain a subquery").at(expr.span));
+    }
+    binder.assign(scalar, column, expr.span)
 }
 
 /// Binds something in an index, which sees one row of its table.
@@ -125,7 +138,7 @@ fn in_index<T>(
     let source = Source { alias: table.name.clone(), columns: bound.outputs };
     let scope = Scope { sources: vec![source], ..Scope::default() };
     let scalar = bind(&mut binder, &scope)?;
-    if scalar.has_subquery() || scalar.is_volatile() {
+    if !scalar.is_pure() {
         let error = err!(Unsupported, "an index can only look at the row itself");
         return Err(error.at(expr.span));
     }
@@ -175,6 +188,7 @@ impl<'a> Binder<'a> {
             ctes: Vec::new(),
             views: Vec::new(),
             next_working: 0,
+            inserts: false,
         }
     }
 
@@ -280,8 +294,9 @@ impl<'a> Binder<'a> {
             bound.push(scalars);
         }
         let column = |i: usize| bound.iter().zip(rows).map(move |(b, r)| (&b[i], r[i].span));
-        let types: Vec<_> =
-            (0..width).map(|i| self.shared_type(column(i))).collect::<Result<_>>()?;
+        // On the way into a table, each value goes to the type of its column.
+        let shared = |i| if self.inserts { Ok(None) } else { self.shared_type(column(i)) };
+        let types: Vec<_> = (0..width).map(shared).collect::<Result<_>>()?;
         for row in &mut bound {
             for (scalar, ty) in row.iter_mut().zip(&types) {
                 if let Some(ty) = ty {
@@ -776,11 +791,28 @@ impl<'a> Binder<'a> {
                 let mut bound = Vec::new();
                 for arg in args {
                     let scalar = self.expr(arg, &scope, &mut Calls::none("FROM"))?;
-                    bound.push(self.coerce_at(scalar, Type::Integer, arg.span)?);
+                    bound.push(scalar);
+                }
+                // Such as generate_series('2024-01-01'::date, now(), '1 day').
+                let is_time = |arg: &Scalar| {
+                    matches!(arg.ty(&self.columns), Some(Type::Date | Type::Timestamp))
+                };
+                let (ty, step) = if bound.iter().any(is_time) {
+                    if bound.len() == 2 {
+                        let error = err!(Type, "{name} needs a step between times").at(name.span);
+                        return Err(error.hint("such as INTERVAL '1 day'"));
+                    }
+                    (Type::Timestamp, Type::Interval)
+                } else {
+                    (Type::Integer, Type::Integer)
+                };
+                for (i, (scalar, arg)) in bound.iter_mut().zip(args).enumerate() {
+                    let ty = if i == 2 { step } else { ty };
+                    *scalar = self.coerce_at(std::mem::take(scalar), ty, arg.span)?;
                 }
                 let alias = alias.as_ref().unwrap_or(name);
                 let label: Arc<str> = alias.name.as_str().into();
-                let id = self.columns.add(label.clone(), Some(Type::Integer));
+                let id = self.columns.add(label.clone(), Some(ty));
                 let outputs = rename(vec![(label, id)], columns, alias)?;
                 let plan = Logical::Series { column: id, args: bound };
                 let bound = self.name_columns(BoundQuery { plan, outputs }, &alias.name);
@@ -1235,7 +1267,16 @@ impl<'a> Binder<'a> {
         targets: &[usize],
         query: &Query,
     ) -> Result<BoundQuery> {
-        let BoundQuery { plan, outputs } = self.query(query)?;
+        let source = match &query.body {
+            SetExpr::Values(rows) if query.order_by.is_empty() && query.limit.is_none() => {
+                &rows[..]
+            }
+            _ => &[],
+        };
+        self.inserts = !source.is_empty();
+        let bound = self.query(query);
+        self.inserts = false;
+        let BoundQuery { plan, outputs } = bound?;
         if outputs.len() != targets.len() {
             let (found, wanted) = (outputs.len(), targets.len());
             fail!(Type, "table {} expects {wanted} values here, not {found}", table.name);
@@ -1246,11 +1287,12 @@ impl<'a> Binder<'a> {
         let (plan, outputs) = match plan {
             Logical::Values { mut rows, columns } => {
                 fitted = true;
-                for row in &mut rows {
-                    for (scalar, &column) in row.iter_mut().zip(targets) {
+                for (y, row) in rows.iter_mut().enumerate() {
+                    for (x, (scalar, &column)) in row.iter_mut().zip(targets).enumerate() {
+                        let span = source.get(y).map_or(Span::default(), |row| row[x].span);
                         let column = &table.columns[column];
                         let expr = std::mem::take(scalar);
-                        *scalar = self.assign(expr, column, Span::default())?;
+                        *scalar = self.assign(expr, column, span)?;
                     }
                 }
                 for (id, &column) in columns.iter().zip(targets) {
@@ -1278,7 +1320,8 @@ impl<'a> Binder<'a> {
     fn assign(&mut self, mut expr: Scalar, column: &Column, span: Span) -> Result<Scalar> {
         let Column { name, ty, .. } = column;
         let found = expr.ty(&self.columns);
-        if (found, *ty) == (Some(Type::Real), Type::Decimal) {
+        let loses = [(Type::Real, Type::Decimal), (Type::Timestamp, Type::Date)];
+        if found.is_some_and(|found| loses.contains(&(found, *ty))) {
             expr = Scalar::Cast(Box::new(expr), *ty);
         }
         let expr = coerce(expr, *ty, &self.columns).map_err(|error| {
@@ -1296,6 +1339,9 @@ impl<'a> Binder<'a> {
         })?;
         Ok(match column.size {
             // Rounds to the decimal places of the column.
+            Some(size) if let Scalar::Const(Value::Decimal(number)) = expr => {
+                Scalar::Const(func::fit(number, size).map_err(|error| error.at(span))?)
+            }
             Some((digits, scale)) if !matches!(expr, Scalar::Const(Value::Null)) => {
                 let limits = [digits, scale].map(|n| Scalar::Const(Value::Integer(n)));
                 Scalar::Call(Function::Numeric, std::iter::once(expr).chain(limits).collect())
@@ -1391,11 +1437,15 @@ impl<'a> Binder<'a> {
     fn same_type(&self, left: Scalar, right: Scalar) -> Result<(Scalar, Scalar)> {
         let (l, r) = (left.ty(&self.columns), right.ty(&self.columns));
         // A quoted text can stand for a date: day > '2024-01-01'.
-        if l == Some(Type::Date) && matches!(right, Scalar::Const(Value::Text(_))) {
-            return Ok((left, coerce(right, Type::Date, &self.columns)?));
+        if let Some(ty) = l.filter(|ty| is_moment(*ty))
+            && matches!(right, Scalar::Const(Value::Text(_)))
+        {
+            return Ok((left, coerce(right, ty, &self.columns)?));
         }
-        if r == Some(Type::Date) && matches!(left, Scalar::Const(Value::Text(_))) {
-            return Ok((coerce(left, Type::Date, &self.columns)?, right));
+        if let Some(ty) = r.filter(|ty| is_moment(*ty))
+            && matches!(left, Scalar::Const(Value::Text(_)))
+        {
+            return Ok((coerce(left, ty, &self.columns)?, right));
         }
         match unify(l, r)? {
             Some(ty) => Ok((coerce(left, ty, &self.columns)?, coerce(right, ty, &self.columns)?)),
@@ -1409,7 +1459,7 @@ impl<'a> Binder<'a> {
         &self,
         exprs: impl Iterator<Item = (&'s Scalar, Span)> + Clone,
     ) -> Result<Option<Type>> {
-        let dated = exprs.clone().any(|(e, _)| e.ty(&self.columns) == Some(Type::Date));
+        let dated = exprs.clone().any(|(e, _)| e.ty(&self.columns).is_some_and(is_moment));
         let mut shared = None;
         for (expr, span) in exprs {
             if !(dated && matches!(expr, Scalar::Const(Value::Text(_)))) {
@@ -1463,7 +1513,9 @@ impl<'a> Binder<'a> {
             ExprKind::Unary { op: UnaryOp::Negate, expr } => {
                 let scalar = self.boxed(expr, scope, calls)?;
                 match scalar.ty(&self.columns) {
-                    Some(ty) if !ty.is_numeric() => fail!(Type, "{ty} has no negative"),
+                    Some(ty) if !ty.is_numeric() && ty != Type::Interval => {
+                        fail!(Type, "{ty} has no negative")
+                    }
                     _ => Scalar::Negate(scalar),
                 }
             }
@@ -1583,8 +1635,9 @@ impl<'a> Binder<'a> {
     }
 
     fn arithmetic(&self, op: BinaryOp, left: Scalar, right: Scalar) -> Result<Scalar> {
-        use Type::{Date, Decimal, Integer, Real};
+        use Type::{Date, Decimal, Integer, Interval, Real, Timestamp};
         let (l, r) = (left.ty(&self.columns), right.ty(&self.columns));
+        let is_sum = matches!(op, BinaryOp::Add | BinaryOp::Subtract);
         Ok(match (l, r) {
             (Some(Date), Some(Integer) | None) | (Some(Integer) | None, Some(Date))
                 if op == BinaryOp::Add =>
@@ -1598,12 +1651,38 @@ impl<'a> Binder<'a> {
                 let (left, right) = self.same_type(left, right)?;
                 Scalar::binary(op, left, right)
             }
+            (Some(Interval), Some(Interval) | None) | (None, Some(Interval)) if is_sum => {
+                Scalar::binary(op, left, right)
+            }
+            (Some(Date | Timestamp), Some(Interval) | None) if is_sum => {
+                Scalar::binary(op, coerce(left, Timestamp, &self.columns)?, right)
+            }
+            (Some(Interval) | None, Some(Date | Timestamp)) if op == BinaryOp::Add => {
+                Scalar::binary(op, left, coerce(right, Timestamp, &self.columns)?)
+            }
+            (Some(Timestamp), Some(Date | Timestamp)) | (Some(Date), Some(Timestamp))
+                if op == BinaryOp::Subtract =>
+            {
+                let left = coerce(left, Timestamp, &self.columns)?;
+                Scalar::binary(op, left, coerce(right, Timestamp, &self.columns)?)
+            }
+            (Some(Interval), Some(Integer | Real | Decimal))
+                if matches!(op, BinaryOp::Multiply | BinaryOp::Divide) =>
+            {
+                Scalar::binary(op, left, coerce(right, Real, &self.columns)?)
+            }
+            (Some(Integer | Real | Decimal), Some(Interval)) if op == BinaryOp::Multiply => {
+                Scalar::binary(op, coerce(left, Real, &self.columns)?, right)
+            }
             (l, r) => {
                 let name = |ty: Option<Type>| ty.map_or("NULL", Type::name);
                 let error = err!(Type, "cannot compute {} {} {}", name(l), op.symbol(), name(r));
                 let texts = [l, r].contains(&Some(Type::Text));
+                let timed = [l, r].contains(&Some(Timestamp));
                 return Err(if texts && op == BinaryOp::Add {
                     error.hint("join texts with ||")
+                } else if timed {
+                    error.hint("add an interval, such as INTERVAL '2 hours'")
                 } else {
                     error
                 });
@@ -1729,6 +1808,20 @@ impl<'a> Binder<'a> {
                         return Err(err!(Type, "{name}() needs a number, not {ty}").at(span));
                     }
                 },
+                Arg::Moment => match arg.ty(&self.columns) {
+                    None => Some(Type::Timestamp),
+                    Some(Type::Text) => match arg {
+                        Scalar::Const(Value::Text(text)) if date::parse(text).is_none() => {
+                            Some(Type::Timestamp)
+                        }
+                        _ => Some(Type::Date),
+                    },
+                    Some(ty) if is_moment(ty) => None,
+                    Some(ty) => {
+                        let error = err!(Type, "{name}() needs a date or a time, not {ty}");
+                        return Err(error.at(call.args[i].span));
+                    }
+                },
             };
             if let Some(ty) = ty {
                 *arg = self.coerce_at(std::mem::take(arg), ty, call.args[i].span)?;
@@ -1762,8 +1855,9 @@ impl<'a> Binder<'a> {
             AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Spread { .. } => {
                 match ty {
                     None | Some(Type::Real) => {}
-                    Some(Type::Integer | Type::Decimal) if function == AggregateFunction::Sum => {}
-                    Some(Type::Decimal) if function == AggregateFunction::Avg => {}
+                    Some(Type::Integer | Type::Decimal | Type::Interval)
+                        if function == AggregateFunction::Sum => {}
+                    Some(Type::Decimal | Type::Interval) if function == AggregateFunction::Avg => {}
                     Some(Type::Integer | Type::Decimal) => {
                         arg = arg.map(|a| Scalar::Cast(Box::new(a), Type::Real));
                     }
@@ -1847,11 +1941,12 @@ impl<'a> Binder<'a> {
                 let takes_reals =
                     matches!(function, AggregateFunction::Avg | AggregateFunction::Spread { .. });
                 if (takes_reals || function == AggregateFunction::Sum)
-                    && let Some(ty) = ty.filter(|ty| !ty.is_numeric())
+                    && let Some(ty) = ty.filter(|ty| !ty.is_numeric() && *ty != Type::Interval)
                 {
                     fail!(Type, "{name}() needs numbers, not {ty}");
                 }
-                let is_exact = ty == Some(Type::Decimal) && function == AggregateFunction::Avg;
+                let is_exact = matches!(ty, Some(Type::Decimal | Type::Interval))
+                    && function == AggregateFunction::Avg;
                 if takes_reals && !is_exact {
                     args =
                         args.into_iter().map(|a| Scalar::Cast(Box::new(a), Type::Real)).collect();
@@ -1980,10 +2075,11 @@ fn aggregate_type(
 ) -> Option<Type> {
     match function {
         AggregateFunction::CountRows | AggregateFunction::Count => Some(Type::Integer),
-        AggregateFunction::Avg if arg.and_then(|a| a.ty(columns)) == Some(Type::Decimal) => {
-            Some(Type::Decimal)
-        }
-        AggregateFunction::Avg | AggregateFunction::Spread { .. } => Some(Type::Real),
+        AggregateFunction::Avg => match arg.and_then(|a| a.ty(columns)) {
+            Some(ty @ (Type::Decimal | Type::Interval)) => Some(ty),
+            _ => Some(Type::Real),
+        },
+        AggregateFunction::Spread { .. } => Some(Type::Real),
         AggregateFunction::StringAgg => Some(Type::Text),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr => Some(Type::Boolean),
         AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max => {
@@ -2289,6 +2385,11 @@ fn shared_names(left: &Scope, right: &Scope) -> Vec<Ident> {
     shared
 }
 
+/// Dates and all that has to do with time. A quoted text can stand for one.
+fn is_moment(ty: Type) -> bool {
+    matches!(ty, Type::Date | Type::Timestamp | Type::Interval)
+}
+
 /// The one type that can hold values of both.
 fn unify(a: Option<Type>, b: Option<Type>) -> Result<Option<Type>> {
     match (a, b) {
@@ -2296,6 +2397,9 @@ fn unify(a: Option<Type>, b: Option<Type>) -> Result<Option<Type>> {
         (Some(a), Some(b)) if a == b => Ok(Some(a)),
         (Some(Type::Integer), Some(Type::Decimal)) | (Some(Type::Decimal), Some(Type::Integer)) => {
             Ok(Some(Type::Decimal))
+        }
+        (Some(Type::Date), Some(Type::Timestamp)) | (Some(Type::Timestamp), Some(Type::Date)) => {
+            Ok(Some(Type::Timestamp))
         }
         (Some(a), Some(b)) if a.is_numeric() && b.is_numeric() => Ok(Some(Type::Real)),
         (Some(a), Some(b)) => Err(err!(Type, "{a} and {b} do not go together")
@@ -2329,6 +2433,19 @@ pub fn coerce(expr: Scalar, to: Type, columns: &Columns) -> Result<Scalar> {
             Ok(Scalar::Const(cast(value, to)?))
         }
         (Some(Type::Integer), _) if to == Type::Decimal => Ok(Scalar::Cast(Box::new(expr), to)),
+        (Some(Type::Date), Scalar::Const(value)) if to == Type::Timestamp => {
+            Ok(Scalar::Const(cast(value, to)?))
+        }
+        (Some(Type::Date), _) if to == Type::Timestamp => Ok(Scalar::Cast(Box::new(expr), to)),
+        (_, Scalar::Const(Value::Text(text))) if matches!(to, Type::Timestamp | Type::Interval) => {
+            let hint = if to == Type::Timestamp {
+                "times are written as '2024-02-29 18:30:00'"
+            } else {
+                "intervals are written as '2 days 3 hours'"
+            };
+            let value = cast(&Value::Text(text.clone()), to).map_err(|error| error.hint(hint))?;
+            Ok(Scalar::Const(value))
+        }
         (_, Scalar::Const(Value::Text(text))) if to == Type::Date => match date::parse(text) {
             Some(day) => Ok(Scalar::Const(Value::Date(day))),
             None => {

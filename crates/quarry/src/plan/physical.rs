@@ -661,6 +661,12 @@ impl<'a> Planner<'a> {
                     None => Some(1.0),
                     _ => None,
                 };
+                let time = |i: usize| match args.get(i) {
+                    Some(Scalar::Const(Value::Timestamp(t))) => Some(*t as f64),
+                    Some(Scalar::Const(Value::Interval(i))) => Some(i.length() as f64),
+                    _ => None,
+                };
+                let number = |i| number(i).or_else(|| time(i));
                 let rows = match (number(0), number(1), number(2)) {
                     (Some(start), Some(stop), Some(step)) if step != 0.0 => {
                         ((stop - start) / step + 1.0).max(0.0)
@@ -935,9 +941,13 @@ impl<'a> Planner<'a> {
         let table = relation.table;
         let covering = index.is_some_and(|index| {
             relation.columns.iter().all(|(ordinal, _)| {
-                // A key does not say how many zeros a number ends with.
+                // A key does not say how many zeros a number ends with, or
+                // whether an interval was a month or 30 days.
                 let column = table.at(*ordinal);
-                let whole = column.ty != Type::Decimal || column.size.is_some();
+                let whole = match column.ty {
+                    Type::Decimal => column.size.is_some(),
+                    ty => ty != Type::Interval,
+                };
                 index.columns.contains(ordinal) && whole || table.rowid_column == Some(*ordinal)
             })
         });

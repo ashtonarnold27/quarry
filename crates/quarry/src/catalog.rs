@@ -14,8 +14,8 @@ use crate::codec::{
 };
 use crate::error::{Error, Result, err, fail};
 use crate::exec::eval::NoEnv;
-use crate::exec::func::fit;
 use crate::plan::Scalar;
+use crate::plan::bind::bind_default;
 use crate::plan::stats::TableStats;
 use crate::sql::ast::*;
 use crate::sql::parser::{nearest, parse_one};
@@ -32,6 +32,8 @@ pub struct Column {
     pub size: Option<(i64, i64)>,
     pub not_null: bool,
     pub default: Value,
+    /// A default that is another one for each row, such as `now()`.
+    pub computed_default: Option<Arc<Scalar>>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,22 +160,23 @@ impl Table {
                 let name = &column.name;
                 return Err(err!(Name, "there are two columns named {name}").at(name.span));
             }
-            let default = match &column.default {
-                Some(expr) => match (crate::plan::constant(expr, column.ty)?, column.size) {
-                    (Value::Decimal(number), Some(size)) => {
-                        fit(number, size).map_err(|e| e.at(expr.span))?
-                    }
-                    (value, _) => value,
-                },
-                None => Value::Null,
-            };
-            table.columns.push(Column {
+            let mut made = Column {
                 name: column.name.name.as_str().into(),
                 ty: column.ty,
                 size: column.size,
                 not_null: column.not_null,
-                default,
-            });
+                default: Value::Null,
+                computed_default: None,
+            };
+            if let Some(expr) = &column.default {
+                let scalar = bind_default(expr, &made)?;
+                if scalar.is_pure() {
+                    made.default = scalar.eval(&[], &NoEnv).map_err(|e| e.at(expr.span))?;
+                } else {
+                    made.computed_default = Some(Arc::new(scalar));
+                }
+            }
+            table.columns.push(made);
             table.checks.extend(column.check.clone());
         }
         let mut keys = Vec::new();
@@ -382,8 +385,14 @@ impl Table {
         }
         let nothing = vec![Value::Null; self.columns.len()];
         let is_strict = expr.eval(&nothing, &NoEnv).is_ok_and(|value| value.is_null());
-        let column =
-            Column { name: name.into(), ty, size: None, not_null: false, default: Value::Null };
+        let column = Column {
+            name: name.into(),
+            ty,
+            size: None,
+            not_null: false,
+            default: Value::Null,
+            computed_default: None,
+        };
         self.computed.push(Computed { column, source: source.clone(), expr, is_strict });
         Ok(COMPUTED + self.computed.len() - 1)
     }

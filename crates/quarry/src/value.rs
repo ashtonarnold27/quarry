@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::date;
 use crate::decimal::Decimal;
+use crate::time::{self, Interval};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -16,6 +17,8 @@ pub enum Type {
     Text,
     Boolean,
     Date,
+    Timestamp,
+    Interval,
 }
 
 impl Type {
@@ -27,6 +30,8 @@ impl Type {
             Self::Text => "TEXT",
             Self::Boolean => "BOOLEAN",
             Self::Date => "DATE",
+            Self::Timestamp => "TIMESTAMP",
+            Self::Interval => "INTERVAL",
         }
     }
 
@@ -53,6 +58,9 @@ pub enum Value {
     Boolean(bool),
     /// Days since 1970-01-01.
     Date(i32),
+    /// Microseconds since 1970-01-01.
+    Timestamp(i64),
+    Interval(Interval),
 }
 
 pub type Row = Vec<Value>;
@@ -80,6 +88,8 @@ impl Value {
             Self::Text(_) => Type::Text,
             Self::Boolean(_) => Type::Boolean,
             Self::Date(_) => Type::Date,
+            Self::Timestamp(_) => Type::Timestamp,
+            Self::Interval(_) => Type::Interval,
         })
     }
 
@@ -95,6 +105,8 @@ impl Value {
             Self::Integer(_) | Self::Real(_) | Self::Decimal(_) => 2,
             Self::Date(_) => 3,
             Self::Text(_) => 4,
+            Self::Timestamp(_) => 5,
+            Self::Interval(_) => 6,
         }
     }
 
@@ -103,6 +115,8 @@ impl Value {
         match self {
             Self::Text(text) => format!("'{}'", text.replace('\'', "''")),
             Self::Date(_) => format!("DATE '{self}'"),
+            Self::Timestamp(_) => format!("TIMESTAMP '{self}'"),
+            Self::Interval(_) => format!("INTERVAL '{self}'"),
             Self::Null => "NULL".into(),
             Self::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             // Without a point it would read back as an integer.
@@ -135,6 +149,8 @@ impl Ord for Value {
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
             (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
+            (Self::Interval(a), Self::Interval(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
     }
@@ -171,6 +187,8 @@ impl Hash for Value {
             Self::Text(text) => state.write(text.as_bytes()),
             Self::Boolean(b) => state.write_u8(u8::from(*b)),
             Self::Date(d) => state.write_i32(*d),
+            Self::Timestamp(t) => state.write_i64(*t),
+            Self::Interval(i) => state.write_u64(i.length() as u64),
         }
     }
 }
@@ -186,6 +204,8 @@ impl fmt::Display for Value {
             Self::Text(text) => f.write_str(text),
             Self::Boolean(b) => write!(f, "{b}"),
             Self::Date(d) => f.write_str(&date::format(*d)),
+            Self::Timestamp(t) => f.write_str(&time::format(*t)),
+            Self::Interval(i) => write!(f, "{i}"),
         }
     }
 }

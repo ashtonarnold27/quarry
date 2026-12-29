@@ -9,6 +9,7 @@ use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, fail};
 use crate::plan::{Scalar, SortKey};
+use crate::time::Interval;
 use crate::value::{Row, Value};
 
 pub struct Values {
@@ -30,8 +31,14 @@ impl Operator for Values {
 
 pub struct Series {
     pub args: Vec<Scalar>,
-    /// The next number, the last one and the step.
-    pub state: Option<(Option<i64>, i64, i64)>,
+    /// The next number or time, the last one and the step.
+    pub state: Option<(Option<i64>, i64, Step)>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Step {
+    Number(i64),
+    Interval(Interval),
 }
 
 impl Operator for Series {
@@ -39,28 +46,41 @@ impl Operator for Series {
         let (next, stop, step) = match &mut self.state {
             Some(state) => state,
             None => {
-                let mut numbers = [0, 0, 1];
+                let (mut ends, mut step) = ([0, 0], Step::Number(1));
                 let mut known = true;
-                for (number, arg) in numbers.iter_mut().zip(&self.args) {
+                for (i, arg) in self.args.iter().enumerate() {
                     match arg.eval(&[], ctx)? {
-                        Value::Integer(i) => *number = i,
+                        Value::Integer(n) if i == 2 => step = Step::Number(n),
+                        Value::Interval(interval) => step = Step::Interval(interval),
+                        Value::Integer(n) | Value::Timestamp(n) => ends[i] = n,
                         _ => known = false,
                     }
                 }
-                let [start, stop, step] = numbers;
-                if step == 0 {
+                let still = match step {
+                    Step::Number(n) => n == 0,
+                    Step::Interval(interval) => interval.length() == 0,
+                };
+                if still {
                     fail!(Runtime, "the step of generate_series cannot be 0");
                 }
-                self.state.insert((known.then_some(start), stop, step))
+                self.state.insert((known.then_some(ends[0]), ends[1], step))
             }
         };
         let Some(value) = *next else { return Ok(None) };
-        if (*step > 0 && value > *stop) || (*step < 0 && value < *stop) {
+        let falls = match step {
+            Step::Number(n) => *n < 0,
+            Step::Interval(interval) => interval.length() < 0,
+        };
+        if if falls { value < *stop } else { value > *stop } {
             return Ok(None);
         }
         ctx.step()?;
-        *next = value.checked_add(*step);
-        Ok(Some(vec![Value::Integer(value)]))
+        let (after, value) = match step {
+            Step::Number(n) => (value.checked_add(*n), Value::Integer(value)),
+            Step::Interval(interval) => (interval.after(value), Value::Timestamp(value)),
+        };
+        *next = after;
+        Ok(Some(vec![value]))
     }
 
     fn reset(&mut self) {

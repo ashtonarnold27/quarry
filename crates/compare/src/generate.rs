@@ -31,6 +31,8 @@ type Scope = Vec<(String, Ty)>;
 pub struct Generator {
     rng: Rng,
     alias: usize,
+    /// Whether the dates have a time of day.
+    timed: bool,
     /// Conditions of partial indexes: a column and what must be true of it.
     /// Queries repeat them, or those indexes would hardly ever be used.
     partial: Vec<(String, String)>,
@@ -68,7 +70,13 @@ fn named(exprs: &[String]) -> String {
 
 impl Generator {
     pub fn new(seed: u64) -> Self {
-        Self { rng: Rng::new(seed), alias: 0, partial: Vec::new(), indexed: Vec::new() }
+        Self {
+            rng: Rng::new(seed),
+            alias: 0,
+            timed: seed % 4 == 1,
+            partial: Vec::new(),
+            indexed: Vec::new(),
+        }
     }
 
     fn below(&mut self, n: usize) -> usize {
@@ -88,7 +96,11 @@ impl Generator {
             Ty::Int => (self.below(12) as i64 - 2).to_string(),
             Ty::Real => format!("{:?}", self.below(24) as f64 / 4.0 - 1.0),
             Ty::Text => format!("'{}'", self.pick(&WORDS)),
-            Ty::Date => format!("'2024-0{}-1{}'", 1 + self.below(3), self.below(4)),
+            Ty::Date => {
+                let day = format!("2024-0{}-1{}", 1 + self.below(3), self.below(4));
+                let clock = if self.timed { self.pick(&[" 00:00:00", " 07:30:00"]) } else { "" };
+                format!("'{day}{clock}'")
+            }
         }
     }
 
@@ -111,8 +123,9 @@ impl Generator {
         let mut statements = Vec::new();
         for table in TABLES {
             let real = self.pick(&["REAL", "NUMERIC"]);
+            let date = if self.timed { "TIMESTAMP" } else { "DATE" };
             statements.push(format!(
-                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER, r {real}, s TEXT, d DATE)"
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER, r {real}, s TEXT, d {date})"
             ));
             let count = self.pick(&[0, 3, 10, 25, 40, 60]);
             if count > 0 {

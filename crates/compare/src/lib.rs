@@ -69,7 +69,7 @@ pub fn plain(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
     let one = |value| match value {
         Value::Boolean(b) => Value::Integer(b.into()),
         Value::Decimal(d) => Value::Real(d.to_real()),
-        Value::Date(_) => Value::text(value.to_string()),
+        Value::Date(_) | Value::Timestamp(_) => Value::text(value.to_string()),
         other => other,
     };
     rows.into_iter().map(|row| row.into_iter().map(one).collect()).collect()

@@ -28,6 +28,7 @@ pub mod plan;
 mod schema;
 pub mod sql;
 pub mod storage;
+pub mod time;
 pub mod util;
 mod vacuum;
 pub mod value;

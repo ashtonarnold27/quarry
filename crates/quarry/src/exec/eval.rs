@@ -9,6 +9,7 @@ use crate::decimal::Decimal;
 use crate::error::{Result, err, fail};
 use crate::plan::Scalar;
 use crate::sql::ast::BinaryOp;
+use crate::time;
 use crate::value::{Type, Value};
 
 /// What an expression may need besides its row.
@@ -17,6 +18,8 @@ pub trait Env {
     fn subplan(&self, index: usize, row: &[Value]) -> Result<Value>;
     /// From 0 up to 1.
     fn random(&self) -> f64;
+    /// Microseconds since 1970-01-01 when the transaction began.
+    fn now(&self) -> i64;
 }
 
 /// For expressions that depend on nothing.
@@ -33,6 +36,10 @@ impl Env for NoEnv {
 
     fn random(&self) -> f64 {
         unreachable!("random() is not constant")
+    }
+
+    fn now(&self) -> i64 {
+        unreachable!("now() is not constant")
     }
 }
 
@@ -97,6 +104,7 @@ impl Scalar {
                 Value::Integer(i) => Ok(Value::Integer(i.checked_neg().ok_or_else(overflow)?)),
                 Value::Real(r) => Ok(Value::Real(0.0 - r)),
                 Value::Decimal(d) => Ok(Value::Decimal(d.negate())),
+                Value::Interval(i) => i.negate().map(Value::Interval).ok_or_else(too_far),
                 _ => Ok(Value::Null),
             },
             Self::IsNull(expr) => Ok(Value::Boolean(expr.peek(row, env)?.is_null())),
@@ -160,6 +168,14 @@ fn day(value: Option<i64>) -> Result<Value> {
         Some(day) => Ok(Value::Date(day as i32)),
         None => fail!(Runtime, "the date is out of range"),
     }
+}
+
+pub fn too_far() -> crate::error::Error {
+    err!(Runtime, "the interval is out of range")
+}
+
+fn moment(value: Option<i64>) -> Result<Value> {
+    value.map(Value::Timestamp).ok_or_else(|| err!(Runtime, "the time is out of range"))
 }
 
 /// Every operator except `AND` and `OR`, which may skip their right side.
@@ -241,6 +257,25 @@ fn arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Result<Value> {
             };
             result.map(Value::Decimal).ok_or_else(too_long)
         }
+        (Value::Timestamp(a), Value::Interval(b)) if op == Add => moment(b.after(*a)),
+        (Value::Interval(a), Value::Timestamp(b)) if op == Add => moment(a.after(*b)),
+        (Value::Timestamp(a), Value::Interval(b)) => {
+            moment(b.negate().ok_or_else(too_far)?.after(*a))
+        }
+        (Value::Timestamp(a), Value::Timestamp(b)) => {
+            Ok(Value::Interval(time::Interval::between(*b, *a)))
+        }
+        (Value::Interval(a), Value::Interval(b)) => {
+            let b = if op == Add { Some(*b) } else { b.negate() };
+            b.and_then(|b| a.plus(b)).map(Value::Interval).ok_or_else(too_far)
+        }
+        (Value::Interval(a), Value::Real(b)) | (Value::Real(b), Value::Interval(a)) => {
+            if op == Divide && *b == 0.0 {
+                return Err(zero());
+            }
+            let result = if op == Divide { a.over(*b) } else { a.times(*b) };
+            result.map(Value::Interval).ok_or_else(too_far)
+        }
         (Value::Date(a), Value::Integer(b)) if op == Add => day(i64::from(*a).checked_add(*b)),
         (Value::Integer(a), Value::Date(b)) if op == Add => day(i64::from(*b).checked_add(*a)),
         (Value::Date(a), Value::Integer(b)) => day(i64::from(*a).checked_sub(*b)),
@@ -283,6 +318,17 @@ pub fn cast(value: &Value, to: Type) -> Result<Value> {
             }
             Value::Real(real + 0.0)
         }
+        (Value::Text(text), Type::Timestamp) => {
+            Value::Timestamp(time::parse(text).ok_or_else(wrong)?)
+        }
+        (Value::Text(text), Type::Interval) => {
+            Value::Interval(time::Interval::parse(text).ok_or_else(wrong)?)
+        }
+        (Value::Date(day), Type::Timestamp) => Value::Timestamp(time::from_day(*day)),
+        (Value::Timestamp(at), Type::Date) => Value::Date(time::split(*at).0),
+        (Value::Text(text), Type::Date) if text.contains(':') => {
+            Value::Date(time::split(time::parse(text).ok_or_else(wrong)?).0)
+        }
         (Value::Text(text), Type::Date) => Value::Date(date::parse(text).ok_or_else(wrong)?),
         (Value::Text(text), Type::Boolean) => match text.trim().to_lowercase().as_str() {
             "true" | "t" | "yes" | "1" => Value::Boolean(true),
@@ -308,7 +354,10 @@ pub fn can_cast(from: Type, to: Type) -> bool {
         || from == Text
         || to == Text
         || from.is_numeric() && to.is_numeric()
-        || matches!((from, to), (Integer, Boolean) | (Boolean, Integer))
+        || matches!(
+            (from, to),
+            (Integer, Boolean) | (Boolean, Integer) | (Date, Timestamp) | (Timestamp, Date)
+        )
 }
 
 /// Matches a pattern where `%` is any text and `_` any character. A backslash

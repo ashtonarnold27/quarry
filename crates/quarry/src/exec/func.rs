@@ -6,6 +6,7 @@ use super::eval::Env;
 use crate::date;
 use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::{Error, Result, err, fail};
+use crate::time::{self, Interval, weekday};
 use crate::value::{Type, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,9 +16,13 @@ pub enum Function {
     Coalesce,
     DateTrunc,
     Day,
+    DayOfWeek,
+    DayOfYear,
+    Epoch,
     Exp,
     Floor,
     Greatest,
+    Hour,
     Instr,
     Least,
     Left,
@@ -26,7 +31,9 @@ pub enum Function {
     Lower,
     Lpad,
     Ltrim,
+    Minute,
     Month,
+    Now,
     Nullif,
     Numeric,
     Power,
@@ -39,15 +46,18 @@ pub enum Function {
     Round,
     Rpad,
     Rtrim,
+    Second,
     Sign,
     SplitPart,
     Sqrt,
     StartsWith,
     Substr,
+    ToChar,
     Trim,
     Trunc,
     TypeOf,
     Upper,
+    Week,
     Weekday,
     Year,
 }
@@ -61,6 +71,8 @@ pub enum Arg {
     Number,
     /// A real or a decimal number, unchanged. An integer becomes a real.
     Fraction,
+    /// A date, a time or an interval, unchanged.
+    Moment,
     Any,
 }
 
@@ -77,7 +89,6 @@ pub struct Signature {
 const TEXT: Arg = Arg::Is(Type::Text);
 const INTEGER: Arg = Arg::Is(Type::Integer);
 const REAL: Arg = Arg::Is(Type::Real);
-const DATE: Arg = Arg::Is(Type::Date);
 
 macro_rules! functions {
     ($($function:ident $name:literal [$($arg:expr),*] $optional:literal $variadic:literal $about:literal;)*) => {
@@ -96,11 +107,15 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Abs "abs" [Arg::Number] 0 false "The number without its sign";
     Ceil "ceil" [Arg::Fraction] 0 false "The next whole number up";
     Coalesce "coalesce" [Arg::Any] 0 true "The first argument that is not NULL";
-    DateTrunc "date_trunc" [TEXT, DATE] 0 false "The first day of the 'week', 'month', 'quarter' or 'year'";
-    Day "day" [DATE] 0 false "The day of the month";
+    DateTrunc "date_trunc" [TEXT, Arg::Moment] 0 false "The start of the 'minute', 'hour', 'day', 'week', 'month', 'quarter' or 'year'";
+    Day "day" [Arg::Moment] 0 false "The day of the month";
+    DayOfWeek "dow" [Arg::Moment] 0 false "The day of the week, from 0 for Sunday to 6";
+    DayOfYear "doy" [Arg::Moment] 0 false "The day of the year, from 1";
+    Epoch "epoch" [Arg::Moment] 0 false "The seconds since 1970-01-01, or the seconds of an interval";
     Exp "exp" [REAL] 0 false "e raised to a power";
     Floor "floor" [Arg::Fraction] 0 false "The next whole number down";
     Greatest "greatest" [Arg::Any] 0 true "The largest argument, ignoring NULL";
+    Hour "hour" [Arg::Moment] 0 false "The hour, from 0 to 23";
     Instr "instr" [TEXT, TEXT] 0 false "Where the second text begins in the first, or 0";
     Least "least" [Arg::Any] 0 true "The smallest argument, ignoring NULL";
     Left "left" [TEXT, INTEGER] 0 false "So many characters from the start, or all but so many if the number is negative";
@@ -109,11 +124,13 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Lower "lower" [TEXT] 0 false "The text in lower case";
     Lpad "lpad" [TEXT, INTEGER, TEXT] 1 false "The text filled up at the start to a length";
     Ltrim "ltrim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at the start";
-    Month "month" [DATE] 0 false "The month, from 1 to 12";
+    Minute "minute" [Arg::Moment] 0 false "The minute, from 0 to 59";
+    Month "month" [Arg::Moment] 0 false "The month, from 1 to 12";
+    Now "now" [] 0 false "The date and time in UTC when the transaction began";
     Nullif "nullif" [Arg::Any, Arg::Any] 0 false "NULL if both are equal, otherwise the first";
     Numeric "numeric" [Arg::Is(Type::Decimal), INTEGER, INTEGER] 0 false "The number with so many decimal places, or an error if it has more digits than allowed, as for NUMERIC(10, 2)";
     Power "power" [REAL, REAL] 0 false "The first number raised to the second";
-    Quarter "quarter" [DATE] 0 false "The quarter, from 1 to 4";
+    Quarter "quarter" [Arg::Moment] 0 false "The quarter, from 1 to 4";
     Random "random" [] 0 false "A random number from 0 up to 1";
     Repeat "repeat" [TEXT, INTEGER] 0 false "The text several times over";
     Replace "replace" [TEXT, TEXT, TEXT] 0 false "The first text with the second changed to the third";
@@ -122,17 +139,20 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Round "round" [Arg::Fraction, INTEGER] 1 false "The number rounded to some decimal places";
     Rpad "rpad" [TEXT, INTEGER, TEXT] 1 false "The text filled up at the end to a length";
     Rtrim "rtrim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at the end";
+    Second "second" [Arg::Moment] 0 false "The seconds of the minute, with six decimal places";
     Sign "sign" [Arg::Number] 0 false "-1, 0 or 1";
     SplitPart "split_part" [TEXT, TEXT, INTEGER] 0 false "One of the parts between separators, counted from 1";
     Sqrt "sqrt" [REAL] 0 false "The square root";
     StartsWith "starts_with" [TEXT, TEXT] 0 false "Whether the first text begins with the second";
     Substr "substr" [TEXT, INTEGER, INTEGER] 1 false "Characters from a position, which counts from 1, and how many";
+    ToChar "to_char" [Arg::Moment, TEXT] 0 false "The time in a pattern such as 'DD Mon YYYY HH24:MI'";
     Trim "trim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at either end";
     Trunc "trunc" [Arg::Fraction] 0 false "The number without its decimal places";
     TypeOf "typeof" [Arg::Any] 0 false "The name of the type";
     Upper "upper" [TEXT] 0 false "The text in upper case";
-    Weekday "weekday" [DATE] 0 false "The day of the week, from 1 for Monday to 7";
-    Year "year" [DATE] 0 false "The year";
+    Week "week" [Arg::Moment] 0 false "The week of the year, which starts on Monday";
+    Weekday "weekday" [Arg::Moment] 0 false "The day of the week, from 1 for Monday to 7";
+    Year "year" [Arg::Moment] 0 false "The year";
 };
 
 /// Other names for the same functions.
@@ -176,6 +196,11 @@ impl Function {
         self == Self::Random
     }
 
+    /// Whether the result depends on nothing but the arguments.
+    pub fn is_pure(self) -> bool {
+        !self.is_volatile() && self != Self::Now
+    }
+
     pub fn can_fail(self) -> bool {
         use Function::*;
         matches!(
@@ -204,10 +229,13 @@ impl Function {
             Ceil | Floor | Round | Trunc => return args[0].or(Some(Type::Real)),
             Exp | Ln | Power | Random | Sqrt => Type::Real,
             Numeric => Type::Decimal,
-            Day | Instr | Length | Month | Quarter | Sign | Weekday | Year => Type::Integer,
+            Day | DayOfWeek | DayOfYear | Hour | Instr | Length | Minute | Month | Quarter
+            | Sign | Week | Weekday | Year => Type::Integer,
+            Epoch | Second => Type::Decimal,
+            Now => Type::Timestamp,
             Left | Lower | Lpad | Ltrim | Repeat | Replace | Reverse | Right | Rpad | Rtrim
-            | SplitPart | Substr | Trim | TypeOf | Upper => Type::Text,
-            DateTrunc => Type::Date,
+            | SplitPart | Substr | ToChar | Trim | TypeOf | Upper => Type::Text,
+            DateTrunc => args[1].unwrap_or(Type::Timestamp),
             StartsWith => Type::Boolean,
         })
     }
@@ -230,6 +258,7 @@ impl Function {
                 return Ok(Value::text(args[0].type_of().map_or("NULL", Type::name)));
             }
             Random => return Ok(Value::Real(env.random())),
+            Now => return Ok(Value::Timestamp(env.now())),
             _ => {}
         }
         if args.iter().any(Value::is_null) {
@@ -251,8 +280,21 @@ impl Function {
             [Value::Real(r), Value::Integer(places)] => round(*r, *places),
             [Value::Real(base), Value::Real(exponent)] => number(base.powf(*exponent)),
             [Value::Text(text)] => Ok(self.of_text(text)),
-            [Value::Date(day)] => Ok(Value::Integer(self.of_date(*day))),
-            [Value::Text(unit), Value::Date(day)] => truncate(unit, *day),
+            [Value::Date(day)] if self == Epoch => {
+                Ok(Value::Decimal(Decimal::from(i64::from(*day) * 86_400)))
+            }
+            [Value::Date(_)] if matches!(self, Hour | Minute | Second) => {
+                fail!(Runtime, "a date has no {}", self.name())
+            }
+            [Value::Date(day)] => Ok(self.of_time(*day, 0)),
+            [Value::Timestamp(at)] => {
+                let (day, clock) = time::split(*at);
+                Ok(self.of_time(day, clock))
+            }
+            [Value::Interval(interval)] => self.of_interval(*interval),
+            [Value::Text(unit), moment] if self == DateTrunc => truncate(unit, moment),
+            [Value::Date(day), Value::Text(pattern)] => to_char(time::from_day(*day), pattern),
+            [Value::Timestamp(at), Value::Text(pattern)] => to_char(*at, pattern),
             [Value::Text(a), Value::Text(b)] => Ok(match self {
                 Trim | Ltrim | Rtrim => Value::text(self.trim(a, |c| b.contains(c))),
                 StartsWith => Value::Boolean(a.starts_with(&**b)),
@@ -369,15 +411,42 @@ impl Function {
         }
     }
 
-    fn of_date(self, day: i32) -> i64 {
+    fn of_time(self, day: i32, clock: i64) -> Value {
         let (year, month, day_of_month) = date::to_ymd(day);
-        match self {
-            Self::Year => i64::from(year),
-            Self::Quarter => i64::from(month.div_ceil(3)),
-            Self::Month => i64::from(month),
-            Self::Day => i64::from(day_of_month),
-            _ => i64::from(weekday(day)),
-        }
+        Value::Integer(match self {
+            Self::Year => year.into(),
+            Self::Quarter => month.div_ceil(3).into(),
+            Self::Month => month.into(),
+            Self::Week => time::week(day).into(),
+            Self::Day => day_of_month.into(),
+            Self::DayOfYear => time::day_of_year(day).into(),
+            Self::DayOfWeek => (weekday(day) % 7).into(),
+            Self::Hour => clock / time::HOUR,
+            Self::Minute => clock / time::MINUTE % 60,
+            Self::Second => return seconds(i128::from(clock % time::MINUTE)),
+            Self::Epoch => return seconds(i128::from(time::from_day(day) + clock)),
+            _ => weekday(day).into(),
+        })
+    }
+
+    fn of_interval(self, interval: Interval) -> Result<Value> {
+        let Interval { months, days, micros } = interval;
+        Ok(Value::Integer(match self {
+            Self::Year => (months / 12).into(),
+            Self::Quarter => (months % 12 / 3 + 1).into(),
+            Self::Month => (months % 12).into(),
+            Self::Day => days.into(),
+            Self::Hour => micros / time::HOUR,
+            Self::Minute => micros / time::MINUTE % 60,
+            Self::Second => return Ok(seconds(i128::from(micros % time::MINUTE))),
+            Self::Epoch => {
+                // A year has 365.25 days here, and a month 30, as in PostgreSQL.
+                let years = i128::from(months / 12) * i128::from(time::DAY) * 1461 / 4;
+                let rest = Interval { months: months % 12, ..interval };
+                return Ok(seconds(years + rest.length()));
+            }
+            _ => fail!(Runtime, "{}() needs a date or a time, not an interval", self.name()),
+        }))
     }
 }
 
@@ -395,9 +464,16 @@ pub fn fit(number: Decimal, (digits, scale): (i64, i64)) -> Result<Value> {
     Ok(Value::Decimal(rounded))
 }
 
-/// 1970-01-01 was a Thursday.
-fn weekday(day: i32) -> i32 {
-    (day + 3).rem_euclid(7) + 1
+fn seconds(micros: i128) -> Value {
+    Value::Decimal(Decimal::exact(micros, 6).expect("a time is short enough"))
+}
+
+fn to_char(at: i64, pattern: &str) -> Result<Value> {
+    // A name of nine letters can take the place of two.
+    if pattern.len() > MAX_TEXT / 9 {
+        fail!(Runtime, "the pattern is too long");
+    }
+    Ok(Value::text(time::to_char(at, pattern)))
 }
 
 fn round(value: f64, places: i64) -> Result<Value> {
@@ -418,18 +494,20 @@ fn round(value: f64, places: i64) -> Result<Value> {
     number((value / scale).round() * scale)
 }
 
-fn truncate(unit: &str, day: i32) -> Result<Value> {
-    let (year, month, _) = date::to_ymd(day);
-    let first = match unit.to_lowercase().as_str() {
-        "day" => return Ok(Value::Date(day)),
-        "week" => return Ok(Value::Date((day - weekday(day) + 1).max(date::MIN))),
-        "month" => (month, 1),
-        "quarter" => ((month - 1) / 3 * 3 + 1, 1),
-        "year" => (1, 1),
-        _ => fail!(Runtime, "'{unit}' is not day, week, month, quarter or year"),
+fn truncate(unit: &str, moment: &Value) -> Result<Value> {
+    let unit = unit.to_lowercase();
+    let first = match moment {
+        Value::Timestamp(at) => time::truncate(&unit, *at).map(Value::Timestamp),
+        // A day begins before all of its hours.
+        Value::Date(day) => {
+            let at = time::truncate(&unit, time::from_day(*day));
+            at.map(|at| Value::Date(time::split(at).0))
+        }
+        _ => fail!(Runtime, "date_trunc() needs a date or a time, not an interval"),
     };
-    let day = date::from_ymd(year, first.0, first.1);
-    day.map(Value::Date).ok_or_else(|| err!(Runtime, "the date is out of range"))
+    first.ok_or_else(|| {
+        err!(Runtime, "'{unit}' is not second, minute, hour, day, week, month, quarter or year")
+    })
 }
 
 /// Positions count from 1. A start before the text shortens the result, as the
@@ -467,20 +545,6 @@ mod tests {
             (0.1 + 0.2, 10, 0.3),
         ] {
             assert_eq!(round(value, places).unwrap(), Value::Real(expected));
-        }
-    }
-
-    #[test]
-    fn dates_know_their_place_in_the_calendar() {
-        let day = date::parse("2024-08-15").unwrap();
-        assert_eq!(weekday(day), 4);
-        for (unit, first) in [
-            ("week", "2024-08-12"),
-            ("month", "2024-08-01"),
-            ("quarter", "2024-07-01"),
-            ("year", "2024-01-01"),
-        ] {
-            assert_eq!(truncate(unit, day).unwrap().to_string(), first);
         }
     }
 

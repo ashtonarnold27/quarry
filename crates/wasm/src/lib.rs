@@ -33,6 +33,14 @@ mod time {
     extern "C" {
         #[wasm_bindgen(js_namespace = performance)]
         pub fn now() -> f64;
+
+        #[wasm_bindgen(js_namespace = Date, js_name = now)]
+        fn milliseconds() -> f64;
+    }
+
+    /// What SQL calls `now()`, in microseconds.
+    pub fn calendar() -> i64 {
+        milliseconds() as i64 * 1000
     }
 }
 
@@ -44,6 +52,11 @@ mod time {
     pub fn now() -> f64 {
         static START: LazyLock<Instant> = LazyLock::new(Instant::now);
         START.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// A day in 2024, so that tests see the same every time.
+    pub fn calendar() -> i64 {
+        1_709_231_400_000_000
     }
 }
 
@@ -84,7 +97,8 @@ impl Engine {
         let [file, wal] = storage;
         let options = PagerOptions { cache_pages: 2048, ..PagerOptions::default() };
         let database = Database::open_on(file, wal, options)?;
-        let connections = [database.connect(), database.connect()];
+        let mut connections = [database.connect(), database.connect()];
+        connections.iter_mut().for_each(|connection| connection.now = time::calendar);
         Ok(Self { files, database, connections })
     }
 

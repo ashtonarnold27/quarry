@@ -8,6 +8,8 @@ use std::rc::Rc;
 
 use super::access::{Jumper, Reader, Scan, Test, take_tests};
 use super::aggregate::{HashAggregate, SortedAggregate};
+use super::eval::NoEnv;
+use super::func::Function;
 use super::join::{HashJoin, IndexJoin, Lateral, MergeJoin, NestedLoop};
 use super::memory::Held;
 use super::relational::*;
@@ -42,6 +44,7 @@ impl<'a> Execution<'a> {
         let mut builder = Builder {
             plan,
             given: options.params,
+            now: options.now,
             params: Vec::new(),
             states: Vec::new(),
             first: Vec::new(),
@@ -81,6 +84,10 @@ pub fn count(plan: &Plan) -> usize {
     1 + plan.inputs().into_iter().map(count).sum::<usize>()
 }
 
+fn is_const(expr: &Scalar) -> bool {
+    matches!(expr, Scalar::Const(_))
+}
+
 fn positions(wanted: &[ColId], layout: &[ColId]) -> Vec<usize> {
     let place = |id: &ColId| layout.iter().position(|other| other == id);
     wanted.iter().map(|id| place(id).expect("the planner keeps needed columns")).collect()
@@ -89,6 +96,7 @@ fn positions(wanted: &[ColId], layout: &[ColId]) -> Vec<usize> {
 struct Builder<'p> {
     plan: &'p QueryPlan,
     given: &'p [Value],
+    now: i64,
     /// The outer columns that the subquery being built depends on.
     params: Vec<ColId>,
     /// One for each place where a subquery is used.
@@ -383,6 +391,16 @@ impl Builder<'_> {
         let mut expr = expr.clone();
         expr.visit_mut(&mut |part| match part {
             Scalar::Column(id) => *part = self.place(*id, layout),
+            Scalar::Call(Function::Now, _) => {
+                *part = Scalar::Const(Value::Timestamp(self.now));
+            }
+            // Such as now() - INTERVAL '1 day', now that it is known. One that
+            // fails may never have to run.
+            Scalar::Binary { left, right, .. } if is_const(left) && is_const(right) => {
+                if let Ok(value) = part.eval(&[], &NoEnv) {
+                    *part = Scalar::Const(value);
+                }
+            }
             Scalar::Param(index, _) => *part = Scalar::Const(self.given[*index].clone()),
             Scalar::Subquery(subquery) => {
                 let index = subquery.index.expect("every subquery was planned");

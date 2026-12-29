@@ -1,6 +1,7 @@
 //! `GROUP BY` and aggregate functions.
 
 use super::access::passes;
+use super::eval::too_far;
 use super::func::too_long;
 use super::keys::{KeyTable, eval_into, sort_bytes};
 use super::memory::{Held, size};
@@ -8,6 +9,7 @@ use super::{BoxedOperator, Ctx, Operator};
 use crate::decimal::{self, Decimal};
 use crate::error::{Result, err};
 use crate::plan::{Aggregate, AggregateFunction, Scalar};
+use crate::time::Interval;
 use crate::util::FastSet;
 use crate::value::{Row, Value};
 
@@ -34,6 +36,12 @@ pub enum Accumulator {
         squares: f64,
         root: bool,
         sample: bool,
+    },
+    /// The sum or the mean of intervals, in the same way.
+    Intervals {
+        sum: Option<Interval>,
+        count: i64,
+        mean: bool,
     },
     Best(Value, std::cmp::Ordering),
     Texts(Option<String>, String),
@@ -103,6 +111,9 @@ impl Accumulator {
                     *self = Self::Reals(sum, 1);
                 }
                 Value::Decimal(d) => *self = Self::decimals(*d, false),
+                Value::Interval(i) => {
+                    *self = Self::Intervals { sum: Some(*i), count: 1, mean: false };
+                }
                 _ => {}
             },
             Self::Reals(sum, count) | Self::Average(sum, count) => {
@@ -111,6 +122,14 @@ impl Accumulator {
                     *count += 1;
                 } else if let Value::Decimal(d) = value {
                     *self = Self::decimals(*d, true);
+                } else if let Value::Interval(i) = value {
+                    *self = Self::Intervals { sum: Some(*i), count: 1, mean: true };
+                }
+            }
+            Self::Intervals { sum, count, .. } => {
+                if let Value::Interval(i) = value {
+                    *count += 1;
+                    *sum = sum.and_then(|sum| sum.plus(*i));
                 }
             }
             Self::Decimals { sum, count, .. } => {
@@ -130,7 +149,8 @@ impl Accumulator {
                 }
             }
             Self::Best(best, wanted) => {
-                if best.is_null() || value.cmp(best) == *wanted {
+                // Of 0.5 and 0.50 the last one stays, as in PostgreSQL.
+                if best.is_null() || value.cmp(best) != wanted.reverse() {
                     *best = value.clone();
                 }
             }
@@ -162,6 +182,10 @@ impl Accumulator {
             Self::Reals(sum, _) => Value::Real(sum.total()?),
             Self::Average(_, 0) => Value::Null,
             Self::Average(sum, count) => Value::Real(sum.total()? / *count as f64),
+            Self::Intervals { sum, count, mean } => {
+                let result = if *mean { sum.and_then(|sum| sum.over(*count as f64)) } else { *sum };
+                Value::Interval(result.ok_or_else(too_far)?)
+            }
             Self::Decimals { sum, count, mean } => {
                 let mut result = sum.and_then(decimal::Sum::total);
                 if *mean {

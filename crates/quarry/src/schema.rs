@@ -358,6 +358,10 @@ fn add_column(
         cursor.first(txn)?;
         cursor.entry().is_none()
     };
+    if new.columns[new.columns.len() - 1].computed_default.is_some() && !is_empty {
+        let error = err!(Unsupported, "existing rows need a value that is the same for all");
+        return Err(error.at(name.span).hint("add the column without a DEFAULT, then UPDATE it"));
+    }
     if column.not_null && default.is_null() && !is_empty {
         let error = err!(Constraint, "{name} cannot be NULL, but existing rows have no value");
         return Err(error.at(name.span).hint("give the column a DEFAULT"));

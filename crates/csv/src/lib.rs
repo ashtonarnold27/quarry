@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use quarry::decimal::Decimal;
 use quarry::sql::ast::Ident;
-use quarry::{Connection, Error, ErrorKind, Outcome, Result, Row, Type, Value, date};
+use quarry::{Connection, Error, ErrorKind, Outcome, Result, Row, Type, Value, date, time};
 
 use read::{Cell, Record, read};
 pub use write::write;
@@ -46,6 +46,7 @@ fn value(text: &str, ty: Type) -> Option<Value> {
         Type::Boolean if text.eq_ignore_ascii_case("true") => Some(Value::Boolean(true)),
         Type::Boolean if text.eq_ignore_ascii_case("false") => Some(Value::Boolean(false)),
         Type::Date => date::parse(text).map(Value::Date),
+        Type::Timestamp => time::parse(text).map(Value::Timestamp),
         Type::Text => Some(Value::text(text)),
         _ => None,
     }
@@ -53,7 +54,7 @@ fn value(text: &str, ty: Type) -> Option<Value> {
 
 /// The narrowest type that all cells of a column fit.
 fn type_of(records: &[Record<'_>], column: usize) -> Type {
-    let mut choices = vec![Type::Integer, Type::Real, Type::Boolean, Type::Date];
+    let mut choices = vec![Type::Integer, Type::Real, Type::Boolean, Type::Date, Type::Timestamp];
     let mut any = false;
     for cell in records.iter().filter_map(|r| r.cells.get(column)) {
         if cell.text.is_empty() {

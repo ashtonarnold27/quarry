@@ -76,6 +76,8 @@ fn position(low: &Value, high: &Value, value: &Value) -> f64 {
         Value::Real(r) => Some(*r),
         Value::Decimal(d) => Some(d.to_real()),
         Value::Date(d) => Some(f64::from(*d)),
+        Value::Timestamp(t) => Some(*t as f64),
+        Value::Interval(i) => Some(i.length() as f64),
         _ => None,
     };
     match (number(low), number(high), number(value)) {

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::catalog::{self, Catalog, Table};
 use crate::change::{Changes, Updated, check_table};
@@ -88,6 +88,7 @@ impl Database {
             max_memory: u64::MAX,
             patience: Duration::ZERO,
             interrupt: Arc::default(),
+            now: system_time,
             seed: 0,
         }
     }
@@ -170,6 +171,8 @@ struct Session {
     catalog: Arc<Catalog>,
     /// Named savepoints, with the catalog at that time.
     savepoints: Vec<(String, Arc<Catalog>)>,
+    /// When it began, for `now()`.
+    now: i64,
     /// Whether a statement has run, whose result depends on the snapshot.
     used: bool,
 }
@@ -180,7 +183,7 @@ impl Session {
         txn.patience = patience;
         let catalog = database.catalog(&txn)?;
         let database = database.clone();
-        Ok(Self { database, txn, catalog, savepoints: Vec::new(), used: false })
+        Ok(Self { database, txn, catalog, savepoints: Vec::new(), now: 0, used: false })
     }
 
     fn begin_write(&mut self) -> Result<()> {
@@ -274,11 +277,22 @@ pub struct Connection {
     pub patience: Duration,
     /// Whoever sets this stops the running statement, from any thread.
     pub interrupt: Arc<AtomicBool>,
+    /// Gives the microseconds since 1970-01-01, for `now()`. A browser has to
+    /// bring its own.
+    pub now: fn() -> i64,
     seed: u64,
 }
 
+fn system_time() -> i64 {
+    if cfg!(target_family = "wasm") {
+        return 0;
+    }
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    since.as_micros().try_into().unwrap_or(i64::MAX)
+}
+
 /// For expressions outside of queries.
-struct RowEnv(RefCell<Rng>);
+struct RowEnv(RefCell<Rng>, i64);
 
 impl Env for RowEnv {
     fn outer(&self, _: usize) -> Value {
@@ -287,6 +301,10 @@ impl Env for RowEnv {
 
     fn subplan(&self, _: usize, _: &[Value]) -> Result<Value> {
         unreachable!("subqueries were refused")
+    }
+
+    fn now(&self) -> i64 {
+        self.1
     }
 
     fn random(&self) -> f64 {
@@ -417,6 +435,7 @@ impl Connection {
             max_memory: self.max_memory,
             interrupt: &self.interrupt,
             seed: self.seed,
+            now: self.session.as_ref().map_or_else(|| (self.now)(), |session| session.now),
         };
         if let Some(session) = &mut self.session {
             let result = run(&runner, session);
@@ -430,6 +449,7 @@ impl Connection {
         }
         // Outside of BEGIN and COMMIT every statement is its own transaction.
         let mut session = Session::begin(&self.database, self.patience)?;
+        session.now = runner.now;
         let result = run(&runner, &mut session)?;
         if session.txn.is_writing() {
             session.commit()?;
@@ -449,6 +469,7 @@ impl Connection {
                     fail!(Transaction, "a transaction is open already");
                 }
                 let mut session = Session::begin(&self.database, self.patience)?;
+                session.now = (self.now)();
                 if *immediate {
                     session.begin_write()?;
                 }
@@ -575,6 +596,7 @@ struct Runner<'a> {
     max_memory: u64,
     interrupt: &'a AtomicBool,
     seed: u64,
+    now: i64,
 }
 
 impl Runner<'_> {
@@ -667,6 +689,7 @@ impl Runner<'_> {
             max_memory: self.max_memory,
             interrupt: Some(self.interrupt),
             seed: self.seed,
+            now: self.now,
             params: self.params,
         };
         let mut execution = Execution::new(&planned.plan, &planned.outputs, txn, options);
@@ -783,7 +806,7 @@ impl Runner<'_> {
     }
 
     fn env(&self) -> RowEnv {
-        RowEnv(RefCell::new(Rng::new(!self.seed)))
+        RowEnv(RefCell::new(Rng::new(!self.seed)), self.now)
     }
 
     fn insert(&self, session: &mut Session, insert: &Insert) -> Result<(Outcome, Option<Report>)> {
@@ -809,10 +832,16 @@ impl Runner<'_> {
             }
         };
         let env = self.env();
+        let defaults = table.columns.iter().enumerate();
+        let computed = defaults.filter_map(|(at, c)| Some((at, c.computed_default.clone()?)));
+        let computed: Vec<_> = computed.filter(|(at, _)| !targets.contains(at)).collect();
         let mut changes = Changes::new(&mut session.txn, catalog.clone(), &env);
         let mut changed = Vec::with_capacity(sources.len());
         for source in sources {
             let mut row: Row = table.columns.iter().map(|c| c.default.clone()).collect();
+            for (at, expr) in &computed {
+                row[*at] = expr.eval(&[], &env)?;
+            }
             for (&target, value) in targets.iter().zip(source) {
                 row[target] = value;
             }

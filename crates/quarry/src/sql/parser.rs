@@ -7,6 +7,7 @@ use super::lexer::{Token, TokenKind, tokenize};
 use crate::date;
 use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::{Error, Result, Span, err};
+use crate::time::{self, Interval};
 use crate::value::{Type, Value};
 
 /// Limits how deep a tree can get, because later stages walk it recursively.
@@ -698,20 +699,30 @@ impl<'a> Parser<'a> {
             "boolean" | "bool" => Type::Boolean,
             "date" => Type::Date,
             "numeric" | "decimal" => Type::Decimal,
-            "timestamp" | "datetime" | "time" => {
-                return Err(err!(Unsupported, "there is no type for a time of day")
+            "timestamp" | "datetime" => Type::Timestamp,
+            "interval" => Type::Interval,
+            "time" | "timestamptz" => {
+                return Err(err!(Unsupported, "there is no type {}", token.text.to_uppercase())
                     .at(token.span)
-                    .hint("use DATE for days, or INTEGER for seconds"));
+                    .hint("use TIMESTAMP, which has no time zone, with times in UTC"));
             }
             _ => {
                 return Err(self
                     .unexpected("a type")
-                    .hint("the types are INTEGER, REAL, NUMERIC, TEXT, BOOLEAN and DATE"));
+                    .hint("the types are INTEGER, REAL, NUMERIC, TEXT, BOOLEAN, DATE, TIMESTAMP and INTERVAL"));
             }
         };
         self.advance();
         if token.text.eq_ignore_ascii_case("double") {
             self.take_word("precision");
+        }
+        if ty == Type::Timestamp && !self.take_words(&["without", "time", "zone"]) {
+            let start = self.peek().span;
+            if self.take_words(&["with", "time", "zone"]) {
+                return Err(err!(Unsupported, "a TIMESTAMP has no time zone")
+                    .at(start.to(self.last))
+                    .hint("store times in UTC"));
+            }
         }
         Ok(ty)
     }
@@ -1252,6 +1263,26 @@ impl<'a> Parser<'a> {
         Ok(kind)
     }
 
+    /// `INTERVAL '3 days'`, or the standard's `INTERVAL '3' DAY`.
+    fn interval(&mut self) -> Result<ExprKind> {
+        self.advance();
+        let token = self.advance();
+        let mut text = token.text.to_string();
+        const UNITS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+        if text.trim().parse::<f64>().is_ok()
+            && let Some(unit) = UNITS.iter().find(|unit| self.is_word(unit))
+        {
+            self.advance();
+            text = format!("{text} {unit}");
+        }
+        let interval = Interval::parse(&text).ok_or_else(|| {
+            err!(Syntax, "'{text}' is not an interval")
+                .at(token.span)
+                .hint("intervals are written as '2 days 3 hours'")
+        })?;
+        Ok(ExprKind::Literal(Value::Interval(interval)))
+    }
+
     fn at_query(&self) -> bool {
         QUERY.iter().any(|word| self.is_word(word))
     }
@@ -1325,6 +1356,19 @@ impl<'a> Parser<'a> {
             })?;
             return Ok(ExprKind::Literal(Value::Date(day)));
         }
+        if self.is_word("timestamp") && self.peek_at(1).kind == TokenKind::Text {
+            self.advance();
+            let text = self.advance();
+            let time = time::parse(&text.text).ok_or_else(|| {
+                err!(Syntax, "'{}' is not a time", text.text)
+                    .at(text.span)
+                    .hint("times are written as '2024-02-29 18:30:00'")
+            })?;
+            return Ok(ExprKind::Literal(Value::Timestamp(time)));
+        }
+        if self.is_word("interval") && self.peek_at(1).kind == TokenKind::Text {
+            return self.interval();
+        }
         if self.is_word("numeric") && self.peek_at(1).kind == TokenKind::Text {
             self.advance();
             let text = self.advance();
@@ -1358,6 +1402,17 @@ impl<'a> Parser<'a> {
         };
         if self.is_symbol("(") {
             return self.call(name);
+        }
+        if ["current_timestamp", "localtimestamp", "current_date"].contains(&&*name.name) {
+            let span = name.span;
+            let now =
+                ExprKind::Call(Box::new(Call::new(Ident { name: "now".into(), span }, vec![])));
+            let is_date = name.name == "current_date";
+            let expr = |kind| Box::new(Expr { kind, span });
+            return Ok(match is_date {
+                true => ExprKind::Cast { expr: expr(now), ty: Type::Date },
+                false => now,
+            });
         }
         if self.take_symbol(".") {
             let column = self.name("a column name")?;

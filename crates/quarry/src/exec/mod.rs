@@ -85,6 +85,8 @@ pub struct RunOptions<'a> {
     /// Bytes that all operators together may hold.
     pub max_memory: u64,
     pub seed: u64,
+    /// Microseconds since 1970-01-01 when the transaction began.
+    pub now: i64,
     /// Values for the parameters of a plan that was made without them.
     pub params: &'a [Value],
 }
@@ -99,6 +101,7 @@ impl Default for RunOptions<'_> {
             interrupt: None,
             max_memory: u64::MAX,
             seed: 0,
+            now: 0,
         }
     }
 }
@@ -298,6 +301,10 @@ impl Env for Ctx<'_> {
                 if open { Value::Null } else { Value::Boolean(false) }
             }
         })
+    }
+
+    fn now(&self) -> i64 {
+        self.options.now
     }
 
     fn random(&self) -> f64 {
