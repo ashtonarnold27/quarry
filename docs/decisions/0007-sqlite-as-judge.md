@@ -13,4 +13,4 @@
 
 **One query, twelve planners.** Every query also runs with single planner abilities switched off. A database has many ways to compute the same thing, and each one is a test of the others.
 
-**Cost.** What SQLite cannot judge needs other tests: strict types, snapshots, and crashes. Those are [written by hand](../testing.md).
+**Cost.** What SQLite cannot judge needs other tests: strict types, snapshots, and crashes. Those are [written by hand](../testing.md). For types and functions that SQLite does not have, [PostgreSQL is the judge](../testing.md#random-work-against-postgresql) in the same way.

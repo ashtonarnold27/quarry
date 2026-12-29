@@ -1,30 +1,30 @@
 # Performance
 
-The same SQL on the same data in Quarry and in SQLite, both in memory. The database is the one in the playground: 40,000 tickets, 8,000 trips, 3,000 passengers, 104 connections, with the same indexes and with statistics in both. Each number is the median of repeated runs on a cloud machine with four cores. The last row uses a real file, with a sync at every commit in both.
+The same SQL on the same data in Quarry and in SQLite, both in memory. The database is the one in the playground: 40,000 tickets, 8,000 trips, 3,000 passengers, 104 connections, with the same indexes and with statistics in both. Each number is the median of repeated runs on a cloud machine with four cores. Both get the text of the query each time, except where it says prepared. Quarry [remembers the plan](decisions/0012-plans-that-come-back.md) of a text that comes again, also with other values. The last row uses a real file, with a sync at every commit in both.
 
 | Work | Quarry | SQLite | Quarry is |
 | --- | ---: | ---: | ---: |
-| Load 51,000 rows and build 8 indexes | 156.4 ms | 69.7 ms | 2.2× slower |
-| Look up one row by key | 8.9 µs | 2.2 µs | 4.1× slower |
-| Look up 13 rows by index | 13 µs | 3.7 µs | 3.4× slower |
-| Filter 40,000 rows | 2.7 ms | 1.8 ms | 1.5× slower |
-| Group 40,000 rows | 6.5 ms | 8.0 ms | 1.2× faster |
-| Best 10 of 40,000 | 3.2 ms | 1.5 ms | 2.2× slower |
-| Sort 40,000 rows | 17.6 ms | 13.6 ms | 1.3× slower |
-| Join four tables, a few rows | 121 µs | 22 µs | 5.6× slower |
-| Join five tables and group | 4.1 ms | 3.7 ms | 1.1× slower |
-| Join without an index | 511 µs | 205 µs | 2.5× slower |
-| Correlated subquery | 1.8 ms | 1469.5 ms | 812.5× faster |
-| NOT EXISTS | 2.8 ms | 4.7 ms | 1.7× faster |
-| Count distinct | 776 µs | 400 µs | 1.9× slower |
-| Distinct values, often repeated | 59 µs | 15 µs | 4.0× slower |
-| Window over 8,000 rows | 2.9 ms | 5.9 ms | 2.1× faster |
-| Recursive: all cities from Lisbon | 58 µs | 21 µs | 2.8× slower |
-| Look up one row by key, prepared | 0.9 µs | 0.4 µs | 1.9× slower |
-| Look up 13 rows by index, prepared | 3.9 µs | 1.8 µs | 2.2× slower |
-| Join four tables, a few rows, prepared | 36 µs | 15 µs | 2.5× slower |
-| Change 7,000 rows | 8.3 ms | 2.6 ms | 3.2× slower |
-| Commit one row to disk | 53 µs | 69 µs | 1.3× faster |
+| Load 51,000 rows and build 8 indexes | 242.8 ms | 104.2 ms | 2.3× slower |
+| Look up one row by key | 1.3 µs | 2.2 µs | 1.8× faster |
+| Look up 13 rows by index | 4.4 µs | 3.7 µs | 1.2× slower |
+| Filter 40,000 rows | 3.0 ms | 1.7 ms | 1.7× slower |
+| Group 40,000 rows | 6.8 ms | 7.8 ms | 1.2× faster |
+| Best 10 of 40,000 | 3.3 ms | 1.5 ms | 2.3× slower |
+| Sort 40,000 rows | 24.1 ms | 15.5 ms | 1.6× slower |
+| Join four tables, a few rows | 38 µs | 22 µs | 1.7× slower |
+| Join five tables and group | 4.0 ms | 4.0 ms | 1.0× faster |
+| Join without an index | 486 µs | 204 µs | 2.4× slower |
+| Correlated subquery | 1.8 ms | 1513.5 ms | 831.9× faster |
+| NOT EXISTS | 2.9 ms | 5.0 ms | 1.7× faster |
+| Count distinct | 796 µs | 406 µs | 2.0× slower |
+| Distinct values, often repeated | 53 µs | 16 µs | 3.4× slower |
+| Window over 8,000 rows | 3.1 ms | 5.8 ms | 1.9× faster |
+| Recursive: all cities from Lisbon | 53 µs | 21 µs | 2.6× slower |
+| Look up one row by key, prepared | 0.9 µs | 0.5 µs | 2.0× slower |
+| Look up 13 rows by index, prepared | 4.1 µs | 1.8 µs | 2.2× slower |
+| Join four tables, a few rows, prepared | 37 µs | 14 µs | 2.5× slower |
+| Change 7,000 rows | 9.0 ms | 2.8 ms | 3.3× slower |
+| Commit one row to disk | 63 µs | 68 µs | 1.1× faster |
 
 Repeat it with `cargo run --release -p compare --example bench`.
 
@@ -34,30 +34,30 @@ The 22 queries of the standard benchmark for analytical databases, on 100 MB of 
 
 | Query | Rows | Quarry | SQLite | Quarry is |
 | --- | ---: | ---: | ---: | ---: |
-| 1. Pricing summary | 4 | 220.7 ms | 327.4 ms | 1.5× faster |
-| 2. Minimum cost supplier | 44 | 3.4 ms | 12.7 ms | 3.8× faster |
-| 3. Shipping priority | 10 | 68.4 ms | 86.9 ms | 1.3× faster |
-| 4. Order priority checking | 5 | 31.7 ms | 25.9 ms | 1.2× slower |
-| 5. Local supplier volume | 5 | 34.3 ms | 263.5 ms | 7.7× faster |
-| 6. Forecasting revenue change | 1 | 78.1 ms | 54.0 ms | 1.4× slower |
-| 7. Volume shipping | 4 | 46.1 ms | 1041.7 ms | 22.6× faster |
-| 8. National market share | 2 | 19.0 ms | 11.7 ms | 1.6× slower |
-| 9. Product type profit | 175 | 121.4 ms | 191.3 ms | 1.6× faster |
-| 10. Returned items | 20 | 56.3 ms | 109.0 ms | 1.9× faster |
-| 11. Important stock | 22 | 6.2 ms | 3.9 ms | 1.6× slower |
-| 12. Shipping modes | 2 | 104.7 ms | 94.0 ms | 1.1× slower |
-| 13. Customer distribution | 37 | 155.8 ms | 97.4 ms | 1.6× slower |
-| 14. Promotion effect | 1 | 60.9 ms | 717.1 ms | 11.8× faster |
-| 15. Top supplier | 1 | 176.9 ms | 517.6 ms | 2.9× faster |
-| 16. Parts and suppliers | 2762 | 11.5 ms | 9.3 ms | 1.2× slower |
-| 17. Small quantity orders | 1 | 1.9 ms | 3.9 ms | 2.0× faster |
-| 18. Large volume customers | 5 | 97.5 ms | 54.1 ms | 1.8× slower |
-| 19. Discounted revenue | 1 | 7.2 ms | 2.3 ms | 3.1× slower |
-| 20. Potential part promotion | 9 | 7.6 ms | 6.0 ms | 1.3× slower |
-| 21. Suppliers who kept orders waiting | 47 | 85.0 ms | 50.3 ms | 1.7× slower |
-| 22. Global sales opportunity | 7 | 7.5 ms | 3.9 ms | 1.9× slower |
+| 1. Pricing summary | 4 | 242.7 ms | 332.8 ms | 1.4× faster |
+| 2. Minimum cost supplier | 44 | 2.1 ms | 18.9 ms | 8.9× faster |
+| 3. Shipping priority | 10 | 93.7 ms | 109.1 ms | 1.2× faster |
+| 4. Order priority checking | 5 | 33.9 ms | 24.6 ms | 1.4× slower |
+| 5. Local supplier volume | 5 | 38.8 ms | 356.6 ms | 9.2× faster |
+| 6. Forecasting revenue change | 1 | 99.9 ms | 55.4 ms | 1.8× slower |
+| 7. Volume shipping | 4 | 54.5 ms | 1249.7 ms | 22.9× faster |
+| 8. National market share | 2 | 25.1 ms | 18.5 ms | 1.4× slower |
+| 9. Product type profit | 175 | 150.4 ms | 243.9 ms | 1.6× faster |
+| 10. Returned items | 20 | 61.3 ms | 146.0 ms | 2.4× faster |
+| 11. Important stock | 22 | 7.4 ms | 4.9 ms | 1.5× slower |
+| 12. Shipping modes | 2 | 123.3 ms | 97.0 ms | 1.3× slower |
+| 13. Customer distribution | 37 | 174.9 ms | 127.2 ms | 1.4× slower |
+| 14. Promotion effect | 1 | 67.6 ms | 825.3 ms | 12.2× faster |
+| 15. Top supplier | 1 | 196.8 ms | 722.1 ms | 3.7× faster |
+| 16. Parts and suppliers | 2762 | 16.1 ms | 15.4 ms | 1.0× slower |
+| 17. Small quantity orders | 1 | 2.5 ms | 6.4 ms | 2.5× faster |
+| 18. Large volume customers | 5 | 199.1 ms | 114.3 ms | 1.7× slower |
+| 19. Discounted revenue | 1 | 10.6 ms | 3.9 ms | 2.7× slower |
+| 20. Potential part promotion | 9 | 17.2 ms | 13.3 ms | 1.3× slower |
+| 21. Suppliers who kept orders waiting | 47 | 125.7 ms | 70.3 ms | 1.8× slower |
+| 22. Global sales opportunity | 7 | 13.1 ms | 6.1 ms | 2.1× slower |
 
-On average (geometric mean) Quarry is 1.38 times as fast.
+On average (geometric mean) Quarry is 1.49 times as fast.
 
 Repeat it with `cargo run --release -p compare --example tpch -- 0.1`.
 
@@ -77,11 +77,19 @@ Repeat it with `cargo run --release -p compare --example tpch -- 0.1`.
 | A payment: 3 changes, 1 lookup, 1 new row | 4 | 3,400 | 8,300 | 2.4× slower |
 | A payment: 3 changes, 1 lookup, 1 new row | 16 | 3,400 | 10,600 | 3.1× slower |
 
+Without prepared statements (`-M simple`) every lookup arrives as a text with another number in it. Quarry finds the plan of the one before, and PostgreSQL plans each:
+
+| Clients | Quarry | PostgreSQL | Quarry is |
+| ---: | ---: | ---: | ---: |
+| 1 | 23,800 | 11,700 | 2.0× faster |
+| 4 | 69,900 | 53,400 | 1.3× faster |
+| 16 | 144,900 | 75,500 | 1.9× faster |
+
 The scripts are in [`crates/server/bench`](../crates/server/bench). Run one with `pgbench -h 127.0.0.1 -p 5433 -n -M prepared -c 4 -f lookup.sql`.
 
 ## How to read it
 
-**SQLite is better at small things.** It has had 25 years of care for exactly this. Quarry plans each query from scratch with a costly search, which is most of the time in the join of four tables with a few rows. SQLite also reads values straight from the page, while Quarry makes a row first, unless a simple condition has already ruled the row out.
+**SQLite is better at most small things.** It has had 25 years of care for exactly this. Quarry searches longer for a plan, which shows whenever it cannot use the one from before. SQLite also reads values straight from the page, while Quarry makes a row first, unless a simple condition has already ruled the row out.
 
 **Quarry is better where the plan matters.** The correlated subquery is the clearest case. SQLite runs the inner query for each of 8,000 trips. Quarry turns it into [one join](decisions/0005-subqueries.md). This is a matter of method, not of speed: with an index on the train, SQLite's way would be far less slow.
 
@@ -106,10 +114,12 @@ Each step came from a profile, and was measured with this benchmark.
 | Write over the old log instead of cutting it, and let it grow in steps | One commit: 163 µs to 53 µs |
 | Keep the plans of prepared changes too | A payment in memory: 56 µs to 28 µs |
 | XXH64 for the checksums instead of a CRC-32 from tables, and page 0 in the log only if it changed | A payment in memory: 28 µs to 14 µs, 16 clients that write: 1.7 times as many commits |
+| Plan small queries with less memory traffic: fewer copies of names, columns and expressions | One row by key: 8.9 µs to 6.9 µs |
+| Keep the plan of a text for the next one like it | One row by key: 6.9 µs to 1.3 µs, a join of four tables: 110 µs to 38 µs |
 | Share a sync between commits | Four clients that write: 1.7 times as many commits as one |
 
 ## What would help most
 
 1. Passing rows on in batches.
-2. Planning small queries with less memory traffic: nearly half of that time goes to the allocator.
-3. Finding the plan of a query by its text, for programs that do not prepare.
+2. Letting several clients write at the same time, as PostgreSQL does.
+3. Doing sums of `NUMERIC` values in batches. A group by one takes 1.6 times as long as with `REAL`.

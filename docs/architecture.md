@@ -35,6 +35,8 @@ Each layer knows only the one below it. The code is in [`crates/quarry/src`](../
 
 **The planner** ([`plan/physical.rs`](../crates/quarry/src/plan/physical.rs)) decides *how* to do it. It orders joins by dynamic programming over sets of tables, as [System R](https://dl.acm.org/doi/10.1145/582095.582099) did. For each set it keeps the cheapest plan, and also dearer plans whose rows come in a useful order, since they may save a sort. Costs come from statistics that `ANALYZE` collects: the most common values, a histogram, and the number of distinct values from a HyperLogLog sketch. The same planner also [suggests indexes](decisions/0010-suggested-indexes.md), by planning a query as if they existed.
 
+**Plans are kept.** A connection remembers the plans of its last 100 statements, with parameters in place of the values in their conditions ([`again.rs`](../crates/quarry/src/again.rs)). The next statement of the same shape skips all the steps above, if [the plan is good for any value](decisions/0012-plans-that-come-back.md).
+
 ## From a plan to rows
 
 **The executor** ([`exec`](../crates/quarry/src/exec)) is a tree of operators. Each hands out one row when asked and asks its inputs only when it must, so a `LIMIT` stops all work below it. Sorts, hash tables and windows are the only operators that hold many rows. An operator can be wrapped in a probe that counts rows, time and pages. Without a request for measurements there is no probe, and so no cost.

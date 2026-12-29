@@ -10,7 +10,7 @@ Each query also runs as a prepared one, with a plan that was made for other valu
 
 The settings matter more than they seem to. A wrong rewrite rule usually shows up as two of Quarry's own plans that disagree, which says at once where to look.
 
-Random inserts, updates and deletes, with a `VACUUM` now and then, are compared in the same way, including which ones must fail and what is left after they did. Then `Database::check` walks every tree and compares each index with its table.
+Random inserts, updates and deletes, with triggers on some tables and a `VACUUM` now and then, are compared in the same way, including which ones must fail and what is left after they did. Then `Database::check` walks every tree and compares each index with its table.
 
 ```sh
 cargo test -p compare                                         # 400 seeds
@@ -28,6 +28,8 @@ Mistakes that this found, all of them in queries that looked too odd to write a 
 - An outer column that a subquery selected kept its identity, so later rules confused the two.
 - `NOT (a, b) IN (SELECT …)` forgot that the answer can be `NULL`. This came up in the first run after rows of values were added, which is what the tests are for.
 - `ROLLUP (x, y)` over a subquery that selects one column as both `x` and `y` could not tell the two apart. The new seeds of a CI run found it.
+
+A connection [keeps plans](decisions/0012-plans-that-come-back.md) for statements that differ only in their values. [Another test](../crates/quarry/tests/again.rs) sends 7,000 such statements to two databases, one of which plans each from the start, and compares results and errors.
 
 ## SQLite's own tests
 
