@@ -1068,15 +1068,19 @@ impl<'a> Planner<'a> {
             graph.sets.iter().map(|set| (set.tables, set.clone())).collect();
         let mut sets: Vec<u32> = (1..=all).filter(|s| s.count_ones() > 1).collect();
         sets.sort_by_key(|s| s.count_ones());
+        let groups = graph.groups();
         for tables in sets {
             let mut found: Option<JoinSet> = None;
+            // Nothing links whole groups, so only a cross join brings them
+            // together.
+            let whole = groups.iter().all(|g| g & tables == 0 || g & !tables == 0);
             // A cross join is a last resort, unless nothing links the parts.
             for need_link in [true, false] {
                 let mut left = (tables - 1) & tables;
                 while left > 0 {
                     let right = tables & !left;
                     let small = right.count_ones() == 1 || left.count_ones() == 1;
-                    if (count <= MAX_BUSHY || small)
+                    if (count <= MAX_BUSHY || small || whole)
                         && (!need_link || graph.is_linked(left, right))
                         && let (Some(l), Some(r)) = (best.get(&left), best.get(&right))
                     {
@@ -1088,7 +1092,7 @@ impl<'a> Planner<'a> {
                     }
                     left = (left - 1) & tables;
                 }
-                if found.is_some() || tables != all && !graph.is_isolated(tables) {
+                if found.is_some() || !whole && !graph.is_isolated(tables) {
                     break;
                 }
             }
@@ -1563,6 +1567,23 @@ impl JoinGraph<'_> {
             .others
             .iter()
             .any(|(uses, ..)| uses & left != 0 && uses & right != 0 && uses & !both == 0)
+    }
+
+    /// The tables in groups, such that no condition links one group to another.
+    fn groups(&self) -> Vec<u32> {
+        let links = self
+            .classes
+            .iter()
+            .map(|class| class.iter().map(|m| 1 << m.table).fold(0, |a, b| a | b))
+            .chain(self.others.iter().map(|(uses, ..)| *uses));
+        let mut groups: Vec<u32> = self.sets.iter().map(|set| set.tables).collect();
+        for link in links {
+            let (touched, mut rest): (Vec<_>, Vec<_>) =
+                groups.into_iter().partition(|group| group & link != 0);
+            rest.extend((!touched.is_empty()).then(|| touched.iter().fold(0, |a, b| a | b)));
+            groups = rest;
+        }
+        groups
     }
 
     /// Whether nothing links the set to any other table, so that a cross join

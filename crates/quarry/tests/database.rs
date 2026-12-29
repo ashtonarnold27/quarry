@@ -250,3 +250,20 @@ fn a_greedy_query_ends_with_an_error() {
     connection.planner.rules.decorrelate = false;
     assert_eq!(number(&mut connection, sql), 1);
 }
+
+/// Pairs of tables that nothing links to other pairs. Up to eight tables the
+/// planner tries every shape of tree, then only some, and then it is greedy.
+#[test]
+fn tables_can_fall_into_groups() {
+    let database = bank();
+    let mut connection = database.connect();
+    for pairs in 1..=8 {
+        let tables: Vec<_> = (0..pairs * 2).map(|i| format!("accounts AS t{i}")).collect();
+        let links: Vec<_> = (0..pairs)
+            .map(|p| format!("t{0}.id = t{1}.id AND t{1}.id <= 2", 2 * p, 2 * p + 1))
+            .collect();
+        let sql =
+            format!("SELECT count(*) FROM {} WHERE {}", tables.join(", "), links.join(" AND "));
+        assert_eq!(number(&mut connection, &sql), 1 << pairs);
+    }
+}
