@@ -115,6 +115,7 @@ export interface Table {
   analyzed: boolean;
   columns: Column[];
   indexes: Index[];
+  triggers: { name: string; sql: string }[];
   sql: string;
 }
 

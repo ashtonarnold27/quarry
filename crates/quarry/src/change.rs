@@ -13,8 +13,9 @@ use crate::error::{Result, err, fail};
 use crate::exec::eval::{Env, NoEnv};
 use crate::plan::Scalar;
 use crate::plan::bind::{Binder, Goal};
-use crate::sql::ast::OnDelete;
+use crate::sql::ast::{CreateTrigger, OnDelete};
 use crate::storage::txn::Txn;
+use crate::trigger::Change;
 use crate::util::{FastMap, FastSet};
 use crate::value::{Row, Value};
 
@@ -32,6 +33,8 @@ pub struct Changes<'a> {
     /// Rows that are gone or have another key now, which others may refer to.
     /// The flag says that the row was deleted.
     gone: Vec<(Arc<Table>, Row, bool)>,
+    /// What triggers want to know about.
+    pub changes: Vec<Change>,
 }
 
 pub struct Updated {
@@ -59,6 +62,7 @@ impl<'a> Changes<'a> {
             next_rowid: FastMap::default(),
             wanted: FastSet::default(),
             gone: Vec::new(),
+            changes: Vec::new(),
         }
     }
 
@@ -77,7 +81,17 @@ impl<'a> Changes<'a> {
         }
         self.check_row(table, row)?;
         self.put(table, rowid, row, None)?;
+        self.note(table, None, Some(row), &[]);
         Ok(rowid)
+    }
+
+    /// Keeps a change if a trigger is for it.
+    fn note(&mut self, table: &Arc<Table>, old: Option<&Row>, new: Option<&Row>, set: &[usize]) {
+        let is_for = |t: &Arc<CreateTrigger>| t.is_for(table, old.is_some(), new.is_some(), set);
+        if table.triggers.iter().any(is_for) {
+            let (old, new) = (old.cloned(), new.cloned());
+            self.changes.push(Change { table: table.clone(), old, new, set: set.to_vec() });
+        }
     }
 
     /// One more than the highest row id so far.
@@ -97,7 +111,13 @@ impl<'a> Changes<'a> {
     }
 
     /// Changes rows together, so that values can move from one to another.
-    pub fn update(&mut self, table: &Arc<Table>, rows: &mut [Updated]) -> Result<()> {
+    /// `set` are the columns that were asked to change.
+    pub fn update(
+        &mut self,
+        table: &Arc<Table>,
+        rows: &mut [Updated],
+        set: &[usize],
+    ) -> Result<()> {
         for change in rows.iter_mut() {
             if let Some(column) = table.rowid_column
                 && change.new[column].is_null()
@@ -124,6 +144,7 @@ impl<'a> Changes<'a> {
             if self.is_parent(table) {
                 self.gone.push((table.clone(), change.old.clone(), false));
             }
+            self.note(table, Some(&change.old), Some(&change.new), set);
             change.rowid = rowid;
         }
         // The highest id may have moved.
@@ -145,6 +166,7 @@ impl<'a> Changes<'a> {
                 index.tree().delete(self.txn, &index_key(table, index, &row, rowid)?)?;
             }
         }
+        self.note(table, Some(&row), None, &[]);
         if self.is_parent(table) {
             self.gone.push((table.clone(), row, true));
         }
@@ -365,7 +387,7 @@ impl<'a> Changes<'a> {
                         Updated { rowid, old, new }
                     })
                     .collect();
-                self.update(child, &mut rows)
+                self.update(child, &mut rows, &key.columns)
             }
             _ => {
                 let count = orphans.len();

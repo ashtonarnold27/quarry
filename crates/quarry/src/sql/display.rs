@@ -465,6 +465,28 @@ impl Display for Statement {
                 }
                 f.write_str(")")
             }
+            Self::CreateTrigger(trigger) => {
+                let maybe = if trigger.if_not_exists { "IF NOT EXISTS " } else { "" };
+                write!(f, "CREATE TRIGGER {maybe}{} AFTER ", trigger.name)?;
+                for (i, event) in trigger.events.iter().enumerate() {
+                    f.write_str(if i == 0 { "" } else { " OR " })?;
+                    match event {
+                        TriggerEvent::Insert => f.write_str("INSERT")?,
+                        TriggerEvent::Delete => f.write_str("DELETE")?,
+                        TriggerEvent::Update(columns) if columns.is_empty() => {
+                            f.write_str("UPDATE")?;
+                        }
+                        TriggerEvent::Update(columns) => {
+                            write!(f, "UPDATE OF {}", commas(columns))?;
+                        }
+                    }
+                }
+                write!(f, " ON {} FOR EACH ROW", trigger.table)?;
+                trigger.when.iter().try_for_each(|when| write!(f, " WHEN ({when})"))?;
+                f.write_str(" BEGIN")?;
+                trigger.body.iter().try_for_each(|statement| write!(f, " {statement};"))?;
+                f.write_str(" END")
+            }
             Self::CreateTableAs { name, if_not_exists, query } => {
                 let maybe = if *if_not_exists { "IF NOT EXISTS " } else { "" };
                 write!(f, "CREATE TABLE {maybe}{name} AS {query}")

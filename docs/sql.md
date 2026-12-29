@@ -43,6 +43,7 @@ Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORD
 - `CREATE INDEX … (day DESC, name)` for mixed orders
 - Rows of values: `(year, month) > (2024, 5)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT …)`
 - `VARCHAR(20)`, which is a `TEXT` with a `CHECK` on its length
+- `CREATE TRIGGER … AFTER INSERT OR UPDATE OF price ON tickets WHEN (…) BEGIN …; END`, which runs statements for each row that changes, with `OLD` and `NEW`. `RAISE(ABORT, 'message')` in one undoes the whole statement. In `psql`, write `\;` between the statements of a trigger.
 - `ALTER TABLE` to add or drop a column, rename a column or the table, set or drop `NOT NULL`, or add a `CHECK` or `FOREIGN KEY`, which are checked against the rows that are there
 - `SERIAL` and `GENERATED … AS IDENTITY` for an integer primary key
 - `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, and `REFERENCES` with `ON DELETE CASCADE`, `SET NULL` or `RESTRICT`
@@ -63,4 +64,4 @@ The tables `quarry_tables`, `quarry_columns` and `quarry_indexes` describe the d
 
 ## Not there
 
-Triggers and time zones. A database file belongs to one process at a time.
+Time zones, stored functions and triggers that run `BEFORE` a change. A database file belongs to one process at a time.

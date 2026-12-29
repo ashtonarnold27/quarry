@@ -41,6 +41,20 @@ pub fn change(
             catalog.views.insert(view.name.clone(), Arc::new(view));
             done
         }
+        Statement::CreateTrigger(definition) => {
+            if definition.if_not_exists && catalog.trigger(&definition.name.name).is_some() {
+                return Ok((catalog, format!("Trigger {} exists already", definition.name)));
+            }
+            catalog.check_free(&definition.name)?;
+            definition.check(&catalog)?;
+            let trigger = CreateTrigger { if_not_exists: false, ..definition.clone() };
+            catalog::save_trigger(txn, &trigger)?;
+            let triggers = &mut catalog.table_mut(&trigger.table)?.triggers;
+            let place = triggers.partition_point(|other| other.name.name < trigger.name.name);
+            let done = format!("Created trigger {}", trigger.name);
+            triggers.insert(place, Arc::new(trigger));
+            done
+        }
         Statement::Drop { kind, name, if_exists } => {
             drop_object(txn, &mut catalog, *kind, name, *if_exists)?
         }
@@ -191,6 +205,7 @@ fn drop_object(
         ObjectKind::Table => catalog.tables.contains_key(key),
         ObjectKind::Index => catalog.index(key).is_some(),
         ObjectKind::View => catalog.views.contains_key(key),
+        ObjectKind::Trigger => catalog.trigger(key).is_some(),
     };
     if !exists {
         if if_exists {
@@ -209,6 +224,9 @@ fn drop_object(
             for index in &table.indexes {
                 index.tree().destroy(txn)?;
                 catalog::remove(txn, "index", &index.name)?;
+            }
+            for trigger in &table.triggers {
+                catalog::remove(txn, "trigger", &trigger.name.name)?;
             }
             table.tree().destroy(txn)?;
             catalog::remove(txn, "stats", key)?;
@@ -230,6 +248,10 @@ fn drop_object(
             }
         }
         ObjectKind::View => drop(catalog.views.remove(key)),
+        ObjectKind::Trigger => {
+            let table = catalog.trigger(key).expect("it exists").table.clone();
+            catalog.table_mut(&table)?.triggers.retain(|trigger| trigger.name != *name);
+        }
     }
     catalog::remove(txn, kind.name(), key)?;
     Ok(format!("Dropped {} {name}", kind.name()))
@@ -328,6 +350,7 @@ fn constrain(
     let mut new = Table::from_definition(&definition, table.root)?;
     new.indexes.clone_from(&table.indexes);
     new.computed.clone_from(&table.computed);
+    new.triggers.clone_from(&table.triggers);
     new.stats.clone_from(&table.stats);
     let new = Arc::new(new);
     bind_checks(catalog, &new)?;
@@ -354,6 +377,7 @@ fn add_column(
     let mut new = Table::from_definition(&definition, table.root)?;
     new.indexes.clone_from(&table.indexes);
     new.computed.clone_from(&table.computed);
+    new.triggers.clone_from(&table.triggers);
     let default = &new.columns[new.columns.len() - 1].default;
     let is_empty = {
         let mut cursor = table.tree().cursor();
@@ -443,6 +467,7 @@ fn drop_column(
         };
         new.indexes.push(Arc::new(index));
     }
+    new.triggers.clone_from(&table.triggers);
     let new = Arc::new(new);
 
     // Every row is written again without the column, some at a time.
@@ -471,7 +496,7 @@ fn drop_column(
         }
     }
 
-    let working = working_views(catalog);
+    let working = working(catalog);
     // The old statistics count the column.
     catalog::remove(txn, "stats", &table.name)?;
     catalog::save_table(txn, &new)?;
@@ -542,7 +567,7 @@ fn rename(
     in_expr: &dyn Fn(&mut Option<Ident>, &mut Ident),
     mut change: impl FnMut(&mut CreateTable),
 ) -> Result<()> {
-    let working = working_views(catalog);
+    let working = working(catalog);
     let old = std::mem::take(&mut catalog.tables);
     for table in old.values() {
         let mut definition = table.definition.clone();
@@ -586,6 +611,12 @@ fn rename(
             catalog::save_index(txn, &new, &index)?;
             new.indexes.push(Arc::new(index));
         }
+        for trigger in &table.triggers {
+            let table = Ident::new(&new.name);
+            let trigger = CreateTrigger { table, ..(**trigger).clone() };
+            catalog::save_trigger(txn, &trigger)?;
+            new.triggers.push(Arc::new(trigger));
+        }
         catalog.tables.insert(new.name.clone(), Arc::new(new));
     }
     still_working(catalog, &working)
@@ -595,17 +626,26 @@ fn try_view(catalog: &Catalog, view: &View) -> Result<()> {
     Binder::new(catalog, &[]).query(&view.query).map(drop)
 }
 
-fn working_views(catalog: &Catalog) -> Vec<Arc<View>> {
-    catalog.views.values().filter(|v| try_view(catalog, v).is_ok()).cloned().collect()
+/// The names of all views and triggers that can be used.
+fn working(catalog: &Catalog) -> Vec<(ObjectKind, String)> {
+    let views = catalog.views.values().filter(|v| try_view(catalog, v).is_ok());
+    let views = views.map(|view| (ObjectKind::View, view.name.clone()));
+    let triggers = catalog.tables.values().flat_map(|table| &table.triggers);
+    let triggers = triggers.filter(|trigger| trigger.check(catalog).is_ok());
+    views.chain(triggers.map(|t| (ObjectKind::Trigger, t.name.name.clone()))).collect()
 }
 
-/// Refuses a change that breaks a view.
-fn still_working(catalog: &Catalog, views: &[Arc<View>]) -> Result<()> {
-    for view in views {
-        if let Err(error) = try_view(catalog, view) {
-            let name = &view.name;
-            return Err(err!(Name, "view {name} would stop working: {}", error.message())
-                .hint(format!("drop view {name} first, and create it again after")));
+/// Refuses a change that breaks a view or a trigger.
+fn still_working(catalog: &Catalog, working: &[(ObjectKind, String)]) -> Result<()> {
+    for (kind, name) in working {
+        let result = match catalog.trigger(name) {
+            Some(trigger) => trigger.check(catalog),
+            None => try_view(catalog, &catalog.views[name]),
+        };
+        if let Err(error) = result {
+            let kind = kind.name();
+            return Err(err!(Name, "{kind} {name} would stop working: {}", error.message())
+                .hint(format!("drop {kind} {name} first, and create it again after")));
         }
     }
     Ok(())

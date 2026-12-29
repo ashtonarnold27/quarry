@@ -87,6 +87,11 @@ function TableItem({ table }: { table: Table }) {
                 {index.filter && <> where {index.filter}</>}
               </li>
             ))}
+          {table.triggers.map((trigger) => (
+            <li key={trigger.name} className="index" title={trigger.sql}>
+              trigger {trigger.name}
+            </li>
+          ))}
         </ul>
       )}
     </li>

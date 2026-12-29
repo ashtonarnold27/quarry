@@ -49,6 +49,8 @@ pub struct Table {
     pub indexes: Vec<Arc<Index>>,
     /// What its indexes hold besides columns.
     pub computed: Vec<Computed>,
+    /// Sorted by name, which is the order in which they run.
+    pub triggers: Vec<Arc<CreateTrigger>>,
     pub stats: Option<Arc<TableStats>>,
     pub definition: CreateTable,
 }
@@ -152,6 +154,7 @@ impl Table {
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             computed: Vec::new(),
+            triggers: Vec::new(),
             stats: None,
             definition: definition.clone(),
         };
@@ -552,6 +555,13 @@ impl Catalog {
                     return Ok(());
                 }
             }
+            ("trigger", [Value::Text(sql)]) => {
+                if let Statement::CreateTrigger(trigger) = parse_one(sql)? {
+                    // They come in the order of their names.
+                    self.table_mut(&trigger.table)?.triggers.push(Arc::new(trigger));
+                    return Ok(());
+                }
+            }
             ("stats", row) => {
                 self.table_mut(&Ident::new(name))?.stats = Some(Arc::new(TableStats::decode(row)?));
                 return Ok(());
@@ -590,7 +600,11 @@ impl Catalog {
         self.tables.values().flat_map(|t| &t.indexes).find(|i| i.name == name)
     }
 
-    /// Tables, indexes and views share one set of names.
+    pub fn trigger(&self, name: &str) -> Option<&Arc<CreateTrigger>> {
+        self.tables.values().flat_map(|t| &t.triggers).find(|t| t.name.name == name)
+    }
+
+    /// Tables, indexes, views and triggers share one set of names.
     pub fn check_free(&self, name: &Ident) -> Result<()> {
         let kind = if self.tables.contains_key(&name.name) {
             "table"
@@ -598,6 +612,8 @@ impl Catalog {
             "view"
         } else if self.index(&name.name).is_some() {
             "index"
+        } else if self.trigger(&name.name).is_some() {
+            "trigger"
         } else {
             return Ok(());
         };
@@ -648,6 +664,11 @@ pub fn save_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
     let root = Value::Integer(index.root.into());
     let row = [root, Value::Boolean(index.automatic), Value::text(sql.to_string())];
     put(txn, "index", &index.name, &row)
+}
+
+pub fn save_trigger(txn: &mut Txn, trigger: &CreateTrigger) -> Result<()> {
+    let sql = Statement::CreateTrigger(trigger.clone()).to_string();
+    put(txn, "trigger", &trigger.name.name, &[Value::text(sql)])
 }
 
 pub fn save_view(txn: &mut Txn, view: &View) -> Result<()> {

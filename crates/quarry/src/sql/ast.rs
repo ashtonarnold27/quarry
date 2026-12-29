@@ -396,6 +396,7 @@ pub enum Statement {
     },
     CreateIndex(CreateIndex),
     CreateView(CreateView),
+    CreateTrigger(CreateTrigger),
     Drop {
         kind: ObjectKind,
         name: Ident,
@@ -433,6 +434,7 @@ pub enum ObjectKind {
     Table,
     Index,
     View,
+    Trigger,
 }
 
 impl ObjectKind {
@@ -441,6 +443,7 @@ impl ObjectKind {
             Self::Table => "table",
             Self::Index => "index",
             Self::View => "view",
+            Self::Trigger => "trigger",
         }
     }
 }
@@ -453,6 +456,25 @@ pub enum TableChange {
     DropColumn(Ident),
     SetNotNull { column: Ident, not_null: bool },
     AddConstraint(TableConstraint),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateTrigger {
+    pub name: Ident,
+    pub if_not_exists: bool,
+    pub table: Ident,
+    /// What sets it off.
+    pub events: Vec<TriggerEvent>,
+    pub when: Option<Expr>,
+    pub body: Vec<Statement>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TriggerEvent {
+    Insert,
+    /// With the columns that must be among the changed ones, if there are any.
+    Update(Vec<Ident>),
+    Delete,
 }
 
 #[derive(Clone, Debug, PartialEq)]

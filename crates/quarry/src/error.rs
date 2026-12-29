@@ -109,6 +109,14 @@ impl Error {
         self
     }
 
+    /// Notes that it happened in a trigger, whose text the reader does not see.
+    #[must_use]
+    pub(crate) fn inside(mut self, trigger: &str) -> Self {
+        self.0.span = None;
+        self.0.hint.get_or_insert_with(|| format!("this happened in trigger {trigger}"));
+        self
+    }
+
     pub fn kind(&self) -> ErrorKind {
         self.0.kind
     }

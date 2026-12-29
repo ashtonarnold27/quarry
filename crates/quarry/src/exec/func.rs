@@ -38,6 +38,7 @@ pub enum Function {
     Numeric,
     Power,
     Quarter,
+    Raise,
     Random,
     Repeat,
     Replace,
@@ -131,6 +132,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Numeric "numeric" [Arg::Is(Type::Decimal), INTEGER, INTEGER] 0 false "The number with so many decimal places, or an error if it has more digits than allowed, as for NUMERIC(10, 2)";
     Power "power" [REAL, REAL] 0 false "The first number raised to the second";
     Quarter "quarter" [Arg::Moment] 0 false "The quarter, from 1 to 4";
+    Raise "raise" [TEXT] 0 false "Ends the statement with this error";
     Random "random" [] 0 false "A random number from 0 up to 1";
     Repeat "repeat" [TEXT, INTEGER] 0 false "The text several times over";
     Replace "replace" [TEXT, TEXT, TEXT] 0 false "The first text with the second changed to the third";
@@ -193,7 +195,7 @@ impl Function {
     }
 
     pub fn is_volatile(self) -> bool {
-        self == Self::Random
+        matches!(self, Self::Random | Self::Raise)
     }
 
     /// Whether the result depends on nothing but the arguments.
@@ -211,6 +213,7 @@ impl Function {
                 | Lpad
                 | Numeric
                 | Power
+                | Raise
                 | Repeat
                 | Replace
                 | Round
@@ -227,6 +230,8 @@ impl Function {
                 return args.iter().find_map(|t| *t);
             }
             Ceil | Floor | Round | Trunc => return args[0].or(Some(Type::Real)),
+            // Whatever stands next to it decides.
+            Raise => return None,
             Exp | Ln | Power | Random | Sqrt => Type::Real,
             Numeric => Type::Decimal,
             Day | DayOfWeek | DayOfYear | Hour | Instr | Length | Minute | Month | Quarter
@@ -259,6 +264,10 @@ impl Function {
             }
             Random => return Ok(Value::Real(env.random())),
             Now => return Ok(Value::Timestamp(env.now())),
+            Raise => {
+                let message = args[0].to_string();
+                fail!(Constraint, "{message}")
+            }
             _ => {}
         }
         if args.iter().any(Value::is_null) {

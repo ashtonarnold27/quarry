@@ -94,6 +94,15 @@ fn serve(database: Database, address: &str) -> ExitCode {
     }
 }
 
+/// Whether the text ends in the middle of a trigger, whose statements end with
+/// a semicolon too.
+fn in_trigger(sql: &str) -> bool {
+    let words = sql.to_lowercase().replace(';', " ; ");
+    let words: Vec<_> = words.split_whitespace().collect();
+    let begins = words.windows(2).rposition(|pair| pair == ["create", "trigger"]);
+    begins.is_some_and(|at| !words[at..].windows(3).any(|end| end == [";", "end", ";"]))
+}
+
 impl Shell {
     /// Reads statements until the input ends. From a script, stops at the first
     /// error.
@@ -126,7 +135,7 @@ impl Shell {
             sql.push('\n');
             if sql.trim().is_empty() {
                 sql.clear();
-            } else if line.trim_end().ends_with(';') {
+            } else if line.trim_end().ends_with(';') && !in_trigger(&sql) {
                 let ok = self.run(&std::mem::take(&mut sql));
                 if !ok && !interactive {
                     return false;

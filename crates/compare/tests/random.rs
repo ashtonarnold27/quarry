@@ -165,7 +165,9 @@ fn changes_agree_with_sqlite() {
         let database = Database::in_memory();
         let mut connection = database.connect();
         let theirs = sqlite();
-        for statement in generator.setup() {
+        let mut statements = generator.setup();
+        statements.extend(generator.triggers());
+        for statement in statements {
             let same = in_sqlite(&statement);
             theirs.execute_batch(&same).map_err(|e| format!("{statement}: {e}"))?;
             connection.execute(&statement).map_err(|e| format!("{statement}: {e}"))?;
@@ -189,11 +191,21 @@ fn changes_agree_with_sqlite() {
             if expected.is_ok() != got.is_ok() {
                 return Err(format!("{statement}\nQuarry: {got:?}\nSQLite: {expected:?}"));
             }
-            for table in TABLES {
-                let all = format!("SELECT * FROM {table} ORDER BY id");
+            let tables = TABLES.map(|table| format!("SELECT * FROM {table} ORDER BY id"));
+            let written = [
+                "SELECT * FROM totals ORDER BY id".into(),
+                "SELECT what, a, b, count(*) FROM seen GROUP BY what, a, b ORDER BY what".into(),
+            ];
+            for all in tables.into_iter().chain(written) {
                 let rows = connection.query(&all).map(plain).map_err(|e| e.to_string())?;
                 let expected = sqlite_rows(&theirs, &all).map_err(|e| e.to_string())?;
-                compare(&rows, &expected, &[0]).map_err(|e| format!("{e} after\n{statement}"))?;
+                compare(&rows, &expected, &[0]).map_err(|e| {
+                    format!(
+                        "{e} after\n{statement}\nQuarry:\n{}\nSQLite:\n{}",
+                        show(&rows),
+                        show(&expected)
+                    )
+                })?;
             }
             database.check().map_err(|e| format!("{e} after\n{statement}"))?;
         }

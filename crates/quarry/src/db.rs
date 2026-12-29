@@ -8,12 +8,12 @@ use std::time::{Duration, SystemTime};
 
 use crate::catalog::{self, Catalog, Table};
 use crate::change::{Changes, Updated, check_table};
-use crate::error::{ErrorKind, Result, err, fail};
+use crate::error::{Error, ErrorKind, Result, err, fail};
 use crate::exec::RunOptions;
 use crate::exec::build::{Execution, Measured};
 use crate::exec::eval::Env;
 use crate::explain::Report;
-use crate::plan::bind::{Binder, BoundQuery, Goal};
+use crate::plan::bind::{Binder, BoundQuery, Goal, RowNames};
 use crate::plan::physical::{PlannerOptions, QueryPlan, plan};
 use crate::plan::rules::optimize;
 use crate::plan::stats::TableStats;
@@ -28,7 +28,8 @@ use crate::storage::page::PAGE_SIZE;
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::txn::Txn;
 use crate::storage::wal::Recovery;
-use crate::util::{FastSet, Rng};
+use crate::trigger::{Change, MOST_NESTED};
+use crate::util::{FastMap, FastSet, Rng};
 use crate::vacuum::vacuum;
 use crate::value::{Row, Type, Value};
 
@@ -438,6 +439,8 @@ impl Connection {
             interrupt: &self.interrupt,
             seed: self.seed,
             now: self.session.as_ref().map_or_else(|| (self.now)(), |session| session.now),
+            row: None,
+            depth: 0,
         };
         if let Some(session) = &mut self.session {
             let result = run(&runner, session);
@@ -599,9 +602,23 @@ struct Runner<'a> {
     interrupt: &'a AtomicBool,
     seed: u64,
     now: i64,
+    /// The row that `OLD` and `NEW` are, inside of a trigger. Its values are
+    /// the parameters.
+    row: Option<RowNames<'a>>,
+    /// How many triggers led here.
+    depth: usize,
 }
 
-impl Runner<'_> {
+impl<'a> Runner<'a> {
+    fn binder<'b>(&self, catalog: &'b Catalog) -> Binder<'b>
+    where
+        'a: 'b,
+    {
+        let mut binder = Binder::new(catalog, self.params);
+        binder.row = self.row;
+        binder
+    }
+
     fn run(
         &self,
         session: &mut Session,
@@ -609,7 +626,7 @@ impl Runner<'_> {
     ) -> Result<(Outcome, Option<Report>)> {
         match statement {
             Statement::Query(query) => {
-                let mut binder = Binder::new(&session.catalog, self.params);
+                let mut binder = self.binder(&session.catalog);
                 let bound = binder.query(query)?;
                 let (rows, fields, report) = self.query(&session.txn, bound, binder)?;
                 Ok((Outcome::Rows { fields, rows }, Some(report)))
@@ -732,7 +749,7 @@ impl Runner<'_> {
             let runner = Runner { watch: Watch { clock: Some(clock), ..self.watch }, ..*self };
             runner.run(session, statement)?.1
         } else {
-            let mut binder = Binder::new(&catalog, self.params);
+            let mut binder = self.binder(&catalog);
             let bound = match statement {
                 Statement::Query(query) => Some(binder.query(query)?),
                 Statement::Insert(insert) => {
@@ -769,7 +786,7 @@ impl Runner<'_> {
     ) -> Result<(Outcome, Option<Report>)> {
         let (catalog, txn) = (&session.catalog, &session.txn);
         let bind = |catalog: &Catalog| {
-            let mut binder = Binder::new(catalog, self.params);
+            let mut binder = self.binder(catalog);
             let bound = match statement {
                 Statement::Query(query) => binder.query(query)?,
                 Statement::Update(u) => binder.change(catalog.table(&u.table)?, u)?.0,
@@ -814,7 +831,7 @@ impl Runner<'_> {
         if if_not_exists && session.catalog.tables.contains_key(&name.name) {
             return Ok((Outcome::Done(format!("Table {name} exists already")), None));
         }
-        let mut binder = Binder::new(&session.catalog, self.params);
+        let mut binder = self.binder(&session.catalog);
         let bound = binder.query(query)?;
         let (rows, fields, report) = self.query(&session.txn, bound, binder)?;
         let column = |field: &Field| ColumnDef {
@@ -858,7 +875,7 @@ impl Runner<'_> {
         let table = catalog.table(&insert.table)?.clone();
         let targets = insert_targets(&table, &insert.columns)?;
         let returning = self.returning(&catalog, &table, &None, &insert.returning)?;
-        let mut binder = Binder::new(&catalog, self.params);
+        let mut binder = self.binder(&catalog);
         let conflict = match &insert.on_conflict {
             Some(conflict) => Some(bind_conflict(&mut binder, &table, conflict)?),
             None => None,
@@ -901,7 +918,8 @@ impl Runner<'_> {
                     new[*column] = expr.eval(&both, &env)?;
                 }
                 let mut update = [Updated { rowid, old, new }];
-                changes.update(&table, &mut update)?;
+                let set: Vec<_> = set.iter().map(|(column, _)| *column).collect();
+                changes.update(&table, &mut update, &set)?;
                 let [update] = update;
                 changed.push(update.new);
                 continue;
@@ -910,7 +928,10 @@ impl Runner<'_> {
             changed.push(row);
         }
         changes.finish()?;
-        Ok((self.outcome(&table, returning, &changed, &env)?, report))
+        let changes = std::mem::take(&mut changes.changes);
+        let outcome = self.outcome(&table, returning, &changed, &env)?;
+        self.fire(session, &changes)?;
+        Ok((outcome, report))
     }
 
     fn update(
@@ -925,7 +946,7 @@ impl Runner<'_> {
         let (rows, targets, report) = match known {
             Some(plan) => (self.execute(&session.txn, plan)?.0, plan.targets.clone(), None),
             None => {
-                let mut binder = Binder::new(&catalog, self.params);
+                let mut binder = self.binder(&catalog);
                 let (bound, targets) = binder.change(&table, update)?;
                 let (rows, _, report) = self.query(&session.txn, bound, binder)?;
                 (rows, targets, Some(report))
@@ -942,10 +963,13 @@ impl Runner<'_> {
         }
         let env = self.env();
         let mut changes = Changes::new(&mut session.txn, catalog, &env);
-        changes.update(&table, &mut changed)?;
+        changes.update(&table, &mut changed, &targets)?;
         changes.finish()?;
+        let changes = std::mem::take(&mut changes.changes);
         let rows: Vec<_> = changed.into_iter().map(|change| change.new).collect();
-        Ok((self.outcome(&table, returning, &rows, &env)?, report))
+        let outcome = self.outcome(&table, returning, &rows, &env)?;
+        self.fire(session, &changes)?;
+        Ok((outcome, report))
     }
 
     fn delete(
@@ -960,7 +984,7 @@ impl Runner<'_> {
         let (rows, report) = match known {
             Some(plan) => (self.execute(&session.txn, plan)?.0, None),
             None => {
-                let mut binder = Binder::new(&catalog, self.params);
+                let mut binder = self.binder(&catalog);
                 let (bound, _) = binder.removal(&table, delete)?;
                 let (rows, _, report) = self.query(&session.txn, bound, binder)?;
                 (rows, Some(report))
@@ -975,7 +999,67 @@ impl Runner<'_> {
             removed.push(old);
         }
         changes.finish()?;
-        Ok((self.outcome(&table, returning, &removed, &env)?, report))
+        let changes = std::mem::take(&mut changes.changes);
+        let outcome = self.outcome(&table, returning, &removed, &env)?;
+        self.fire(session, &changes)?;
+        Ok((outcome, report))
+    }
+
+    /// Runs the triggers that some changes set off.
+    fn fire(&self, session: &mut Session, changes: &[Change]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if self.depth == MOST_NESTED {
+            let error = err!(Runtime, "triggers set each other off more than {MOST_NESTED} times");
+            return Err(error.hint("a WHEN can end that"));
+        }
+        let catalog = session.catalog.clone();
+        let env = self.env();
+        // Each statement is planned once, for all rows.
+        let mut plans: FastMap<(String, usize), Option<Planned>> = FastMap::default();
+        for (number, change) in changes.iter().enumerate() {
+            let (old, new) = (change.old.is_some(), change.new.is_some());
+            let params = change.params();
+            for trigger in &change.table.triggers {
+                if !trigger.is_for(&change.table, old, new, &change.set) {
+                    continue;
+                }
+                let runner = Runner {
+                    params: &params,
+                    watch: Watch::default(),
+                    seed: self.seed.wrapping_mul(0x9E37_79B9).wrapping_add(number as u64),
+                    row: Some(trigger.names(&change.table)),
+                    depth: self.depth + 1,
+                    ..*self
+                };
+                let mut run = || {
+                    if let Some(when) = &trigger.when
+                        && !runner.binder(&catalog).row_condition(when)?.is_true(&[], &env)?
+                    {
+                        return Ok(());
+                    }
+                    for (i, statement) in trigger.body.iter().enumerate() {
+                        let key = (trigger.name.name.clone(), i);
+                        let plan = plans.entry(key).or_insert_with(|| {
+                            let mut binder = runner.binder(&catalog);
+                            binder.reusable = true;
+                            runner.plan_statement(&session.txn, statement, binder).ok()
+                        });
+                        match (statement, plan.as_ref()) {
+                            (Statement::Insert(insert), _) => drop(runner.insert(session, insert)?),
+                            (Statement::Update(u), plan) => drop(runner.update(session, u, plan)?),
+                            (Statement::Delete(d), plan) => drop(runner.delete(session, d, plan)?),
+                            (_, Some(plan)) => drop(runner.execute(&session.txn, plan)?),
+                            (statement, None) => drop(runner.run(session, statement)?),
+                        }
+                    }
+                    Ok(())
+                };
+                run().map_err(|error: Error| error.inside(&trigger.name.name))?;
+            }
+        }
+        Ok(())
     }
 
     fn returning(
@@ -988,7 +1072,7 @@ impl Runner<'_> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        Binder::new(catalog, self.params).returning(table, alias.as_ref(), items)
+        self.binder(catalog).returning(table, alias.as_ref(), items)
     }
 
     fn outcome(

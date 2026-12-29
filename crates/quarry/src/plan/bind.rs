@@ -84,12 +84,22 @@ enum CteKind {
     },
 }
 
+/// What `OLD` and `NEW` stand for in a trigger.
+#[derive(Clone, Copy)]
+pub struct RowNames<'a> {
+    pub table: &'a Table,
+    pub old: bool,
+    pub new: bool,
+}
+
 pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     params: &'a [Value],
     /// The plan will run again with other parameters, so their values must not
     /// become a part of it. `NULL` may, because it changes types.
     pub reusable: bool,
+    /// The row that set a trigger off, whose columns are the parameters.
+    pub row: Option<RowNames<'a>>,
     /// Instead of values, parameters have a column each, to find out what type
     /// they need. Such a plan cannot run.
     pub open: Option<Vec<ColId>>,
@@ -183,6 +193,7 @@ impl<'a> Binder<'a> {
             catalog,
             params,
             reusable: false,
+            row: None,
             open: None,
             columns: Columns::default(),
             ctes: Vec::new(),
@@ -224,6 +235,32 @@ impl<'a> Binder<'a> {
             };
         }
         Ok(BoundQuery { plan, outputs })
+    }
+
+    /// A column of `OLD` or `NEW`, which come one after the other.
+    fn of_changed_row(&self, which: &Ident, name: &Ident) -> Result<Scalar> {
+        let row = self.row.expect("it was asked for");
+        let is_new = which.name == "new";
+        if !(if is_new { row.new } else { row.old }) {
+            let (what, has) = if is_new { ("DELETE", "NEW") } else { ("INSERT", "OLD") };
+            return Err(err!(Name, "a trigger for {what} has no {has} row").at(which.span));
+        }
+        let column = row.table.column(name)?;
+        let place = if is_new { row.table.columns.len() + column } else { column };
+        Ok(match self.params.get(place) {
+            Some(value) if !self.reusable => Scalar::Const(value.clone()),
+            _ => Scalar::Param(place, row.table.columns[column].ty),
+        })
+    }
+
+    /// Binds the `WHEN` of a trigger.
+    pub fn row_condition(&mut self, when: &Expr) -> Result<Scalar> {
+        let condition = self.condition(when, &Scope::default(), &mut Calls::none("WHEN"))?;
+        if condition.has_subquery() {
+            let error = err!(Unsupported, "WHEN cannot contain a subquery").at(when.span);
+            return Err(error.hint("put it into the WHERE of a statement of the trigger"));
+        }
+        Ok(condition)
     }
 
     fn row_count(&mut self, expr: Option<&Expr>) -> Result<Option<u64>> {
@@ -1156,6 +1193,18 @@ impl<'a> Binder<'a> {
                     })
                     .collect(),
             ),
+            "quarry_triggers" => (
+                &[("name", Text), ("table_name", Text), ("sql", Text)],
+                tables
+                    .flat_map(|t| {
+                        t.triggers.iter().map(|trigger| {
+                            let sql = ast::Statement::CreateTrigger((**trigger).clone());
+                            let name = Value::text(&*trigger.name.name);
+                            vec![name, Value::text(&*t.name), Value::text(sql.to_string())]
+                        })
+                    })
+                    .collect(),
+            ),
             "quarry_indexes" => (
                 &[
                     ("name", Text),
@@ -1504,6 +1553,11 @@ impl<'a> Binder<'a> {
                 },
                 None => fail!(Name, "parameter ${} has no value", index + 1),
             },
+            ExprKind::Column { table: Some(table), name }
+                if self.row.is_some() && (table.name == "old" || table.name == "new") =>
+            {
+                self.of_changed_row(table, name)?
+            }
             ExprKind::Column { table, name } => {
                 Scalar::Column(lookup(scope, table.as_ref(), name)?)
             }

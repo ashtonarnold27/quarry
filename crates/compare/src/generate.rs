@@ -177,6 +177,64 @@ impl Generator {
         statements
     }
 
+    /// Tables that only triggers write to, and those triggers. What they do
+    /// does not depend on the order in which rows change.
+    pub fn triggers(&mut self) -> Vec<String> {
+        let mut statements = vec![
+            "CREATE TABLE seen (what TEXT, a INTEGER, b TEXT)".into(),
+            "CREATE TABLE totals (id INTEGER PRIMARY KEY, times INTEGER, sum INTEGER)".into(),
+        ];
+        for i in 0..self.below(5) {
+            let table = self.pick(&TABLES);
+            let event =
+                self.pick(&["INSERT", "DELETE", "UPDATE", "UPDATE OF k", "UPDATE OF n, id"]);
+            let rows: &[&str] = match event {
+                "INSERT" => &["NEW"],
+                "DELETE" => &["OLD"],
+                _ => &["NEW", "OLD"],
+            };
+            let columns = |row: &&str| COLUMNS.map(|(name, ty)| (format!("{row}.{name}"), ty));
+            let scope: Scope = rows.iter().flat_map(columns).collect();
+            let when = if self.chance(40) {
+                format!(" WHEN {}", self.condition(&scope, 0))
+            } else {
+                String::new()
+            };
+            let mut body = String::new();
+            for _ in 0..1 + self.below(2) {
+                let (number, text) =
+                    (self.expr(Ty::Int, &scope, 0), self.expr(Ty::Text, &scope, 0));
+                body += &match self.below(3) {
+                    0 => format!("INSERT INTO seen VALUES ('{i} {event}', {number}, {text}); "),
+                    1 => {
+                        let condition = self.condition(&scope, 0);
+                        format!(
+                            "INSERT INTO seen SELECT '{i} if', {number}, {text} WHERE {condition}; "
+                        )
+                    }
+                    _ => format!(
+                        "INSERT INTO totals VALUES (abs(coalesce({number}, 0)) % 4, 1, {number}) ON CONFLICT (id) DO UPDATE SET times = totals.times + 1, sum = coalesce(totals.sum, 0) + coalesce(excluded.sum, 0); "
+                    ),
+                };
+            }
+            statements.push(format!(
+                "CREATE TRIGGER trigger{i} AFTER {event} ON {table} FOR EACH ROW{when} BEGIN {body}END"
+            ));
+        }
+        if self.chance(50) {
+            // One trigger sets off another.
+            statements.push(
+                "CREATE TRIGGER second AFTER INSERT ON seen WHEN NEW.a > 1 BEGIN INSERT INTO seen VALUES ('second', -NEW.a, NEW.b); INSERT INTO totals VALUES (NEW.a % 4, -1, 0) ON CONFLICT (id) DO UPDATE SET times = totals.times - 1; END"
+                    .into(),
+            );
+            statements.push(
+                "CREATE TRIGGER third AFTER DELETE ON totals BEGIN SELECT RAISE(ABORT, 'no'); END"
+                    .into(),
+            );
+        }
+        statements
+    }
+
     /// An expression that some index holds, over one of the tables.
     fn indexed(&mut self, ty: Ty, scope: &Scope) -> Option<String> {
         let fitting: Vec<_> = self.indexed.iter().filter(|(t, _)| *t == ty).copied().collect();

@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use quarry::catalog::{Catalog, Index, Table};
 use quarry::codec::key_rowid;
+use quarry::sql::ast::Statement;
 use quarry::storage::btree::{child_at, internal_cell, leaf_cell};
 use quarry::storage::page::{HEADER, PAGE_SIZE, PageKind, USABLE};
 use quarry::storage::txn::Txn;
@@ -37,6 +38,10 @@ pub fn schema(txn: &Txn, catalog: &Catalog) -> Result<Json> {
                 automatic: index.automatic,
             }
         });
+        let triggers = table.triggers.iter().map(|trigger| {
+            let sql = Statement::CreateTrigger((**trigger).clone()).to_string();
+            object! { name: &*trigger.name.name, sql: sql }
+        });
         let rows = match &table.stats {
             Some(stats) => stats.rows,
             None => table.tree().estimate(txn)?.entries,
@@ -48,6 +53,7 @@ pub fn schema(txn: &Txn, catalog: &Catalog) -> Result<Json> {
             analyzed: table.stats.is_some(),
             columns: Json::list(columns),
             indexes: Json::list(indexes),
+            triggers: Json::list(triggers),
             sql: table.to_sql(),
         });
     }

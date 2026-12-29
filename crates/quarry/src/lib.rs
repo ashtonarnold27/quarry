@@ -29,6 +29,7 @@ mod schema;
 pub mod sql;
 pub mod storage;
 pub mod time;
+mod trigger;
 pub mod util;
 mod vacuum;
 pub mod value;

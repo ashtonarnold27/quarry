@@ -477,9 +477,13 @@ impl<'a> Parser<'a> {
             self.expect_word("as")?;
             return Ok(Statement::CreateView(CreateView { name, columns, query: self.query()? }));
         }
+        if self.take_word("trigger") {
+            return self.create_trigger();
+        }
         let unique = self.take_word("unique");
         if !self.take_word("index") {
-            return Err(self.unexpected(if unique { "INDEX" } else { "TABLE, INDEX or VIEW" }));
+            let wanted = if unique { "INDEX" } else { "TABLE, INDEX, VIEW or TRIGGER" };
+            return Err(self.unexpected(wanted));
         }
         let if_not_exists = self.take_words(&["if", "not", "exists"]);
         let name = self.name("an index name")?;
@@ -501,6 +505,68 @@ impl<'a> Parser<'a> {
         let filter = self.filter()?;
         let index = CreateIndex { name, table, columns, falls, filter, unique, if_not_exists };
         Ok(Statement::CreateIndex(index))
+    }
+
+    fn create_trigger(&mut self) -> Result<Statement> {
+        let if_not_exists = self.take_words(&["if", "not", "exists"]);
+        let name = self.name("a name for the trigger")?;
+        if self.is_word("before") || self.is_word("instead") {
+            let word = self.peek().clone();
+            let error = err!(Unsupported, "a trigger runs AFTER the change").at(word.span);
+            return Err(error.hint("a CHECK or a DEFAULT may do what you want"));
+        }
+        self.take_word("after");
+        let mut events = Vec::new();
+        loop {
+            events.push(if self.take_word("insert") {
+                TriggerEvent::Insert
+            } else if self.take_word("delete") {
+                TriggerEvent::Delete
+            } else if self.take_word("update") {
+                let some = self.take_word("of");
+                TriggerEvent::Update(if some {
+                    self.commas(|p| p.name("a column name"))?
+                } else {
+                    Vec::new()
+                })
+            } else {
+                return Err(self.unexpected("INSERT, UPDATE or DELETE"));
+            });
+            if !self.take_word("or") {
+                break;
+            }
+        }
+        self.expect_word("on")?;
+        let table = self.name("a table name")?;
+        if self.take_words(&["for", "each"]) {
+            if self.is_word("statement") {
+                let word = self.peek().clone();
+                return Err(err!(Unsupported, "a trigger runs for each row").at(word.span));
+            }
+            self.expect_word("row")?;
+        }
+        let when = if self.take_word("when") { Some(self.expr()?) } else { None };
+        if self.is_word("execute") {
+            let word = self.peek().clone();
+            let error = err!(Unsupported, "there are no stored functions").at(word.span);
+            return Err(error.hint("write the statements between BEGIN and END"));
+        }
+        self.expect_word("begin")?;
+        let mut body = Vec::new();
+        while !self.is_word("end") {
+            let words = ["select", "with", "values", "insert", "update", "delete"];
+            if !words.iter().any(|word| self.is_word(word)) {
+                return Err(self.unexpected("SELECT, INSERT, UPDATE, DELETE or END"));
+            }
+            body.push(self.nested(Self::statement)?);
+            self.expect_symbol(";")?;
+        }
+        if body.is_empty() {
+            return Err(self.unexpected("a statement"));
+        }
+        self.expect_word("end")?;
+        let trigger = CreateTrigger { name, if_not_exists, table, events, when, body };
+        Ok(Statement::CreateTrigger(trigger))
     }
 
     fn create_table(&mut self) -> Result<Statement> {
@@ -743,11 +809,19 @@ impl<'a> Parser<'a> {
             ObjectKind::Index
         } else if self.take_word("view") {
             ObjectKind::View
+        } else if self.take_word("trigger") {
+            ObjectKind::Trigger
         } else {
-            return Err(self.unexpected("TABLE, INDEX or VIEW"));
+            return Err(self.unexpected("TABLE, INDEX, VIEW or TRIGGER"));
         };
         let if_exists = self.take_words(&["if", "exists"]);
-        Ok(Statement::Drop { kind, name: self.name("a name")?, if_exists })
+        let name = self.name("a name")?;
+        if kind == ObjectKind::Trigger && self.take_word("on") {
+            // PostgreSQL wants to know the table, although names are unique
+            // here.
+            self.name("a table name")?;
+        }
+        Ok(Statement::Drop { kind, name, if_exists })
     }
 
     fn alter(&mut self) -> Result<Statement> {
@@ -1469,6 +1543,10 @@ impl<'a> Parser<'a> {
             }
             .into();
             call.args = [self.expr()?].into_iter().chain(what).collect();
+        } else if call.name.name == "raise" && self.take_word("abort") {
+            // RAISE(ABORT, message), as in SQLite.
+            self.expect_symbol(",")?;
+            call.args = vec![self.expr()?];
         } else if call.name.name == "extract" {
             // EXTRACT(YEAR FROM day) is the standard's way to write year(day).
             call.name = self.name("YEAR, MONTH or DAY")?;
@@ -1602,7 +1680,8 @@ fn number(token: &Token, sign: &str) -> Result<Value> {
 /// The words that a query can begin with.
 const QUERY: [&str; 3] = ["select", "with", "values"];
 
-const STATEMENTS: [&str; 20] = [
+const STATEMENTS: [&str; 21] = [
+    "suggest",
     "truncate",
     "vacuum",
     "select",
