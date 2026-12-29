@@ -189,6 +189,17 @@ impl Page {
         true
     }
 
+    /// Overwrites a cell with one that is not longer. Gives false if it is.
+    #[must_use]
+    pub fn replace_cell(&mut self, index: usize, old_length: usize, cell: &[u8]) -> bool {
+        if cell.len() > old_length {
+            return false;
+        }
+        self.cell_mut(index)[..cell.len()].copy_from_slice(cell);
+        self.set_u16(6, (self.u16(6) + old_length - cell.len()) as u16);
+        true
+    }
+
     /// Removes a cell of the given length.
     pub fn remove_cell(&mut self, index: usize, length: usize) {
         let count = self.cell_count();

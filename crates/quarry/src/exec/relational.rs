@@ -4,7 +4,7 @@ use std::collections::BinaryHeap;
 use std::rc::Rc;
 
 use super::access::passes;
-use super::keys::{KeyTable, SortBy, sort_bytes};
+use super::keys::{KeyTable, SortBy, eval_into, sort_bytes};
 use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, fail};
@@ -83,6 +83,15 @@ impl Operator for Filter {
         Ok(None)
     }
 
+    fn next_into(&mut self, ctx: &Ctx, row: &mut Row) -> Result<bool> {
+        while self.input.next_into(ctx, row)? {
+            if passes(&self.predicates, row, ctx)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn reset(&mut self) {
         self.input.reset();
     }
@@ -91,12 +100,21 @@ impl Operator for Filter {
 pub struct Project {
     pub input: BoxedOperator,
     pub exprs: Vec<Scalar>,
+    pub scratch: Row,
 }
 
 impl Operator for Project {
     fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
-        let Some(row) = self.input.next(ctx)? else { return Ok(None) };
-        self.exprs.iter().map(|expr| expr.eval(&row, ctx)).collect::<Result<_>>().map(Some)
+        let mut row = Vec::with_capacity(self.exprs.len());
+        Ok(self.next_into(ctx, &mut row)?.then_some(row))
+    }
+
+    fn next_into(&mut self, ctx: &Ctx, row: &mut Row) -> Result<bool> {
+        if !self.input.next_into(ctx, &mut self.scratch)? {
+            return Ok(false);
+        }
+        eval_into(row, &self.exprs, &self.scratch, ctx)?;
+        Ok(true)
     }
 
     fn reset(&mut self) {
@@ -150,9 +168,8 @@ impl Operator for Sort {
         let mut entries: Vec<(Vec<u8>, u64, Row)>;
         if let Some(limit) = self.limit {
             let mut heap: BinaryHeap<(Vec<u8>, u64, Row)> = BinaryHeap::new();
-            while limit > 0
-                && let Some(row) = self.input.next(ctx)?
-            {
+            let mut row = Vec::new();
+            while limit > 0 && self.input.next_into(ctx, &mut row)? {
                 let key = sort_bytes(&self.keys, &row, ctx)?;
                 number += 1;
                 if heap.len() as u64 >= limit {
@@ -165,7 +182,7 @@ impl Operator for Sort {
                 if number <= limit {
                     self.held.bytes(ctx, size(&row) + key.len() as u64)?;
                 }
-                heap.push((key, number, row));
+                heap.push((key, number, std::mem::take(&mut row)));
             }
             entries = heap.into_vec();
         } else {

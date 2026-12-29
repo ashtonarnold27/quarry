@@ -394,13 +394,17 @@ fn insert_into(
     let page = txn.read(id)?;
     if page.is_leaf() {
         let (index, found) = search_leaf(&page, key);
-        if found {
-            let old = leaf_cell(&page, index);
-            let (length, overflow) = (old.length, old.overflow());
-            free_overflow(txn, overflow)?;
-            txn.write(id)?.remove_cell(index, length);
-        }
+        let old = found.then(|| leaf_cell(&page, index)).map(|old| (old.length, old.overflow()));
+        // A page that nobody else looks at is changed without copying it.
         drop(page);
+        if let Some((length, overflow)) = old {
+            free_overflow(txn, overflow)?;
+            let page = txn.write(id)?;
+            if page.replace_cell(index, length, &cell) {
+                return Ok((true, None));
+            }
+            page.remove_cell(index, length);
+        }
         let appending = rightmost && !found;
         return Ok((found, place(txn, id, index, cell, appending)?));
     }
@@ -472,6 +476,7 @@ fn delete_from(txn: &mut Txn, id: PageId, key: &[u8]) -> Result<bool> {
         if found {
             let old = leaf_cell(&page, index);
             let (length, overflow) = (old.length, old.overflow());
+            drop(page);
             free_overflow(txn, overflow)?;
             txn.write(id)?.remove_cell(index, length);
         }

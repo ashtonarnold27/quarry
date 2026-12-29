@@ -6,6 +6,7 @@
 //! * A **key** sorts. Comparing two keys byte by byte gives the same answer as
 //!   comparing the values, so the B+tree never needs to know about types.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::error::{Result, err};
@@ -23,7 +24,19 @@ pub fn varint_len(value: u64) -> usize {
     (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
 }
 
+#[inline]
 pub fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    // Most numbers are short.
+    if let Some(&byte) = bytes.get(*at)
+        && byte < 0x80
+    {
+        *at += 1;
+        return Ok(u64::from(byte));
+    }
+    read_long_varint(bytes, at)
+}
+
+fn read_long_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
     let mut value = 0;
     for shift in (0..64).step_by(7) {
         let byte = *bytes.get(*at).ok_or_else(|| err!(Corrupt, "a number is cut short"))?;
@@ -98,27 +111,70 @@ fn utf8(bytes: &[u8]) -> Result<Arc<str>> {
     std::str::from_utf8(bytes).map(Arc::from).map_err(|_| err!(Corrupt, "a text is not UTF-8"))
 }
 
-/// Reads one value, or only steps over it when `wanted` is false.
-fn read_value(bytes: &[u8], at: &mut usize, wanted: bool) -> Result<Value> {
+/// A value as it lies in a record. Looking at one allocates nothing.
+#[derive(Clone, Copy)]
+pub enum Raw<'a> {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(&'a [u8]),
+    Boolean(bool),
+    Date(i32),
+}
+
+impl<'a> Raw<'a> {
+    pub fn of(value: &'a Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Integer(i) => Self::Integer(*i),
+            Value::Real(r) => Self::Real(*r),
+            Value::Text(text) => Self::Text(text.as_bytes()),
+            Value::Boolean(b) => Self::Boolean(*b),
+            Value::Date(d) => Self::Date(*d),
+        }
+    }
+
+    fn value(self) -> Result<Value> {
+        Ok(match self {
+            Self::Null => Value::Null,
+            Self::Integer(i) => Value::Integer(i),
+            Self::Real(r) => Value::Real(r),
+            Self::Text(raw) => Value::Text(utf8(raw)?),
+            Self::Boolean(b) => Value::Boolean(b),
+            Self::Date(d) => Value::Date(d),
+        })
+    }
+
+    /// Compares as SQL does: with `NULL` there is no answer.
+    pub fn compare(self, other: &Value) -> Result<Option<Ordering>> {
+        // The bytes of UTF-8 sort as the characters do.
+        if let (Self::Text(a), Value::Text(b)) = (self, other) {
+            return Ok(Some(a.cmp(b.as_bytes())));
+        }
+        Ok(self.value()?.compare(other))
+    }
+}
+
+#[inline]
+fn read_raw<'a>(bytes: &'a [u8], at: &mut usize) -> Result<Raw<'a>> {
     let tag = take(bytes, at, 1)?[0];
     Ok(match tag {
-        NULL => Value::Null,
-        INTEGER => Value::Integer(unzigzag(read_varint(bytes, at)?)),
+        NULL => Raw::Null,
+        INTEGER => Raw::Integer(unzigzag(read_varint(bytes, at)?)),
         REAL => {
             let raw = take(bytes, at, 8)?;
-            Value::Real(f64::from_le_bytes(raw.try_into().expect("eight bytes")))
+            Raw::Real(f64::from_le_bytes(raw.try_into().expect("eight bytes")))
         }
-        FALSE => Value::Boolean(false),
-        TRUE => Value::Boolean(true),
-        DATE => Value::Date(unzigzag(read_varint(bytes, at)?) as i32),
+        FALSE => Raw::Boolean(false),
+        TRUE => Raw::Boolean(true),
+        DATE => Raw::Date(unzigzag(read_varint(bytes, at)?) as i32),
         TEXT | SHORT_TEXT.. => {
             let len = if tag == TEXT {
                 read_varint(bytes, at)? as usize
             } else {
                 usize::from(tag - SHORT_TEXT)
             };
-            let raw = take(bytes, at, len)?;
-            if wanted { Value::Text(utf8(raw)?) } else { Value::Null }
+            Raw::Text(take(bytes, at, len)?)
         }
         _ => return Err(err!(Corrupt, "unknown value tag {tag}")),
     })
@@ -129,7 +185,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<Vec<Value>> {
     let count = read_varint(bytes, &mut at)? as usize;
     let mut values = Vec::with_capacity(count.min(bytes.len()));
     for _ in 0..count {
-        values.push(read_value(bytes, &mut at, true)?);
+        values.push(read_raw(bytes, &mut at)?.value()?);
     }
     Ok(values)
 }
@@ -148,17 +204,39 @@ pub fn decode_columns(
     let mut column = 0;
     for (slot, &want) in wanted.iter().enumerate() {
         while column < want.min(count) {
-            read_value(bytes, &mut at, false)?;
+            read_raw(bytes, &mut at)?;
             column += 1;
         }
         if want < count {
-            each(slot, Some(read_value(bytes, &mut at, true)?));
+            each(slot, Some(read_raw(bytes, &mut at)?.value()?));
             column += 1;
         } else {
             each(slot, None);
         }
     }
     Ok(())
+}
+
+/// Looks at columns, in rising order, until `check` says no. A column that was
+/// added after the row was written comes as none.
+pub fn check_columns<T>(
+    bytes: &[u8],
+    checks: &[(usize, T)],
+    check: impl Fn(usize, &T, Option<Raw>) -> Result<bool>,
+) -> Result<bool> {
+    let mut at = 0;
+    let count = read_varint(bytes, &mut at)? as usize;
+    let (mut column, mut last) = (0, Raw::Null);
+    for (want, test) in checks {
+        while column <= *want && column < count {
+            last = read_raw(bytes, &mut at)?;
+            column += 1;
+        }
+        if !check(*want, test, (*want < count).then_some(last))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Appends a value so that keys sort as values do.

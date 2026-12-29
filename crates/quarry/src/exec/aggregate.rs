@@ -124,13 +124,21 @@ impl Accumulator {
 }
 
 /// All aggregates of one group.
-pub struct Group(Vec<(Accumulator, Option<FastSet<Value>>)>);
+pub struct Group(Vec<(Accumulator, Option<Seen>)>);
+
+/// The values that a `DISTINCT` aggregate has met.
+#[derive(Default)]
+struct Seen {
+    all: FastSet<Value>,
+    /// Equal values often come one after another, for example out of an index.
+    last: Value,
+}
 
 impl Group {
     pub fn new(aggregates: &[Aggregate]) -> Self {
         let start = |a: &Aggregate| {
             let separator = a.separator.as_deref().unwrap_or_default();
-            (Accumulator::new(a.function, separator), a.distinct.then(FastSet::default))
+            (Accumulator::new(a.function, separator), a.distinct.then(Seen::default))
         };
         Self(aggregates.iter().map(start).collect())
     }
@@ -158,9 +166,10 @@ impl Group {
             }
             let grows = matches!(state, Accumulator::Texts(..));
             if let Some(seen) = seen {
-                if !seen.insert(value.clone()) {
+                if seen.last == value || !seen.all.insert(value.clone()) {
                     continue;
                 }
+                seen.last = value.clone();
                 held.row(ctx, std::slice::from_ref(&value))?;
             } else if grows {
                 held.row(ctx, std::slice::from_ref(&value))?;
@@ -193,7 +202,8 @@ impl Operator for HashAggregate {
             let mut table = KeyTable::new(self.keys.len());
             let mut groups = Vec::new();
             let mut key = Vec::new();
-            while let Some(row) = self.input.next(ctx)? {
+            let mut row = Vec::new();
+            while self.input.next_into(ctx, &mut row)? {
                 eval_into(&mut key, &self.keys, &row, ctx)?;
                 let (index, new) = table.insert(&mut key);
                 if new {
@@ -227,6 +237,7 @@ pub struct SortedAggregate {
     pub aggregates: Vec<Aggregate>,
     pub current: Option<(Row, Group)>,
     pub done: bool,
+    pub scratch: Row,
     pub held: Held,
 }
 
@@ -239,17 +250,18 @@ impl Operator for SortedAggregate {
             self.current = Some((Vec::new(), Group::new(&self.aggregates)));
         }
         let mut key = Vec::new();
-        while let Some(row) = self.input.next(ctx)? {
-            eval_into(&mut key, &self.keys, &row, ctx)?;
+        while self.input.next_into(ctx, &mut self.scratch)? {
+            let row = &self.scratch;
+            eval_into(&mut key, &self.keys, row, ctx)?;
             if let Some((current, group)) = &mut self.current
                 && *current == key
             {
-                group.add(&self.aggregates, &row, ctx, &mut self.held)?;
+                group.add(&self.aggregates, row, ctx, &mut self.held)?;
                 continue;
             }
             let mut group = Group::new(&self.aggregates);
             self.held.release();
-            group.add(&self.aggregates, &row, ctx, &mut self.held)?;
+            group.add(&self.aggregates, row, ctx, &mut self.held)?;
             if let Some((key, done)) = self.current.replace((key, group)) {
                 return done.finish(key).map(Some);
             }

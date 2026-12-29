@@ -35,7 +35,7 @@ const SYMBOLS: [&str; 22] = [
 
 /// All tokens and comments, closed by an `End`.
 pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
-    let mut tokens = Vec::new();
+    let mut tokens = Vec::with_capacity(sql.len() / 4 + 2);
     let mut at = 0;
     while let Some(first) = sql[at..].chars().next() {
         if first.is_whitespace() {

@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use super::access::{Reader, Scan};
+use super::access::{Reader, Scan, Test};
 use super::aggregate::{HashAggregate, SortedAggregate};
 use super::join::{HashJoin, IndexJoin, MergeJoin, NestedLoop};
 use super::keys::SortBy;
@@ -100,12 +100,19 @@ impl Builder<'_> {
         let inner: BoxedOperator = match &plan.op {
             Op::Scan(access) => {
                 let ranges = self.ranges(access.ranges.as_deref(), &[]);
-                Box::new(Scan {
-                    reader: Reader::new(access, ranges),
-                    filter: self.resolve_all(&access.filter, &plan.columns),
-                    started: false,
-                    row: Vec::new(),
-                })
+                let mut reader = Reader::new(access, ranges);
+                let mut filter = self.resolve_all(&access.filter, &plan.columns);
+                if !access.covering {
+                    // Simple conditions can be checked before the row is made.
+                    filter.retain(|condition| {
+                        let test = Test::of(condition, &reader.wanted);
+                        let keep = test.is_none();
+                        reader.tests.extend(test);
+                        keep
+                    });
+                    reader.tests.sort_by_key(|(ordinal, _)| *ordinal);
+                }
+                Box::new(Scan { reader, filter, started: false, width: 0 })
             }
             Op::Values { rows } => {
                 let rows = rows.iter().map(|row| self.resolve_all(row, &[])).collect();
@@ -120,7 +127,7 @@ impl Builder<'_> {
             }
             Op::Project { input, exprs } => {
                 let exprs = exprs.iter().map(|(_, e)| self.resolve(e, &input.columns)).collect();
-                Box::new(Project { input: self.build(input, number), exprs })
+                Box::new(Project { input: self.build(input, number), exprs, scratch: Vec::new() })
             }
             Op::HashJoin { kind, left, right, keys, on } => {
                 let both = [&left.columns[..], &right.columns].concat();
@@ -214,6 +221,7 @@ impl Builder<'_> {
                 current: None,
                 held: Held::default(),
                 done: false,
+                scratch: Vec::new(),
             }),
             Op::Window { input, calls } => {
                 let mut built = Vec::new();

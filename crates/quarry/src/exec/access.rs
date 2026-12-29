@@ -4,15 +4,50 @@ use std::sync::Arc;
 
 use super::{Ctx, Operator};
 use crate::catalog::{Index, Table};
-use crate::codec::{decode_columns, decode_key, encode_key, key_rowid, prefix_end, rowid_key};
+use crate::codec::{
+    Raw, check_columns, decode_columns, decode_key, encode_key, key_rowid, prefix_end, rowid_key,
+};
 use crate::error::{Result, err};
 use crate::plan::Scalar;
 use crate::plan::physical::KeyRange;
+use crate::sql::ast::BinaryOp;
 use crate::storage::btree::{BTree, Cursor};
 use crate::value::{Row, Value};
 
 /// From a key up to but not including another, or to the end.
 type Bounds = (Vec<u8>, Option<Vec<u8>>);
+
+/// Compares a column with a constant.
+pub struct Test {
+    pub op: BinaryOp,
+    pub value: Value,
+}
+
+impl Test {
+    /// Takes a condition apart, if it is one. `ordinals` leads from slots to
+    /// columns.
+    pub fn of(condition: &Scalar, ordinals: &[usize]) -> Option<(usize, Self)> {
+        use BinaryOp::*;
+        let Scalar::Binary { op, left, right } = condition else { return None };
+        if !matches!(op, Eq | NotEq | Less | LessEq | Greater | GreaterEq) {
+            return None;
+        }
+        let (Scalar::Slot(slot), Scalar::Const(value)) = (&**left, &**right) else { return None };
+        Some((*ordinals.get(*slot)?, Self { op: *op, value: value.clone() }))
+    }
+
+    fn passes(&self, raw: Raw) -> Result<bool> {
+        let Some(order) = raw.compare(&self.value)? else { return Ok(false) };
+        Ok(match self.op {
+            BinaryOp::Eq => order.is_eq(),
+            BinaryOp::NotEq => order.is_ne(),
+            BinaryOp::Less => order.is_lt(),
+            BinaryOp::LessEq => order.is_le(),
+            BinaryOp::Greater => order.is_gt(),
+            _ => order.is_ge(),
+        })
+    }
+}
 
 /// Reads the rows of a table that lie in some ranges of a tree.
 pub struct Reader {
@@ -24,6 +59,9 @@ pub struct Reader {
     /// The columns to read, in the order of the table.
     pub wanted: Vec<usize>,
     pub with_rowid: bool,
+    /// Conditions on columns that are looked at before the row is made, in the
+    /// order of the table.
+    pub tests: Vec<(usize, Test)>,
     /// Bounds that are still to be read, the next one last.
     open: Vec<Bounds>,
     current: Option<(Cursor, Bounds)>,
@@ -39,6 +77,7 @@ impl Reader {
             reverse: access.reverse,
             wanted: access.columns.iter().map(|(ordinal, _)| *ordinal).collect(),
             with_rowid: access.rowid.is_some(),
+            tests: Vec::new(),
             open: Vec::new(),
             current: None,
         }
@@ -87,25 +126,29 @@ impl Reader {
                 self.current = Some((cursor, bounds));
                 continue;
             };
-            let inside = cursor.entry().is_some_and(|entry| {
+            let entry = cursor.entry().filter(|entry| {
                 if self.reverse {
                     entry.key >= &start[..]
                 } else {
                     end.as_ref().is_none_or(|end| entry.key < &end[..])
                 }
             });
-            if !inside {
+            let Some(entry) = entry else {
                 self.current = None;
                 continue;
-            }
+            };
             ctx.step()?;
-            let entry = cursor.entry().expect("just seen");
+            let mut found = true;
             let key = entry.key;
             match &self.index {
                 None => {
                     let rowid = key_rowid(key)?;
-                    decode(&self.table, &self.wanted, rowid, &entry.value(ctx.txn)?, out)?;
-                    out.extend(self.with_rowid.then_some(Value::Integer(rowid)));
+                    let record = entry.value(ctx.txn)?;
+                    found = passes_tests(&self.table, &self.tests, rowid, &record)?;
+                    if found {
+                        decode(&self.table, &self.wanted, rowid, &record, out)?;
+                        out.extend(self.with_rowid.then_some(Value::Integer(rowid)));
+                    }
                 }
                 Some(index) => {
                     let split = key.len().checked_sub(8);
@@ -118,9 +161,14 @@ impl Reader {
                         let record = record.ok_or_else(|| {
                             err!(Corrupt, "index {} points at a missing row", index.name)
                         })?;
-                        decode(&self.table, &self.wanted, rowid, &record, out)?;
+                        found = passes_tests(&self.table, &self.tests, rowid, &record)?;
+                        if found {
+                            decode(&self.table, &self.wanted, rowid, &record, out)?;
+                        }
                     }
-                    out.extend(self.with_rowid.then_some(Value::Integer(rowid)));
+                    if found {
+                        out.extend(self.with_rowid.then_some(Value::Integer(rowid)));
+                    }
                 }
             }
             if self.reverse {
@@ -128,7 +176,9 @@ impl Reader {
             } else {
                 cursor.next(ctx.txn)?
             }
-            return Ok(true);
+            if found {
+                return Ok(true);
+            }
         }
     }
 
@@ -136,6 +186,20 @@ impl Reader {
         self.open.clear();
         self.current = None;
     }
+}
+
+fn passes_tests(table: &Table, tests: &[(usize, Test)], rowid: i64, record: &[u8]) -> Result<bool> {
+    // Without a test there is no need to look.
+    if tests.is_empty() {
+        return Ok(true);
+    }
+    check_columns(record, tests, |ordinal, test, raw| {
+        test.passes(if table.rowid_column == Some(ordinal) {
+            Raw::Integer(rowid)
+        } else {
+            raw.unwrap_or_else(|| Raw::of(&table.columns[ordinal].default))
+        })
+    })
 }
 
 fn decode(table: &Table, wanted: &[usize], rowid: i64, record: &[u8], out: &mut Row) -> Result<()> {
@@ -246,22 +310,29 @@ pub struct Scan {
     pub reader: Reader,
     pub filter: Vec<Scalar>,
     pub started: bool,
-    pub row: Row,
+    /// How many values the last row had.
+    pub width: usize,
 }
 
 impl Operator for Scan {
     fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
+        let mut row = Vec::with_capacity(self.width);
+        let found = self.next_into(ctx, &mut row)?;
+        self.width = row.len();
+        Ok(found.then_some(row))
+    }
+
+    fn next_into(&mut self, ctx: &Ctx, row: &mut Row) -> Result<bool> {
         if !std::mem::replace(&mut self.started, true) {
             self.reader.start(ctx, &[])?;
         }
         loop {
-            self.row.clear();
-            if !self.reader.read(ctx, &mut self.row)? {
-                return Ok(None);
+            row.clear();
+            if !self.reader.read(ctx, row)? {
+                return Ok(false);
             }
-            if passes(&self.filter, &self.row, ctx)? {
-                let empty = Vec::with_capacity(self.row.len());
-                return Ok(Some(std::mem::replace(&mut self.row, empty)));
+            if passes(&self.filter, row, ctx)? {
+                return Ok(true);
             }
         }
     }

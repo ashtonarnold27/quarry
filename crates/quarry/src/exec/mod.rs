@@ -31,6 +31,13 @@ pub type BoxedOperator = Box<dyn Operator>;
 pub trait Operator {
     /// The next row, or none at the end.
     fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>>;
+    /// Like `next`, but puts the row into a list that the caller uses again and
+    /// again. Operators that make many rows override it, because then a row
+    /// that nobody keeps needs no memory of its own.
+    fn next_into(&mut self, ctx: &Ctx, row: &mut Row) -> Result<bool> {
+        let next = self.next(ctx)?;
+        Ok(next.map(|next| *row = next).is_some())
+    }
     /// Starts again from the first row.
     fn reset(&mut self);
 }
@@ -275,13 +282,17 @@ struct Probe {
     started: bool,
 }
 
-impl Operator for Probe {
-    fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
+impl Probe {
+    fn measure(
+        &mut self,
+        ctx: &Ctx,
+        run: impl FnOnce(&mut dyn Operator) -> Result<Option<Row>>,
+    ) -> Result<Option<Row>> {
         let clock = ctx.options.clock.expect("probes exist only with a clock");
         ctx.settle_pages();
         let parent = ctx.current.replace(Some(self.id));
         let before = clock();
-        let result = self.inner.next(ctx);
+        let result = run(&mut *self.inner);
         let time = clock() - before;
         ctx.settle_pages();
         ctx.current.set(parent);
@@ -299,6 +310,21 @@ impl Operator for Probe {
             }
         }
         result
+    }
+}
+
+impl Operator for Probe {
+    fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
+        self.measure(ctx, |inner| inner.next(ctx))
+    }
+
+    fn next_into(&mut self, ctx: &Ctx, row: &mut Row) -> Result<bool> {
+        let list = std::mem::take(row);
+        let next = self.measure(ctx, |inner| {
+            let mut list = list;
+            Ok(inner.next_into(ctx, &mut list)?.then_some(list))
+        })?;
+        Ok(next.map(|next| *row = next).is_some())
     }
 
     fn reset(&mut self) {
