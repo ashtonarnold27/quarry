@@ -490,10 +490,11 @@ impl<'a> Planner<'a> {
     /// Looks up the size of every table and index in the plan.
     fn measure(&mut self, plan: &Logical) -> Result<()> {
         if let Logical::Scan { table, .. } = plan {
-            let trees = table.indexes.iter().map(|i| i.tree()).chain([table.tree()]);
-            for tree in trees {
+            let indexes = table.indexes.iter().map(|index| (index.tree(), index.imagined));
+            for (tree, imagined) in indexes.chain([(table.tree(), None)]) {
                 if !self.shapes.contains_key(&tree.root) {
-                    self.shapes.insert(tree.root, tree.estimate(self.txn)?);
+                    let shape = imagined.map_or_else(|| tree.estimate(self.txn), Ok)?;
+                    self.shapes.insert(tree.root, shape);
                 }
             }
         }

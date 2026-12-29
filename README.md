@@ -10,7 +10,7 @@ Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache
 
 | | |
 | --- | --- |
-| ![The plans that were weighed, with their costs](docs/images/choices.png) | **Query.** Follow a query from text to rewritten plan to chosen plan to rows. See every plan that the planner weighed and what it expected each to cost. Take an ability such as hash joins away and watch it find another way. Replay the run one row at a time. |
+| ![The plans that were weighed, with their costs](docs/images/choices.png) | **Query.** Follow a query from text to rewritten plan to chosen plan to rows. See every plan that the planner weighed and what it expected each to cost. Take an ability such as hash joins away and watch it find another way. Replay the run one row at a time. Let it suggest an index, create it, and compare. |
 | ![A tree, the page that holds a row, and its bytes](docs/images/storage.png) | **Storage.** Every page of the file, the tree each belongs to, the path to any row, and the bytes that hold it. |
 | ![Two sessions side by side](docs/images/transactions.png) | **Transactions.** Two sessions on one database, with four stories that show what each of them sees, or your own statements. |
 | ![A database after a power cut](docs/images/crash.png) | **Crash lab.** Cut the power in the middle of a money transfer and watch recovery sort out the log. Switch off the wait for the disk to see what that would cost. |
@@ -25,6 +25,7 @@ Drop a CSV file on the page to ask questions about your own data. It never leave
 - **It survives power cuts.** A simulated disk loses, keeps or tears unconfirmed writes. The tests cut the power 600 times at random moments and check that every reported commit is there and that nothing is half done.
 - **Any PostgreSQL client can use it.** `psql`, psycopg, SQLAlchemy and node-postgres connect to it as if it were PostgreSQL. With `pgbench` 16 clients look up 138,000 rows per second, a little more than from PostgreSQL itself. [How](docs/decisions/0009-postgresql-protocol.md)
 - **Readers never wait.** Pages have versions, so a transaction reads the database as of one commit while another one writes. Every history is serializable, and [a checker in the manner of Jepsen](docs/testing.md#serializable-seen-from-outside) looks for one that is not. [Why](docs/decisions/0002-page-versions.md)
+- **It knows which index is missing.** The planner is shown indexes that do not exist, and says which it would use and what that would save. A test builds every suggestion and holds it to its promise. [How](docs/decisions/0010-suggested-indexes.md)
 - **It rewrites subqueries.** A correlated subquery that would run once per row becomes one join. On the sample database that takes 2 ms instead of the 1.5 s that SQLite needs without a suitable index. [How](docs/decisions/0005-subqueries.md)
 
 At small things SQLite is still faster, usually two to four times, and with many writers PostgreSQL is. [Measurements, and why](docs/performance.md)

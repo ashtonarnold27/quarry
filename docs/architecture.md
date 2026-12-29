@@ -33,7 +33,7 @@ Each layer knows only the one below it. The code is in [`crates/quarry/src`](../
 4. *Infer* derives new conditions: from `a = b` and `b = 5` follows `a = 5`, and from `(a = 1 AND b = 2) OR (a = 3 AND b = 4)` follows `a IN (1, 3)`.
 5. *Prune* reads only the columns that are needed.
 
-**The planner** ([`plan/physical.rs`](../crates/quarry/src/plan/physical.rs)) decides *how* to do it. It orders joins by dynamic programming over sets of tables, as [System R](https://dl.acm.org/doi/10.1145/582095.582099) did. For each set it keeps the cheapest plan, and also dearer plans whose rows come in a useful order, since they may save a sort. Costs come from statistics that `ANALYZE` collects: the most common values, a histogram, and the number of distinct values from a HyperLogLog sketch.
+**The planner** ([`plan/physical.rs`](../crates/quarry/src/plan/physical.rs)) decides *how* to do it. It orders joins by dynamic programming over sets of tables, as [System R](https://dl.acm.org/doi/10.1145/582095.582099) did. For each set it keeps the cheapest plan, and also dearer plans whose rows come in a useful order, since they may save a sort. Costs come from statistics that `ANALYZE` collects: the most common values, a histogram, and the number of distinct values from a HyperLogLog sketch. The same planner also [suggests indexes](decisions/0010-suggested-indexes.md), by planning a query as if they existed.
 
 ## From a plan to rows
 

@@ -513,6 +513,7 @@ impl Display for Statement {
             }
             Self::Analyze(None) => f.write_str("ANALYZE"),
             Self::Analyze(Some(table)) => write!(f, "ANALYZE {table}"),
+            Self::Suggest(statement) => write!(f, "SUGGEST INDEXES FOR {statement}"),
             Self::Explain { analyze, statement } => {
                 write!(f, "EXPLAIN {}{statement}", if *analyze { "ANALYZE " } else { "" })
             }

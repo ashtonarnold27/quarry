@@ -1,17 +1,19 @@
 import { useState } from 'react';
 import type { Report } from '../engine/types';
-import { useStore } from '../store/store';
+import { isQuestion, useStore } from '../store/store';
 import { count, plural, time } from '../ui/format';
 import { Choices } from './Choices';
+import { Improve } from './Improve';
 import { flatten } from './layout';
 import { PlanGraph } from './PlanGraph';
 import { Rewrites } from './Rewrites';
 
-type Stage = 'rewrite' | 'choose' | 'run';
+type Stage = 'rewrite' | 'choose' | 'run' | 'improve';
 
 /** How a query got from text to rows. */
 export function Journey() {
-  const [stage, setStage] = useState<Stage>('run');
+  const [wanted, setStage] = useState<Stage>('run');
+  const suggested = useStore((s) => s.suggestions.length);
   const run = useStore((s) => s.run);
   const result = useStore((s) => s.run?.results[s.shown]);
   const report = result?.report;
@@ -27,6 +29,9 @@ export function Journey() {
       </section>
     );
   }
+  // Only a question can be asked again to see what an index did.
+  const canImprove = result !== undefined && isQuestion(result);
+  const stage = wanted === 'improve' && !canImprove ? 'run' : wanted;
   const stages: { id: Stage; name: string; fact: string }[] = [
     {
       id: 'rewrite',
@@ -40,6 +45,12 @@ export function Journey() {
     },
     { id: 'run', name: 'Run', fact: ran(report) },
   ];
+  if (canImprove) {
+    const fact = suggested
+      ? `${plural(suggested, 'index', 'indexes')} would help`
+      : 'nothing to add';
+    stages.push({ id: 'improve', name: 'Improve', fact });
+  }
   return (
     <section className="journey" aria-label="How it ran">
       <div className="stages" role="tablist" aria-label="Stages">
@@ -62,6 +73,7 @@ export function Journey() {
       </div>
       {stage === 'rewrite' && <Rewrites steps={report.steps} />}
       {stage === 'choose' && <Choices alternatives={report.alternatives} />}
+      {stage === 'improve' && <Improve />}
       {stage === 'run' && <PlanGraph key={result?.sql} report={report} />}
     </section>
   );

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { ask, Gone, stop } from '../engine/client';
-import type { Result, Run, Schema } from '../engine/types';
+import type { Result, Run, Schema, Suggestion } from '../engine/types';
 import { EXAMPLES } from '../query/examples';
 import { sharedSql } from '../query/share';
 
@@ -33,6 +33,10 @@ interface State {
   run: Run | null;
   /** The statement whose result and plan are shown. */
   shown: number;
+  /** Indexes that would help the statement that is shown. */
+  suggestions: Suggestion[];
+  /** The index that was just made, and the time of the query before that. */
+  made: { sql: string; before: number } | null;
   /** Planner abilities that are switched off, as bits. */
   off: number;
   show(view: View): void;
@@ -41,6 +45,8 @@ interface State {
   /** Opens a database, or makes a table of each CSV file. */
   openFiles(files: File[]): Promise<void>;
   execute(sql?: string): Promise<void>;
+  /** Creates an index and runs the query again. */
+  make(suggestion: Suggestion): Promise<void>;
   toggle(bit: number): void;
   select(statement: number): void;
   refresh(): Promise<void>;
@@ -102,6 +108,14 @@ export const useStore = create<State>((set, get) => {
     set({ run: null });
     return replaceWith(make);
   };
+  const suggest = async () => {
+    const { run, shown, off } = get();
+    const result = run?.results[shown];
+    const fits = result?.sql && !result.error && isQuestion(result);
+    const suggestions = fits ? await ask('suggest', result.sql ?? '', off) : [];
+    // Something else may be shown by now.
+    if (get().run === run && get().shown === shown) set({ suggestions });
+  };
   return {
     view: 'query',
     problem: null,
@@ -113,6 +127,8 @@ export const useStore = create<State>((set, get) => {
     ranSql: '',
     run: null,
     shown: 0,
+    suggestions: [],
+    made: null,
     off: 0,
     show: (view) => set({ view }),
     setSql: (sql) => {
@@ -170,9 +186,10 @@ export const useStore = create<State>((set, get) => {
       set({ running: true });
       try {
         const run = await ask('run', 0, sql, TRACE, get().off);
-        set({ run, ranSql: sql, shown: mostTelling(run.results) });
+        set({ run, ranSql: sql, shown: mostTelling(run.results), suggestions: [], made: null });
         if (run.results.some((r) => r.changed || r.message)) await keep();
         await get().refresh();
+        await suggest();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof Gone) {
@@ -201,13 +218,25 @@ export const useStore = create<State>((set, get) => {
         await get().execute(wanted);
       }
     },
+    make: async ({ sql }) => {
+      const result = get().run?.results[get().shown];
+      if (get().running || !result?.sql) return;
+      const before = result.time ?? 0;
+      await get().execute(sql);
+      if (get().run?.results.some((r) => r.error)) return;
+      await get().execute(result.sql);
+      set({ made: { sql, before } });
+    },
     toggle: (bit) => {
       set({ off: get().off ^ (1 << bit) });
       const { ranSql, run } = get();
       // Only questions may be asked again; a change would happen twice.
       if (ranSql && run?.results.every(isQuestion)) void get().execute(ranSql);
     },
-    select: (shown) => set({ shown }),
+    select: (shown) => {
+      set({ shown, suggestions: [], made: null });
+      void suggest();
+    },
     stop: () => {
       next = undefined;
       stop(STOPPED);

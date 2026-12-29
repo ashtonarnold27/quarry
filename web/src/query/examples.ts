@@ -92,6 +92,15 @@ ORDER BY t.price DESC
 LIMIT 10;`,
   },
   {
+    title: 'An index is missing',
+    about: 'Reads all 40,000 tickets to find a few. Improve tells which index would help.',
+    sql: `SELECT t.id, p.name, t.class, t.price
+FROM tickets t
+JOIN passengers p ON p.id = t.passenger
+WHERE t.booked = '2025-03-01'
+ORDER BY t.price DESC;`,
+  },
+  {
     title: 'Never slept in a suite',
     about: 'NOT EXISTS becomes an anti join.',
     sql: `SELECT p.country, count(*) AS passengers

@@ -19,6 +19,7 @@ mod row_values;
 pub mod rules;
 pub mod scalar;
 pub mod stats;
+pub mod suggest;
 
 use std::cell::RefCell;
 use std::fmt::Write;

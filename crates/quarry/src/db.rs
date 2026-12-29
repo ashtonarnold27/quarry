@@ -15,7 +15,9 @@ use crate::exec::eval::Env;
 use crate::explain::Report;
 use crate::plan::bind::{Binder, BoundQuery, Goal};
 use crate::plan::physical::{PlannerOptions, QueryPlan, plan};
+use crate::plan::rules::optimize;
 use crate::plan::stats::TableStats;
+use crate::plan::suggest::{Suggestion, suggest};
 use crate::plan::{ColId, Logical, Scalar};
 use crate::schema;
 use crate::sql::ast::*;
@@ -613,6 +615,7 @@ impl Runner<'_> {
                 Ok((Outcome::Rows { fields, rows }, Some(report)))
             }
             Statement::Explain { analyze, statement } => self.explain(session, *analyze, statement),
+            Statement::Suggest(statement) => self.suggest(session, statement),
             Statement::Insert(insert) => session.atomically(|s| self.insert(s, insert)),
             Statement::Update(update) => session.atomically(|s| self.update(s, update, None)),
             Statement::Delete(delete) => session.atomically(|s| self.delete(s, delete, None)),
@@ -757,6 +760,47 @@ impl Runner<'_> {
         let rows = report.lines().into_iter().map(|line| vec![Value::text(line)]).collect();
         let fields = vec![Field { name: "plan".into(), ty: Some(Type::Text) }];
         Ok((Outcome::Rows { fields, rows }, Some(report)))
+    }
+
+    fn suggest(
+        &self,
+        session: &Session,
+        statement: &Statement,
+    ) -> Result<(Outcome, Option<Report>)> {
+        let (catalog, txn) = (&session.catalog, &session.txn);
+        let bind = |catalog: &Catalog| {
+            let mut binder = Binder::new(catalog, self.params);
+            let bound = match statement {
+                Statement::Query(query) => binder.query(query)?,
+                Statement::Update(u) => binder.change(catalog.table(&u.table)?, u)?.0,
+                Statement::Delete(d) => binder.removal(catalog.table(&d.table)?, d)?.0,
+                _ => fail!(Unsupported, "an index would not help this statement"),
+            };
+            let outputs: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
+            Ok((bound.plan, outputs, binder.columns))
+        };
+        let plan_with = |catalog: &Catalog, record| {
+            let (logical, outputs, columns) = bind(catalog)?;
+            let options = PlannerOptions { record, ..self.planner };
+            plan(logical, &outputs, columns, txn, options)
+        };
+        let (logical, outputs, mut columns) = bind(catalog)?;
+        let logical = optimize(logical, &outputs, &mut columns, self.planner.rules, None);
+        let (suggestions, catalog) =
+            suggest(txn, catalog, &logical, &columns, &|catalog| plan_with(catalog, false))?;
+        let plan = plan_with(&catalog, self.planner.record)?;
+        let round = |cost: f64| Value::Real((cost * 10.0).round() / 10.0);
+        let row = |suggestion: Suggestion| {
+            vec![
+                Value::text(suggestion.sql),
+                round(suggestion.before),
+                round(suggestion.after),
+                Value::Integer(suggestion.size.div_ceil(1024) as i64),
+            ]
+        };
+        let rows = suggestions.into_iter().map(row).collect();
+        let report = Report { plan, measured: None, planning: None };
+        Ok((Outcome::Rows { fields: suggest_fields(), rows }, Some(report)))
     }
 
     /// Makes a table with the columns and the rows of a query.
@@ -1009,6 +1053,17 @@ fn constant_rows(plan: &mut Logical) -> Option<Vec<Row>> {
     };
     let rows = std::mem::take(rows);
     Some(rows.into_iter().map(|row| row.into_iter().map(value).collect()).collect())
+}
+
+pub(crate) fn suggest_fields() -> Vec<Field> {
+    let field = |(name, ty): (&str, _)| Field { name: name.into(), ty: Some(ty) };
+    let fields = [
+        ("statement", Type::Text),
+        ("cost_before", Type::Real),
+        ("cost_after", Type::Real),
+        ("kb", Type::Integer),
+    ];
+    fields.into_iter().map(field).collect()
 }
 
 pub(crate) fn insert_targets(table: &Table, columns: &[Ident]) -> Result<Vec<usize>> {

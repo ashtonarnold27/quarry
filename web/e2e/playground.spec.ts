@@ -62,6 +62,17 @@ test('the planner explains itself and can lose an ability', async ({ page }) => 
   await expect(page.locator('.sketch')).toContainText('Scan');
 });
 
+test('an index is suggested, created and used', async ({ page }) => {
+  await write(page, "SELECT count(*) FROM tickets WHERE booked = '2025-03-01'");
+  await page.getByRole('tab', { name: /Improve.*1 index/ }).click();
+  await expect(page.locator('.idea')).toContainText('CREATE INDEX tickets_booked ON tickets');
+  await page.getByRole('button', { name: 'Create it' }).click();
+  await expect(page.locator('.made')).toContainText('The index is there');
+  await expect(page.locator('.idea')).toBeHidden();
+  await page.getByRole('tab', { name: /^Run/ }).click();
+  await expect(page.locator('.card', { hasText: 'tickets_booked' })).toBeVisible();
+});
+
 test('a query that never ends can be stopped, and changes stay', async ({ page }) => {
   await write(page, 'CREATE TABLE kept (x INTEGER); INSERT INTO kept VALUES (7)');
   await expect(page.locator('.tables')).toContainText('kept');

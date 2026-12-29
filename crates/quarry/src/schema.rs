@@ -94,6 +94,7 @@ fn create_table(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateTable) 
             filter: None,
             unique: true,
             automatic: true,
+            imagined: None,
         };
         table.indexes.push(Arc::new(index));
     }
@@ -170,6 +171,7 @@ fn create_index(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateIndex) 
         filter,
         unique: definition.unique,
         automatic: false,
+        imagined: None,
     };
     build_index(txn, table, &index)?;
     catalog::save_index(txn, table, &index)?;

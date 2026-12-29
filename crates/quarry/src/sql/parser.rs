@@ -323,6 +323,14 @@ impl<'a> Parser<'a> {
                 let table = if self.is_name() { Some(self.name("a table name")?) } else { None };
                 Ok(Statement::Analyze(table))
             }
+            "suggest" => {
+                self.advance();
+                if !self.take_word("indexes") {
+                    self.expect_word("index")?;
+                }
+                self.expect_word("for")?;
+                Ok(Statement::Suggest(Box::new(self.nested(Self::statement)?)))
+            }
             "explain" => {
                 self.advance();
                 let analyze = self.take_word("analyze");

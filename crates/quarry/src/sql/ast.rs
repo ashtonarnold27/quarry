@@ -407,6 +407,8 @@ pub enum Statement {
     },
     /// Collects statistics about one table or all of them.
     Analyze(Option<Ident>),
+    /// `SUGGEST INDEXES FOR` a query, an update or a removal.
+    Suggest(Box<Statement>),
     Explain {
         analyze: bool,
         statement: Box<Statement>,

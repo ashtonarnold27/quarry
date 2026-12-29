@@ -9,10 +9,11 @@ mod show;
 use quarry::db::Watch;
 use quarry::error::Span;
 use quarry::plan::physical::PlannerOptions;
-use quarry::sql::{ast::Ident, parse};
+use quarry::sql::ast::{Ident, Statement};
+use quarry::sql::parse;
 use quarry::storage::file::MemoryFile;
 use quarry::storage::pager::PagerOptions;
-use quarry::{Connection, Database, Error, Outcome};
+use quarry::{Connection, Database, Error, Outcome, Value};
 use wasm_bindgen::prelude::*;
 
 use json::{Json, object};
@@ -179,6 +180,23 @@ impl Engine {
         Ok(object! { table: name, columns: import.columns, rows: import.rows })
     }
 
+    /// The indexes that would help the last statement of a text.
+    fn improve(&mut self, sql: &str, off: u32) -> quarry::Result<Json> {
+        let connection = &mut self.connections[0];
+        connection.planner = PlannerOptions { record: false, ..planner(off) };
+        let Some((statement, _)) = parse(sql)?.pop() else {
+            return Ok(Json::list([] as [Json; 0]));
+        };
+        let statement = Statement::Suggest(Box::new(statement));
+        let rows = connection.run(&statement, &[], Watch::default())?.0.rows();
+        Ok(Json::list(rows.iter().map(|row| match &row[..] {
+            [Value::Text(sql), Value::Real(before), Value::Real(after), Value::Integer(kb)] => {
+                object! { sql: &**sql, before: *before, after: *after, kb: *kb as f64 }
+            }
+            _ => unreachable!("that is what it gives"),
+        })))
+    }
+
     fn describe(&self) -> quarry::Result<Json> {
         let (txn, catalog) = self.database.snapshot()?;
         inspect::schema(&txn, &catalog)
@@ -254,6 +272,11 @@ impl Engine {
         self.run_all(session, sql, trace, off).to_string()
     }
 
+    /// Indexes that do not exist, but would make a query cheaper.
+    pub fn suggest(&mut self, sql: &str, off: u32) -> Result<String, JsError> {
+        self.improve(sql, off).map(|json| json.to_string()).map_err(|e| fail(&e))
+    }
+
     /// Turns the text of a CSV file into a table.
     pub fn load(&mut self, file: &str, text: &str) -> String {
         self.import(file, text).unwrap_or_else(|e| object! { error: error(&e, "") }).to_string()
@@ -316,6 +339,17 @@ mod tests {
         }
         let json = engine.run_all(0, "SELECT 'ä', x", 0, 0).to_string();
         assert!(json.contains("\"span\":[12,13]"), "{json}");
+    }
+
+    #[test]
+    fn an_index_is_suggested_until_it_exists() {
+        let mut engine = Engine::sample("night-trains").unwrap();
+        let sql = "SELECT day FROM trips WHERE delay > 200";
+        let json = engine.improve(sql, 0).unwrap().to_string();
+        let index = "CREATE INDEX trips_delay ON trips (delay)";
+        assert!(json.contains(index), "{json}");
+        engine.run_all(0, index, 0, 0);
+        assert_eq!(engine.improve(sql, 0).unwrap().to_string(), "[]");
     }
 
     #[test]

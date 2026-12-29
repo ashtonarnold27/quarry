@@ -213,6 +213,15 @@ export interface Recovery {
   damage: string | null;
 }
 
+/** An index that does not exist, but would help. */
+export interface Suggestion {
+  sql: string;
+  /** The cost of the query without it and with it. */
+  before: number;
+  after: number;
+  kb: number;
+}
+
 /** The table that a CSV file turned into, by its name in SQL. */
 export type Loaded =
   { table: string; columns: number; rows: number; error?: undefined } | { error: SqlError };
@@ -226,6 +235,8 @@ export interface Calls {
   backup(): [Uint8Array, Uint8Array];
   recover(file: Uint8Array, log: Uint8Array): null;
   run(session: number, sql: string, trace: number, off: number): Run;
+  /** Indexes that would make a query cheaper. */
+  suggest(sql: string, off: number): Suggestion[];
   /** Makes a table of a CSV file. */
   load(file: string, bytes: Uint8Array): Loaded;
   /** The whole result of a question, as a CSV file. */

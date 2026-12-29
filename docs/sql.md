@@ -24,6 +24,7 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 - `= ANY (SELECT …)`, `> ALL (SELECT …)` and the like
 - `CASE`, `CAST` and `::`, `LIKE`, `BETWEEN`, `IS DISTINCT FROM`
 - `EXPLAIN` and `EXPLAIN ANALYZE`
+- `SUGGEST INDEXES FOR` a query, an update or a removal, which is [Quarry's own](decisions/0010-suggested-indexes.md)
 
 Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORDER BY` inside), `bool_and`, `bool_or`, `stddev`, `variance` and their `_samp` and `_pop` forms. Window functions add `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value` and `last_value`.
 

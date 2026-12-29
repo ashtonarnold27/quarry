@@ -19,7 +19,7 @@ use crate::plan::bind::bind_default;
 use crate::plan::stats::TableStats;
 use crate::sql::ast::*;
 use crate::sql::parser::{nearest, parse_one};
-use crate::storage::btree::BTree;
+use crate::storage::btree::{BTree, Shape};
 use crate::storage::page::PageId;
 use crate::storage::txn::Txn;
 use crate::value::{Type, Value};
@@ -91,6 +91,9 @@ pub struct Index {
     pub unique: bool,
     /// Made by a constraint of the table, so it cannot be dropped by itself.
     pub automatic: bool,
+    /// The index does not exist, but would look like this if it did. The
+    /// planner is shown such an index to find out what it would be worth.
+    pub imagined: Option<Shape>,
 }
 
 #[derive(Clone, Debug)]
@@ -543,6 +546,7 @@ impl Catalog {
                         filter: Index::filter(table, definition.filter.as_ref())?,
                         unique: definition.unique,
                         automatic: *automatic,
+                        imagined: None,
                     };
                     table.indexes.push(Arc::new(index));
                     return Ok(());

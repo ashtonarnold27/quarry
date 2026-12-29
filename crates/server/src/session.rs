@@ -493,6 +493,7 @@ fn tag(statement: &Statement, count: u64) -> String {
             Statement::AlterTable { .. } => "ALTER TABLE",
             Statement::Analyze(_) => "ANALYZE",
             Statement::Explain { .. } => "EXPLAIN",
+            Statement::Suggest(_) => "SUGGEST",
             Statement::Begin { .. } => "BEGIN",
             Statement::Commit => "COMMIT",
             Statement::Rollback { .. } => "ROLLBACK",

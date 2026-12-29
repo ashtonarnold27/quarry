@@ -11,3 +11,4 @@ Each note says what was decided, what the other options were, and what the choic
 7. [SQLite as the judge](0007-sqlite-as-judge.md)
 8. [The same engine in the browser](0008-browser.md)
 9. [Speaking PostgreSQL's protocol](0009-postgresql-protocol.md)
+10. [Indexes that do not exist](0010-suggested-indexes.md)

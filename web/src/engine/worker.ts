@@ -48,6 +48,7 @@ const calls: Calls = {
   backup: () => [database().file(), database().log()],
   recover: (file, log) => replace(Engine.recover(file, log)),
   run: (session, sql, trace, off) => JSON.parse(database().run(session, sql, trace, off)),
+  suggest: (sql, off) => JSON.parse(database().suggest(sql, off)),
   load: (file, bytes) => JSON.parse(database().load(file, decode(bytes))),
   csv: (sql) => database().csv(sql),
   schema: () => JSON.parse(database().schema()),

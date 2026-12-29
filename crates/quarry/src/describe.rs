@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::db::{Connection, Field, Prepared, bind_conflict, insert_targets};
+use crate::db::{Connection, Field, Prepared, bind_conflict, insert_targets, suggest_fields};
 use crate::error::Result;
 use crate::plan::bind::Binder;
 use crate::plan::{Columns, Scalar};
@@ -82,6 +82,7 @@ impl Connection {
                 binder.query(query)?;
                 None
             }
+            Statement::Suggest(_) => Some(suggest_fields()),
             Statement::Explain { .. } => {
                 Some(vec![Field { name: "plan".into(), ty: Some(Type::Text) }])
             }
