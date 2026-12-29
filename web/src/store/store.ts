@@ -38,6 +38,15 @@ interface State {
   stop(): void;
 }
 
+/** The text from the last visit, where the browser lets a page keep one. */
+function remembered(): string | null {
+  try {
+    return localStorage.getItem(SQL_KEY);
+  } catch {
+    return null;
+  }
+}
+
 /** The statement to show first: one that failed, or the last with a plan. */
 export function mostTelling(results: Result[]): number {
   const failed = results.findIndex((r) => r.error);
@@ -76,14 +85,18 @@ export const useStore = create<State>((set, get) => {
     running: false,
     schema: null,
     version: 0,
-    sql: localStorage.getItem(SQL_KEY) ?? EXAMPLES[0]?.sql ?? '',
+    sql: remembered() ?? EXAMPLES[0]?.sql ?? '',
     ranSql: '',
     run: null,
     shown: 0,
     off: 0,
     show: (view) => set({ view }),
     setSql: (sql) => {
-      localStorage.setItem(SQL_KEY, sql);
+      try {
+        localStorage.setItem(SQL_KEY, sql);
+      } catch {
+        // Not allowed here. The text just does not outlive the page.
+      }
       set({ sql });
     },
     load: (sample) =>
