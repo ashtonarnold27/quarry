@@ -634,6 +634,10 @@ impl<'a> Planner<'a> {
                         Some(keys) => sorted(input, keys, count),
                         None => input.clone(),
                     };
+                    if *offset == 0 && matches!(input.op, Op::Sort { limit: Some(_), .. }) {
+                        // It stops by itself.
+                        return input;
+                    }
                     let after = count.map_or(input.rows, |n| input.rows.min(n as f64));
                     let rows = (after - *offset as f64).max(0.0);
                     let cost = at_fraction(&input, after / input.rows.max(1e-9));
