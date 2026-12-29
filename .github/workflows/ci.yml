@@ -59,7 +59,7 @@ jobs:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_INITDB_ARGS: --locale=C.UTF-8
         ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
     env:
       SEED: ${{ github.run_number }}
     steps:
@@ -74,6 +74,8 @@ jobs:
           ./target/release/quarry serve "$RUNNER_TEMP/empty.quarry" &
           for _ in {1..50}; do psql -h 127.0.0.1 -p 5433 -U postgres -c 'SELECT 1' && break; sleep 0.2; done
           python="$RUNNER_TEMP/python/bin/python"
+          # Thousands of the statements are errors on purpose, and the log need not have them.
+          psql -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET log_min_messages = 'panic'" -c 'SELECT pg_reload_conf()'
           $python tools/against_postgres.py --seed "$SEED" --patterns & patterns=$!
           $python tools/against_postgres.py --seed "$SEED"
           $python tools/merge_against_postgres.py --seed "$SEED"

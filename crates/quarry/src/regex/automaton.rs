@@ -768,8 +768,12 @@ impl Automaton {
                     }
                 });
                 let mut at = from;
+                // A round before others that may be left out is never for nothing.
+                let is_round = matches!(parts.last(), Some(Part { kind: Kind::More(_), .. }));
                 for (i, part) in parts.iter().enumerate() {
-                    let next = self.split(part, text, (at, to), |end| rest[i][end - from]);
+                    let least = if is_round && i == 0 { (from + 1).min(to) } else { at };
+                    let next =
+                        self.split(part, text, (at, to), |end| end >= least && rest[i][end - from]);
                     self.dissect(part, text, (at, next), found);
                     at = next;
                 }
