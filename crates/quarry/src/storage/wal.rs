@@ -15,7 +15,9 @@
 //! Each frame's checksum continues from the one before it, so frames are valid
 //! only as an unbroken chain from the header. Recovery follows the chain and
 //! stops where it breaks. The salt changes with every restart of the log, so
-//! frames left over from an earlier round never join the chain.
+//! frames left over from an earlier round never join the chain. They stay in
+//! the file, since writing over them is much faster than making a file grow:
+//! its length does not have to be synced as well.
 
 use crate::error::{Result, fail};
 use crate::storage::crc::crc32;
@@ -28,6 +30,8 @@ const VERSION: u32 = 1;
 const HEADER: usize = 32;
 pub const FRAME_HEADER: usize = 24;
 pub const FRAME: usize = FRAME_HEADER + PAGE_SIZE;
+/// A longer log gives its space back when it starts again.
+const KEEP: u64 = 4000 * FRAME as u64;
 
 /// Where the log keeps one version of a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +72,7 @@ impl Wal {
             // The log is empty, or the power failed while it was starting
             // again. That happens only after a checkpoint has been synced, so
             // the database file has everything.
+            wal.file.truncate(0)?;
             wal.restart(mix(length))?;
             return Ok((wal, Recovery { discarded: length, ..Recovery::default() }));
         }
@@ -95,13 +100,26 @@ impl Wal {
             }
         }
         recovery.frames = wal.frames;
-        let end = Self::offset(wal.frames);
-        recovery.discarded = length.saturating_sub(end);
+        recovery.discarded = wal.unfinished(length)?;
         if recovery.discarded > 0 {
-            wal.file.truncate(end)?;
+            wal.file.truncate(Self::offset(wal.frames))?;
             wal.file.sync()?;
         }
         Ok((wal, recovery))
+    }
+
+    /// Bytes after the last commit that were written in this round.
+    fn unfinished(&mut self, length: u64) -> Result<u64> {
+        let end = Self::offset(self.frames);
+        let mut last = end;
+        for at in (end..length).step_by(FRAME) {
+            let mut salt = [0; 8];
+            self.file.read_at(at + 8, &mut salt)?;
+            if salt == self.salt.to_le_bytes() {
+                last = length.min(at + FRAME as u64);
+            }
+        }
+        Ok(last - end)
     }
 
     fn offset(frame: u64) -> u64 {
@@ -204,7 +222,9 @@ impl Wal {
         header[16..24].copy_from_slice(&self.salt.to_le_bytes());
         let checksum = crc32(0, &header[..24]);
         header[24..28].copy_from_slice(&checksum.to_le_bytes());
-        self.file.truncate(0)?;
+        if self.file.len()? > KEEP {
+            self.file.truncate(0)?;
+        }
         self.file.write_at(0, &header)?;
         self.file.sync()?;
         self.chain = checksum;
