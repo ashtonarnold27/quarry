@@ -31,6 +31,16 @@ function replace(next: Engine): null {
   return null;
 }
 
+/** Files from older spreadsheets are not UTF-8. */
+function decode(bytes: Uint8Array): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder('windows-1252').decode(bytes);
+  }
+}
+
 const calls: Calls = {
   sample: (name) => replace(new Engine(name)),
   open: (bytes) => replace(Engine.open(bytes)),
@@ -38,6 +48,7 @@ const calls: Calls = {
   backup: () => [database().file(), database().log()],
   recover: (file, log) => replace(Engine.recover(file, log)),
   run: (session, sql, trace, off) => JSON.parse(database().run(session, sql, trace, off)),
+  load: (file, bytes) => JSON.parse(database().load(file, decode(bytes))),
   schema: () => JSON.parse(database().schema()),
   tree: (root) => JSON.parse(database().tree(root)),
   page: (root, id) => JSON.parse(database().page(root, id)),

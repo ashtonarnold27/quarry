@@ -1,7 +1,8 @@
-import { ChevronRight, KeyRound, Link2 } from 'lucide-react';
+import { ChevronRight, KeyRound, Link2, Plus } from 'lucide-react';
 import { useState } from 'react';
 import type { Table } from '../engine/types';
 import { useStore } from '../store/store';
+import { pickFiles } from '../ui/files';
 import { count } from '../ui/format';
 import { EXAMPLES } from './examples';
 
@@ -37,7 +38,7 @@ export function Sidebar() {
       <section>
         <h2>Tables</h2>
         {schema && schema.tables.length === 0 && (
-          <p className="hint">None yet. CREATE TABLE makes the first one.</p>
+          <p className="hint">None yet. CREATE TABLE makes one, and so does a CSV file.</p>
         )}
         <ul className="tables">
           {schema?.tables.map((table) => (
@@ -50,6 +51,10 @@ export function Sidebar() {
             </li>
           ))}
         </ul>
+        <button type="button" className="add" onClick={() => pickFiles('.csv,.tsv,.txt')}>
+          <Plus size={13} aria-hidden="true" />
+          Add a CSV file
+        </button>
       </section>
     </aside>
   );
@@ -79,6 +84,7 @@ function TableItem({ table }: { table: Table }) {
             .map((index) => (
               <li key={index.name} className="index">
                 index on {index.columns}
+                {index.filter && <> where {index.filter}</>}
               </li>
             ))}
         </ul>

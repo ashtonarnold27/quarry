@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 quarry = { path = "crates/quarry" }
+quarry-csv = { path = "crates/csv" }
 samples = { path = "crates/samples" }
 wasm-bindgen = "=0.2.131"
 proptest = { version = "1.12", default-features = false, features = ["std"] }

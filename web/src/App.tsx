@@ -4,6 +4,7 @@ import { QueryView } from './query/QueryView';
 import { StorageView } from './storage/StorageView';
 import { useStore } from './store/store';
 import { TransactionsView } from './transactions/TransactionsView';
+import { DropZone } from './ui/DropZone';
 import { TopBar } from './ui/TopBar';
 
 let started = false;
@@ -39,6 +40,7 @@ export function App() {
         {view === 'transactions' && <TransactionsView />}
         {view === 'crash' && <CrashView />}
       </main>
+      <DropZone />
     </div>
   );
 }

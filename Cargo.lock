@@ -196,6 +196,14 @@ name = "quarry-cli"
 version = "0.1.0"
 dependencies = [
  "quarry",
+ "quarry-csv",
+]
+
+[[package]]
+name = "quarry-csv"
+version = "0.1.0"
+dependencies = [
+ "quarry",
 ]
 
 [[package]]
@@ -203,6 +211,7 @@ name = "quarry-wasm"
 version = "0.1.0"
 dependencies = [
  "quarry",
+ "quarry-csv",
  "samples",
  "wasm-bindgen",
 ]

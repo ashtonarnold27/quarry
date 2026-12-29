@@ -8,6 +8,8 @@ export type View = 'query' | 'storage' | 'transactions' | 'crash';
 /** Events to record. More would not be watched, and take time to hand over. */
 const TRACE = 4000;
 const SQL_KEY = 'quarry.sql';
+/** What a database file holds right after the header of its first page. */
+const MAGIC = 'QUARRYDB';
 const STOPPED = 'stopped';
 
 interface State {
@@ -30,7 +32,8 @@ interface State {
   show(view: View): void;
   setSql(sql: string): void;
   load(sample: string): Promise<void>;
-  openFile(bytes: Uint8Array): Promise<void>;
+  /** Opens a database, or makes a table of each CSV file. */
+  openFiles(files: File[]): Promise<void>;
   execute(sql?: string): Promise<void>;
   toggle(bit: number): void;
   select(statement: number): void;
@@ -55,6 +58,18 @@ export function mostTelling(results: Result[]): number {
   return planned >= 0 ? planned : results.length - 1;
 }
 
+/** The bytes of the first file that is a database, whatever its name. */
+async function findDatabase(files: File[]): Promise<Uint8Array | null> {
+  for (const file of files) {
+    if ((await file.slice(0, 64).text()).includes(MAGIC)) return bytesOf(file);
+  }
+  return null;
+}
+
+async function bytesOf(file: File): Promise<Uint8Array> {
+  return new Uint8Array(await file.arrayBuffer());
+}
+
 /** Brings the database back as it was after the last commit. */
 let restore: () => Promise<unknown> = () => ask('sample', 'night-trains');
 
@@ -62,6 +77,9 @@ async function keep() {
   const [file, log] = await ask('backup');
   restore = () => ask('recover', file, log);
 }
+
+/** What was asked for while something else was running. */
+let next: string | undefined;
 
 export const useStore = create<State>((set, get) => {
   const replaceWith = async (make: () => Promise<unknown>) => {
@@ -104,14 +122,45 @@ export const useStore = create<State>((set, get) => {
         restore = () => ask('sample', sample);
         return restore();
       }),
-    openFile: (bytes) =>
-      replace(async () => {
-        await ask('open', bytes);
-        restore = () => ask('open', bytes);
-      }),
+    openFiles: async (files) => {
+      if (get().running || get().loading) return;
+      const saved = await findDatabase(files);
+      if (saved) {
+        return replace(async () => {
+          await ask('open', saved);
+          restore = () => ask('open', saved);
+        });
+      }
+      let table: string | undefined;
+      let failure: Result | undefined;
+      await replace(async () => {
+        for (const file of files) {
+          const loaded = await ask('load', file.name, await bytesOf(file));
+          if (loaded.error) {
+            failure = {
+              error: { ...loaded.error, message: `${file.name}: ${loaded.error.message}` },
+            };
+            break;
+          }
+          table = loaded.table;
+        }
+        if (table) await keep();
+      });
+      set({ view: 'query' });
+      if (failure) {
+        set({ run: { parsing: 0, results: [failure] }, shown: 0 });
+      } else if (table) {
+        get().setSql(`SELECT * FROM ${table} LIMIT 100;`);
+        await get().execute();
+      }
+    },
     execute: async (given) => {
       const sql = given ?? get().sql;
-      if (get().running || !sql.trim()) return;
+      if (!sql.trim()) return;
+      if (get().running) {
+        next = sql;
+        return;
+      }
       set({ running: true });
       try {
         const run = await ask('run', 0, sql, TRACE, get().off);
@@ -140,6 +189,11 @@ export const useStore = create<State>((set, get) => {
         }
       }
       set({ running: false });
+      if (next) {
+        const wanted = next;
+        next = undefined;
+        await get().execute(wanted);
+      }
     },
     toggle: (bit) => {
       set({ off: get().off ^ (1 << bit) });
@@ -151,7 +205,10 @@ export const useStore = create<State>((set, get) => {
       if (ranSql && isQuestion) void get().execute(ranSql);
     },
     select: (shown) => set({ shown }),
-    stop: () => stop(STOPPED),
+    stop: () => {
+      next = undefined;
+      stop(STOPPED);
+    },
     refresh: async () => {
       const schema = await ask('schema');
       set({ schema, version: get().version + 1 });

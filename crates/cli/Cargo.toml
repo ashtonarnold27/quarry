@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 quarry.workspace = true
+quarry-csv.workspace = true
 
 [lints]
 workspace = true

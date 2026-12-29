@@ -9,7 +9,7 @@ mod show;
 use quarry::db::Watch;
 use quarry::error::Span;
 use quarry::plan::physical::PlannerOptions;
-use quarry::sql::parse;
+use quarry::sql::{ast::Ident, parse};
 use quarry::storage::file::MemoryFile;
 use quarry::storage::pager::PagerOptions;
 use quarry::{Connection, Database, Error, Outcome};
@@ -157,6 +157,14 @@ impl Engine {
         object! { parsing: parsing, results: results }
     }
 
+    fn import(&mut self, file: &str, text: &str) -> quarry::Result<Json> {
+        let connection = &mut self.connections[0];
+        let table = quarry_csv::table_name(connection, file)?;
+        let import = quarry_csv::load(connection, &table, text)?;
+        let name = Ident::new(import.table).to_string();
+        Ok(object! { table: name, columns: import.columns, rows: import.rows })
+    }
+
     fn describe(&self) -> quarry::Result<Json> {
         let (txn, catalog) = self.database.snapshot()?;
         inspect::schema(&txn, &catalog)
@@ -232,6 +240,11 @@ impl Engine {
         self.run_all(session, sql, trace, off).to_string()
     }
 
+    /// Turns the text of a CSV file into a table.
+    pub fn load(&mut self, file: &str, text: &str) -> String {
+        self.import(file, text).unwrap_or_else(|e| object! { error: error(&e, "") }).to_string()
+    }
+
     /// Tables, columns, indexes and views.
     pub fn schema(&self) -> Result<String, JsError> {
         self.describe().map(|json| json.to_string()).map_err(|e| fail(&e))
@@ -279,6 +292,14 @@ mod tests {
         }
         let json = engine.run_all(0, "SELECT 'ä', x", 0, 0).to_string();
         assert!(json.contains("\"span\":[12,13]"), "{json}");
+    }
+
+    #[test]
+    fn a_file_becomes_a_table() {
+        let mut engine = Engine::sample("empty").unwrap();
+        let json = engine.load("My pets.csv", "id,name\n1,Ink\n2,Moss");
+        assert_eq!(json, r#"{"table":"my_pets","columns":2,"rows":2}"#);
+        assert!(engine.load("x.csv", "").contains("the file is empty"));
     }
 
     #[test]

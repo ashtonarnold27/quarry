@@ -1,4 +1,4 @@
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type FileChooser, type Page, test } from '@playwright/test';
 import { EXAMPLES } from '../src/query/examples';
 import { SCENARIOS } from '../src/transactions/scenarios';
 
@@ -17,6 +17,17 @@ test.afterEach(() => expect(problems).toEqual([]));
 async function write(page: Page, sql: string) {
   await page.getByRole('textbox', { name: 'SQL' }).fill(sql);
   await page.keyboard.press('Control+Enter');
+}
+
+type Files = Parameters<FileChooser['setFiles']>[0];
+
+async function choose(page: Page, item: RegExp, files: Files) {
+  await page.getByRole('button', { name: 'Database' }).click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('menuitem', { name: item }).click(),
+  ]);
+  await chooser.setFiles(files);
 }
 
 test('every example runs and shows its plan', async ({ page }) => {
@@ -128,10 +139,40 @@ test('a database can be saved and opened again', async ({ page }) => {
   await page.getByRole('button', { name: 'Database' }).click();
   await page.getByRole('menuitem', { name: /New database/ }).click();
   await expect(page.locator('.tables')).not.toContainText('notes');
-  await page.locator('input[type=file]').setInputFiles(path);
+  await choose(page, /Open a database/, path);
   await expect(page.locator('.tables')).toContainText('notes');
   await write(page, 'SELECT * FROM notes');
   await expect(page.locator('tbody')).toHaveText('hello');
+});
+
+test('a CSV file becomes a table, chosen or dropped', async ({ page }) => {
+  const text = 'id;Name;Born\n1;"Lovelace; Ada";1815-12-10\n2;Grace Hopper;1906-12-09\n';
+  await choose(page, /Add a CSV file/, {
+    name: 'Famous People.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from(text),
+  });
+  await expect(page.getByRole('textbox', { name: 'SQL' })).toContainText('famous_people');
+  await expect(page.locator('tbody tr')).toHaveCount(2);
+  await expect(page.locator('tbody')).toContainText('Lovelace; Ada');
+  await write(page, 'SELECT extract(year FROM born) FROM famous_people WHERE id = 2');
+  await expect(page.locator('tbody')).toHaveText('1906');
+
+  const files = await page.evaluateHandle(() => {
+    const data = new DataTransfer();
+    // The byte is an é, as older spreadsheets write it.
+    const bytes = new Uint8Array([...new TextEncoder().encode('dish\nPur'), 0xe9]);
+    data.items.add(new File([bytes], 'menu.csv'));
+    data.items.add(new File(['a,b\n1,2,3'], 'broken.csv'));
+    return data;
+  });
+  await page.dispatchEvent('.cm-content', 'dragover', { dataTransfer: files });
+  await expect(page.getByText('Drop a CSV file')).toBeVisible();
+  await page.dispatchEvent('.cm-content', 'drop', { dataTransfer: files });
+  await expect(page.getByText('Drop a CSV file')).toBeHidden();
+  await expect(page.getByRole('alert')).toContainText('broken.csv: line 2 has 3 cells');
+  await write(page, 'SELECT * FROM menu');
+  await expect(page.locator('tbody')).toHaveText('Puré');
 });
 
 test('nothing is cut off on a phone', async ({ page }) => {

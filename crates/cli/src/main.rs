@@ -1,6 +1,7 @@
 //! `quarry [file] [sql …]`: a shell for Quarry databases.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -14,11 +15,12 @@ Usage: quarry [FILE] [SQL ...]
 Without a file the database lives in memory. Without SQL, statements are read
 from the terminal; each ends with a semicolon.
 
-.tables          list tables and views
-.schema [name]   show how they were created
-.check           verify every page, tree and index
-.timer on|off    show how long statements take
-.quit            leave";
+.tables                list tables and views
+.schema [NAME]         show how they were created
+.import FILE [TABLE]   turn a CSV file into a table
+.check                 verify every page, tree and index
+.timer on|off          show how long statements take
+.quit                  leave";
 
 struct Shell {
     connection: Connection,
@@ -99,6 +101,7 @@ impl Shell {
                 let name = Value::text(table).to_sql();
                 self.run(&format!("SELECT sql FROM quarry_tables WHERE name = {name}"));
             }
+            (".import", arg) => self.import(arg),
             (".check", _) => match self.connection.database().check() {
                 Ok(rows) => println!("All {rows} rows and every page are in order."),
                 Err(error) => eprintln!("{}", error.render("")),
@@ -107,6 +110,27 @@ impl Shell {
             (".timer", "off") => self.timer = false,
             (".help", _) => println!("{HELP}"),
             _ => eprintln!("There is no {line}. Type .help for help."),
+        }
+    }
+
+    fn import(&mut self, arg: &str) {
+        // A path may hold spaces, the name of a table does not.
+        let (path, table) = match arg.rsplit_once(' ') {
+            Some((path, table)) if !Path::new(arg).exists() => (path, Some(table)),
+            _ => (arg, None),
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => return eprintln!("{path}: {error}"),
+        };
+        let table = match table {
+            Some(table) => Ok(table.to_owned()),
+            None => quarry_csv::table_name(&mut self.connection, path),
+        };
+        match table.and_then(|table| quarry_csv::load(&mut self.connection, &table, &text)) {
+            Ok(quarry_csv::Import { table, rows: 1, .. }) => println!("1 row is now in {table}"),
+            Ok(import) => println!("{} rows are now in {}", import.rows, import.table),
+            Err(error) => eprintln!("{path}: {}", error.render("")),
         }
     }
 

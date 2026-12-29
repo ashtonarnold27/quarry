@@ -104,6 +104,33 @@ GROUP BY p.country
 ORDER BY passengers DESC;`,
   },
   {
+    title: 'Sales with subtotals',
+    about: 'ROLLUP groups three ways in one pass: by both, by operator, and all.',
+    sql: `SELECT CASE WHEN grouping(n.operator) = 1 THEN 'All' ELSE n.operator END AS operator,
+       coalesce(t.class, 'Total') AS class,
+       count(*) AS tickets, round(sum(t.price)) AS revenue
+FROM tickets t
+JOIN trips tr ON tr.id = t.trip
+JOIN trains n ON n.id = tr.train
+GROUP BY ROLLUP (n.operator, t.class)
+ORDER BY grouping(n.operator), n.operator, grouping(t.class), revenue DESC;`,
+  },
+  {
+    title: 'Two worst nights of each train',
+    about: 'LATERAL runs a query once for every train, and an index keeps each run short.',
+    sql: `CREATE INDEX IF NOT EXISTS trips_late ON trips (train, delay) WHERE delay > 60;
+
+SELECT n.name, worst.day, worst.delay
+FROM trains n
+CROSS JOIN LATERAL (
+  SELECT t.day, t.delay FROM trips t
+  WHERE t.train = n.id AND t.delay > 60
+  ORDER BY t.delay DESC
+  LIMIT 2
+) AS worst
+ORDER BY worst.delay DESC;`,
+  },
+  {
     title: 'Break a rule',
     about: 'The second change breaks a foreign key, so the whole statement is undone.',
     sql: `UPDATE trips SET delay = 0

@@ -223,6 +223,29 @@ main {
   text-decoration: underline;
 }
 
+.dropzone {
+  position: fixed;
+  z-index: 50;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 65%);
+  pointer-events: none;
+}
+.dropzone p {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  padding: 36px 48px;
+  border: 1.5px dashed var(--accent);
+  border-radius: 12px;
+  background: var(--raised);
+  font-size: 17px;
+}
+.dropzone svg {
+  color: var(--accent);
+}
+
 /* Query */
 
 .query {
@@ -291,6 +314,18 @@ main {
 .tables small {
   margin-left: auto;
   font-variant-numeric: tabular-nums;
+}
+.sidebar .add {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: var(--soft);
+}
+.sidebar .add:hover {
+  color: var(--ink);
 }
 .view-item {
   display: flex;

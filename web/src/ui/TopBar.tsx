@@ -1,7 +1,8 @@
-import { Database, Download, FilePlus2, FolderOpen, TrainFront } from 'lucide-react';
+import { Database, Download, FilePlus2, FolderOpen, Table2, TrainFront } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { ask } from '../engine/client';
 import { useStore, type View } from '../store/store';
+import { pickFiles } from './files';
 
 const VIEWS: { id: View; name: string }[] = [
   { id: 'query', name: 'Query' },
@@ -43,7 +44,6 @@ export function TopBar() {
 function DatabaseMenu() {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  const file = useRef<HTMLInputElement>(null);
   const store = useStore.getState();
 
   useEffect(() => {
@@ -105,11 +105,18 @@ function DatabaseMenu() {
               <small>Empty, for your own tables</small>
             </span>
           </button>
-          <button type="button" role="menuitem" onClick={choose(() => file.current?.click())}>
+          <button type="button" role="menuitem" onClick={choose(() => pickFiles('.csv,.tsv,.txt'))}>
+            <Table2 size={16} aria-hidden="true" />
+            <span>
+              Add a CSV file
+              <small>It becomes a new table</small>
+            </span>
+          </button>
+          <button type="button" role="menuitem" onClick={choose(() => pickFiles('.quarry'))}>
             <FolderOpen size={16} aria-hidden="true" />
             <span>
-              Open a file
-              <small>It stays on your computer</small>
+              Open a database
+              <small>A file that you saved before</small>
             </span>
           </button>
           <button type="button" role="menuitem" onClick={choose(save)}>
@@ -121,17 +128,6 @@ function DatabaseMenu() {
           </button>
         </div>
       )}
-      <input
-        ref={file}
-        type="file"
-        hidden
-        accept=".quarry"
-        onChange={async (event) => {
-          const chosen = event.target.files?.[0];
-          event.target.value = '';
-          if (chosen) await store.openFile(new Uint8Array(await chosen.arrayBuffer()));
-        }}
-      />
     </div>
   );
 }
