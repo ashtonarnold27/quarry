@@ -1,0 +1,194 @@
+//! SQL values and their types.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use crate::date;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    Integer,
+    Real,
+    Text,
+    Boolean,
+    Date,
+}
+
+impl Type {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Integer => "INTEGER",
+            Self::Real => "REAL",
+            Self::Text => "TEXT",
+            Self::Boolean => "BOOLEAN",
+            Self::Date => "DATE",
+        }
+    }
+
+    pub fn is_numeric(self) -> bool {
+        matches!(self, Self::Integer | Self::Real)
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One value. Text is shared, so that copying a row never copies its strings.
+#[derive(Clone, Debug, Default)]
+pub enum Value {
+    #[default]
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(Arc<str>),
+    Boolean(bool),
+    /// Days since 1970-01-01.
+    Date(i32),
+}
+
+pub type Row = Vec<Value>;
+
+impl Value {
+    pub fn text(text: impl Into<Arc<str>>) -> Self {
+        Self::Text(text.into())
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    pub fn is_true(&self) -> bool {
+        matches!(self, Self::Boolean(true))
+    }
+
+    /// The type, or none for `NULL`.
+    pub fn type_of(&self) -> Option<Type> {
+        Some(match self {
+            Self::Null => return None,
+            Self::Integer(_) => Type::Integer,
+            Self::Real(_) => Type::Real,
+            Self::Text(_) => Type::Text,
+            Self::Boolean(_) => Type::Boolean,
+            Self::Date(_) => Type::Date,
+        })
+    }
+
+    /// Compares as SQL does: anything compared with `NULL` is unknown.
+    pub fn compare(&self, other: &Self) -> Option<Ordering> {
+        if self.is_null() || other.is_null() { None } else { Some(self.cmp(other)) }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Boolean(_) => 1,
+            Self::Integer(_) | Self::Real(_) => 2,
+            Self::Date(_) => 3,
+            Self::Text(_) => 4,
+        }
+    }
+
+    /// The value as a literal that the parser reads back.
+    pub fn to_sql(&self) -> String {
+        match self {
+            Self::Text(text) => format!("'{}'", text.replace('\'', "''")),
+            Self::Date(_) => format!("DATE '{self}'"),
+            Self::Null => "NULL".into(),
+            Self::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            _ => self.to_string(),
+        }
+    }
+}
+
+/// The order of `ORDER BY` and of indexes: `NULL` first, then by value.
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
+            (Self::Real(a), Self::Real(b)) => compare_reals(*a, *b),
+            (Self::Integer(a), Self::Real(b)) => compare_reals(*a as f64, *b),
+            (Self::Real(a), Self::Integer(b)) => compare_reals(*a, *b as f64),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
+            (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+/// Minus zero equals zero, and the engine never lets a NaN into a value.
+fn compare_reals(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b))
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Value {}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u8(self.rank());
+        match self {
+            Self::Null => {}
+            // An integer equals a real of the same size, so they hash alike.
+            Self::Integer(i) => state.write_u64((*i as f64 + 0.0).to_bits()),
+            Self::Real(r) => state.write_u64((r + 0.0).to_bits()),
+            Self::Text(text) => state.write(text.as_bytes()),
+            Self::Boolean(b) => state.write_u8(u8::from(*b)),
+            Self::Date(d) => state.write_i32(*d),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("NULL"),
+            Self::Integer(i) => write!(f, "{i}"),
+            // Always with a point or an exponent, so that 1.0 stays a real.
+            Self::Real(r) => write!(f, "{r:?}"),
+            Self::Text(text) => f.write_str(text),
+            Self::Boolean(b) => write!(f, "{b}"),
+            Self::Date(d) => f.write_str(&date::format(*d)),
+        }
+    }
+}
+
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Self::Integer(value)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(value: f64) -> Self {
+        Self::Real(value)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Boolean(value)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        Self::text(value)
+    }
+}

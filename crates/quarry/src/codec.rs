@@ -1,0 +1,330 @@
+//! How values become bytes.
+//!
+//! There are two encodings with different goals:
+//!
+//! * A **record** is compact. It holds the columns of a row.
+//! * A **key** sorts. Comparing two keys byte by byte gives the same answer as
+//!   comparing the values, so the B+tree never needs to know about types.
+
+use std::sync::Arc;
+
+use crate::error::{Result, err};
+use crate::value::{Type, Value};
+
+pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+pub fn varint_len(value: u64) -> usize {
+    (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+pub fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*at).ok_or_else(|| err!(Corrupt, "a number is cut short"))?;
+        *at += 1;
+        value |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(err!(Corrupt, "a number is too long"))
+}
+
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn unzigzag(value: u64) -> i64 {
+    (value >> 1) as i64 ^ -((value & 1) as i64)
+}
+
+const NULL: u8 = 0;
+const INTEGER: u8 = 1;
+const REAL: u8 = 2;
+const TEXT: u8 = 3;
+const FALSE: u8 = 4;
+const TRUE: u8 = 5;
+const DATE: u8 = 6;
+/// Texts up to this length keep their length in the tag.
+const SHORT_TEXT: u8 = 16;
+
+/// Appends a row: the number of columns, then each value behind a tag.
+pub fn encode_record(out: &mut Vec<u8>, values: &[Value]) {
+    put_varint(out, values.len() as u64);
+    for value in values {
+        match value {
+            Value::Null => out.push(NULL),
+            Value::Integer(i) => {
+                out.push(INTEGER);
+                put_varint(out, zigzag(*i));
+            }
+            Value::Real(r) => {
+                out.push(REAL);
+                out.extend_from_slice(&r.to_le_bytes());
+            }
+            Value::Text(text) => {
+                if text.len() < usize::from(u8::MAX - SHORT_TEXT) {
+                    out.push(SHORT_TEXT + text.len() as u8);
+                } else {
+                    out.push(TEXT);
+                    put_varint(out, text.len() as u64);
+                }
+                out.extend_from_slice(text.as_bytes());
+            }
+            Value::Boolean(b) => out.push(if *b { TRUE } else { FALSE }),
+            Value::Date(d) => {
+                out.push(DATE);
+                put_varint(out, zigzag(i64::from(*d)));
+            }
+        }
+    }
+}
+
+fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8]> {
+    let end = at.checked_add(len).filter(|end| *end <= bytes.len());
+    let end = end.ok_or_else(|| err!(Corrupt, "a value is cut short"))?;
+    let slice = &bytes[*at..end];
+    *at = end;
+    Ok(slice)
+}
+
+fn utf8(bytes: &[u8]) -> Result<Arc<str>> {
+    std::str::from_utf8(bytes).map(Arc::from).map_err(|_| err!(Corrupt, "a text is not UTF-8"))
+}
+
+/// Reads one value, or only steps over it when `wanted` is false.
+fn read_value(bytes: &[u8], at: &mut usize, wanted: bool) -> Result<Value> {
+    let tag = take(bytes, at, 1)?[0];
+    Ok(match tag {
+        NULL => Value::Null,
+        INTEGER => Value::Integer(unzigzag(read_varint(bytes, at)?)),
+        REAL => {
+            let raw = take(bytes, at, 8)?;
+            Value::Real(f64::from_le_bytes(raw.try_into().expect("eight bytes")))
+        }
+        FALSE => Value::Boolean(false),
+        TRUE => Value::Boolean(true),
+        DATE => Value::Date(unzigzag(read_varint(bytes, at)?) as i32),
+        TEXT | SHORT_TEXT.. => {
+            let len = if tag == TEXT {
+                read_varint(bytes, at)? as usize
+            } else {
+                usize::from(tag - SHORT_TEXT)
+            };
+            let raw = take(bytes, at, len)?;
+            if wanted { Value::Text(utf8(raw)?) } else { Value::Null }
+        }
+        _ => return Err(err!(Corrupt, "unknown value tag {tag}")),
+    })
+}
+
+pub fn decode_record(bytes: &[u8]) -> Result<Vec<Value>> {
+    let mut at = 0;
+    let count = read_varint(bytes, &mut at)? as usize;
+    let mut values = Vec::with_capacity(count.min(bytes.len()));
+    for _ in 0..count {
+        values.push(read_value(bytes, &mut at, true)?);
+    }
+    Ok(values)
+}
+
+/// Reads the columns named in `wanted`, which must be in rising order.
+///
+/// Gives none for a column that was added to the table after the row was
+/// written.
+pub fn decode_columns(
+    bytes: &[u8],
+    wanted: &[usize],
+    mut each: impl FnMut(usize, Option<Value>),
+) -> Result<()> {
+    let mut at = 0;
+    let count = read_varint(bytes, &mut at)? as usize;
+    let mut column = 0;
+    for (slot, &want) in wanted.iter().enumerate() {
+        while column < want.min(count) {
+            read_value(bytes, &mut at, false)?;
+            column += 1;
+        }
+        if want < count {
+            each(slot, Some(read_value(bytes, &mut at, true)?));
+            column += 1;
+        } else {
+            each(slot, None);
+        }
+    }
+    Ok(())
+}
+
+/// Appends a value so that keys sort as values do.
+pub fn encode_key(out: &mut Vec<u8>, value: &Value) {
+    if value.is_null() {
+        out.push(0);
+        return;
+    }
+    out.push(1);
+    match value {
+        Value::Null => {}
+        // Flipping the sign bit puts negative numbers before positive ones.
+        Value::Integer(i) => out.extend_from_slice(&rowid_key(*i)),
+        Value::Real(r) => {
+            // Bigger negative reals have bigger bits, so flip all of theirs.
+            let bits = (r + 0.0).to_bits();
+            let flipped = if bits >> 63 == 1 { !bits } else { bits ^ (1 << 63) };
+            out.extend_from_slice(&flipped.to_be_bytes());
+        }
+        Value::Text(text) => {
+            // A text ends with 00 00, and a 00 inside it becomes 00 FF, so "a"
+            // sorts before "ab" whatever follows it in the key.
+            for &byte in text.as_bytes() {
+                out.push(byte);
+                if byte == 0 {
+                    out.push(0xFF);
+                }
+            }
+            out.extend_from_slice(&[0, 0]);
+        }
+        Value::Boolean(b) => out.push(u8::from(*b)),
+        Value::Date(d) => out.extend_from_slice(&((*d as u32) ^ (1 << 31)).to_be_bytes()),
+    }
+}
+
+/// The inverse of `encode_key`.
+pub fn decode_key(bytes: &[u8], at: &mut usize, ty: Type) -> Result<Value> {
+    if take(bytes, at, 1)?[0] == 0 {
+        return Ok(Value::Null);
+    }
+    Ok(match ty {
+        Type::Integer => Value::Integer(key_rowid(take(bytes, at, 8)?)?),
+        Type::Real => {
+            let bits = u64::from_be_bytes(take(bytes, at, 8)?.try_into().expect("eight bytes"));
+            let bits = if bits >> 63 == 1 { bits ^ (1 << 63) } else { !bits };
+            Value::Real(f64::from_bits(bits))
+        }
+        Type::Boolean => Value::Boolean(take(bytes, at, 1)?[0] == 1),
+        Type::Date => {
+            let raw = u32::from_be_bytes(take(bytes, at, 4)?.try_into().expect("four bytes"));
+            Value::Date((raw ^ (1 << 31)) as i32)
+        }
+        Type::Text => {
+            let mut text = Vec::new();
+            loop {
+                let byte = take(bytes, at, 1)?[0];
+                if byte == 0 && take(bytes, at, 1)?[0] == 0 {
+                    break;
+                }
+                text.push(byte);
+            }
+            Value::Text(utf8(&text)?)
+        }
+    })
+}
+
+pub fn rowid_key(rowid: i64) -> [u8; 8] {
+    ((rowid as u64) ^ (1 << 63)).to_be_bytes()
+}
+
+pub fn key_rowid(key: &[u8]) -> Result<i64> {
+    let raw: [u8; 8] = key.try_into().map_err(|_| err!(Corrupt, "a row id is not 8 bytes"))?;
+    Ok((u64::from_be_bytes(raw) ^ (1 << 63)) as i64)
+}
+
+/// The smallest key greater than every key that starts with `prefix`, or none
+/// when there is no such key.
+pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&b| b != 0xFF)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn value(ty: Type) -> BoxedStrategy<Value> {
+        let some = match ty {
+            Type::Integer => any::<i64>().prop_map(Value::Integer).boxed(),
+            Type::Real => any::<f64>()
+                .prop_filter("no NaN", |r| !r.is_nan())
+                .prop_map(|r| Value::Real(r + 0.0))
+                .boxed(),
+            Type::Text => proptest::collection::vec(
+                prop_oneof![Just('\0'), Just('a'), Just('b'), any::<char>()],
+                0..12,
+            )
+            .prop_map(|c| Value::text(c.into_iter().collect::<String>()))
+            .boxed(),
+            Type::Boolean => any::<bool>().prop_map(Value::Boolean).boxed(),
+            Type::Date => any::<i32>().prop_map(Value::Date).boxed(),
+        };
+        prop_oneof![1 => Just(Value::Null), 6 => some].boxed()
+    }
+
+    fn any_type() -> impl Strategy<Value = Type> {
+        prop_oneof![
+            Just(Type::Integer),
+            Just(Type::Real),
+            Just(Type::Text),
+            Just(Type::Boolean),
+            Just(Type::Date)
+        ]
+    }
+
+    fn pair() -> impl Strategy<Value = (Type, [Value; 2], [Value; 2])> {
+        any_type().prop_flat_map(|ty| (Just(ty), [value(ty), value(ty)], [value(ty), value(ty)]))
+    }
+
+    fn key(values: &[Value]) -> Vec<u8> {
+        let mut out = Vec::new();
+        values.iter().for_each(|v| encode_key(&mut out, v));
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn keys_sort_like_values((_, a, b) in pair()) {
+            prop_assert_eq!(key(&a).cmp(&key(&b)), a.cmp(&b));
+        }
+
+        #[test]
+        fn keys_read_back((ty, a, _) in pair()) {
+            let bytes = key(&a);
+            let mut at = 0;
+            prop_assert_eq!(&decode_key(&bytes, &mut at, ty).unwrap(), &a[0]);
+            prop_assert_eq!(&decode_key(&bytes, &mut at, ty).unwrap(), &a[1]);
+            prop_assert_eq!(at, bytes.len());
+        }
+
+        #[test]
+        fn records_read_back(row in proptest::collection::vec(any_type().prop_flat_map(value), 0..9)) {
+            let mut bytes = Vec::new();
+            encode_record(&mut bytes, &row);
+            prop_assert_eq!(&decode_record(&bytes).unwrap(), &row);
+            let wanted: Vec<usize> = (0..row.len() + 2).step_by(2).collect();
+            let mut seen = Vec::new();
+            decode_columns(&bytes, &wanted, |_, v| seen.push(v)).unwrap();
+            let expected: Vec<_> = wanted.iter().map(|&i| row.get(i).cloned()).collect();
+            prop_assert_eq!(seen, expected);
+        }
+
+        #[test]
+        fn damaged_records_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..40)) {
+            let _ = decode_record(&bytes);
+        }
+
+        #[test]
+        fn varints_have_the_predicted_length(value in any::<u64>()) {
+            let mut out = Vec::new();
+            put_varint(&mut out, value);
+            prop_assert_eq!(out.len(), varint_len(value));
+            prop_assert_eq!(read_varint(&out, &mut 0).unwrap(), value);
+        }
+    }
+}
