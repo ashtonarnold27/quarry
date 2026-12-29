@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::scalar::{Scalar, Subquery, SubqueryKind};
 use super::*;
+use crate::array::{Array, Element};
 use crate::catalog::{Catalog, Column, suggest};
 use crate::date;
 use crate::db::insert_targets;
@@ -517,11 +518,17 @@ impl<'a> Binder<'a> {
         order_by: &[ast::OrderItem],
         outer: Option<&Scope>,
     ) -> Result<BoundQuery> {
+        let spread = spread::expand(select)?;
+        let select = spread.as_ref().unwrap_or(select);
         let (mut plan, mut scope) = match &select.from {
             Some(from) => self.table_ref(from, outer)?,
             None => (Logical::Values { columns: vec![], rows: vec![vec![]] }, Scope::default()),
         };
         scope.outer = outer;
+        // SELECT * does not show it.
+        let hidden = scope.sources.iter().filter(|source| source.alias == spread::SPREAD);
+        let hidden: Vec<_> = hidden.flat_map(|s| s.columns.iter().map(|(_, id)| *id)).collect();
+        scope.hidden.extend(hidden);
         if let Some(filter) = &select.filter {
             let filter = self.condition(filter, &scope, &mut Calls::none("WHERE"))?;
             plan = plan.filter(vec![filter]);
@@ -744,6 +751,8 @@ impl<'a> Binder<'a> {
     fn column_for(&mut self, expr: &Scalar, own: &[ColId], name: impl Into<Arc<str>>) -> ColId {
         match expr {
             Scalar::Column(id) if own.contains(id) => *id,
+            // A parameter keeps its id, since its type may come to light later.
+            Scalar::Column(id) if self.open.as_ref().is_some_and(|open| open.contains(id)) => *id,
             _ => {
                 let ty = expr.ty(&self.columns);
                 self.columns.add(name, ty)
@@ -903,10 +912,18 @@ impl<'a> Binder<'a> {
                 let source = Source { alias: alias.name.clone(), columns: bound.outputs };
                 Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
             }
-            TableRef::Function { name, args, alias, columns } => {
+            TableRef::Function { name, args, counted, alias, columns } => {
+                if name.name == "unnest" {
+                    return self.unnest(name, args, *counted, (alias.as_ref(), columns), outer);
+                }
+                if *counted {
+                    let error = err!(Unsupported, "only unnest() can count its rows");
+                    return Err(error.at(name.span));
+                }
                 if name.name != "generate_series" {
                     let error = err!(Name, "there is no table function {name}").at(name.span);
-                    return Err(error.hint("the only one is generate_series(start, stop, step)"));
+                    return Err(error
+                        .hint("there are generate_series(start, stop, step) and unnest(array)"));
                 }
                 if !(2..=3).contains(&args.len()) {
                     return Err(err!(Type, "{name} takes 2 or 3 numbers").at(name.span));
@@ -945,6 +962,178 @@ impl<'a> Binder<'a> {
             }
             TableRef::Join { kind, left, right, on } => self.join(*kind, left, right, on, outer),
         }
+    }
+
+    /// `unnest(array, …)`, which gives a row for each item.
+    fn unnest<'s>(
+        &mut self,
+        name: &Ident,
+        args: &[Expr],
+        counted: bool,
+        (alias, columns): (Option<&Ident>, &[Ident]),
+        outer: Option<&Scope>,
+    ) -> Result<(Logical, Scope<'s>)> {
+        if args.is_empty() {
+            return Err(err!(Type, "unnest() takes an array").at(name.span));
+        }
+        let scope = Scope { outer, ..Scope::default() };
+        let alias = alias.unwrap_or(name);
+        let mut arrays = Vec::new();
+        let mut outputs = Vec::new();
+        for arg in args {
+            let scalar = self.expr(arg, &scope, &mut Calls::none("FROM"))?;
+            let mut array = [(scalar, Arg::List, arg.span)];
+            self.unify_items("unnest", &mut array)?;
+            let [(array, ..)] = array;
+            let ty = match array.ty(&self.columns) {
+                Some(Type::Array(of)) => Some(of.ty()),
+                _ => None,
+            };
+            let label: Arc<str> = if args.len() == 1 { &*alias.name } else { "unnest" }.into();
+            outputs.push((label.clone(), self.columns.add(label, ty)));
+            arrays.push(array);
+        }
+        if counted {
+            let id = self.columns.add("ordinality", Some(Type::Integer));
+            outputs.push(("ordinality".into(), id));
+        }
+        let ids = outputs.iter().map(|(_, id)| *id).collect();
+        let outputs = rename(outputs, columns, alias)?;
+        let plan = Logical::Unnest { columns: ids, args: arrays };
+        let bound = self.name_columns(BoundQuery { plan, outputs }, &alias.name);
+        let source = Source { alias: alias.name.clone(), columns: bound.outputs };
+        Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
+    }
+
+    /// Gives the arrays and the items of a call one type.
+    fn unify_items(&self, name: &str, args: &mut [(Scalar, Arg, Span)]) -> Result<()> {
+        let mut shared = None;
+        let mut any_text = false;
+        for (arg, kind, span) in args.iter() {
+            let ty = match (kind, arg.ty(&self.columns)) {
+                (_, None) => continue,
+                (Arg::Item, Some(Type::Array(_))) => return Err(func::nested().at(*span)),
+                (_, Some(Type::Text)) if matches!(arg, Scalar::Const(_)) => {
+                    any_text |= *kind == Arg::Item;
+                    continue;
+                }
+                (Arg::Item, Some(ty)) | (Arg::List, Some(ty)) if *kind == Arg::Item => ty,
+                (Arg::List, Some(Type::Array(of))) => of.ty(),
+                (Arg::List, Some(ty)) => {
+                    return Err(err!(Type, "{name}() needs an array, not {ty}").at(*span));
+                }
+                _ => continue,
+            };
+            shared = unify(shared, Some(ty)).map_err(|e| e.at(*span))?;
+        }
+        let is_const = |(arg, ..): &(Scalar, Arg, Span)| arg.ty(&self.columns).is_some();
+        if shared.is_none() && !any_text && !args.iter().any(is_const) {
+            return Ok(());
+        }
+        let item = shared.unwrap_or(Type::Text);
+        for (arg, kind, span) in args {
+            let ty = match kind {
+                Arg::Item => item,
+                Arg::List => item.array().ok_or_else(func::nested)?,
+                _ => continue,
+            };
+            *arg = self.coerce_at(std::mem::take(arg), ty, *span)?;
+        }
+        Ok(())
+    }
+
+    /// A function that takes arrays, or makes one.
+    fn call_with_arrays(
+        &self,
+        function: Function,
+        name: &str,
+        mut args: Vec<(Scalar, Arg, Span)>,
+    ) -> Result<Scalar> {
+        self.unify_items(name, &mut args)?;
+        let args: Vec<_> = args.into_iter().map(|(arg, ..)| arg).collect();
+        let mut args = args;
+        if let (Function::ArrayAppend, [list, item]) | (Function::ArrayPrepend, [item, list]) =
+            (function, &mut args[..])
+            && let Some(ty) = list.ty(&self.columns).or_else(|| item.ty(&self.columns)?.array())
+            && let Type::Array(of) = ty
+        {
+            // An array that is NULL counts as empty here, as in PostgreSQL.
+            let empty = Scalar::Const(Array::value(of, Vec::new()));
+            *list = Scalar::Call(Function::Coalesce, vec![std::mem::take(list), empty]);
+        }
+        let known = |arg: &Scalar| matches!(arg, Scalar::Const(value) if !value.is_null());
+        if function == Function::ArrayOf && !args.iter().any(known) {
+            // Without this, an array with nothing but NULL would not know its type.
+            let ty = args.iter().find_map(|arg| arg.ty(&self.columns)).unwrap_or(Type::Text);
+            let ty = ty.array().ok_or_else(func::nested)?;
+            return Ok(Scalar::Cast(Box::new(Scalar::Call(function, args)), ty));
+        }
+        Ok(Scalar::Call(function, args))
+    }
+
+    /// `||` between two arrays, or an array and an item.
+    fn join_arrays(
+        &self,
+        left: Scalar,
+        right: Scalar,
+        plain: [bool; 2],
+        span: Span,
+    ) -> Result<Scalar> {
+        let is_list = |arg: &Scalar, plain| match arg.ty(&self.columns) {
+            Some(Type::Array(_)) | None => true,
+            Some(Type::Text) => plain,
+            _ => false,
+        };
+        let (function, kinds) = match (is_list(&left, plain[0]), is_list(&right, plain[1])) {
+            (true, true) => (Function::ArrayCat, [Arg::List, Arg::List]),
+            (true, false) => (Function::ArrayAppend, [Arg::List, Arg::Item]),
+            _ => (Function::ArrayPrepend, [Arg::Item, Arg::List]),
+        };
+        let [a, b] = kinds;
+        self.call_with_arrays(function, "||", vec![(left, a, span), (right, b, span)])
+    }
+
+    /// `value op ANY (array)`, or `ALL`.
+    fn in_array(
+        &self,
+        (op, all): (BinaryOp, bool),
+        value: (Scalar, Span),
+        array: (Scalar, Span),
+    ) -> Result<Scalar> {
+        let mut args = [(array.0, Arg::List, array.1), (value.0, Arg::Item, value.1)];
+        self.unify_items(if all { "ALL" } else { "ANY" }, &mut args)?;
+        let [(array, ..), (value, ..)] = args;
+        let varies = |part: &Scalar| {
+            !matches!(part, Scalar::Const(_) | Scalar::Cast(..))
+                && !matches!(part, Scalar::Call(function, _) if function.is_pure())
+        };
+        let written = matches!(array, Scalar::Call(Function::ArrayOf, _));
+        if !written && array.any(&varies) {
+            let has = Scalar::Call(Function::ArrayHas, vec![array, value]);
+            return match (op, all) {
+                (BinaryOp::Eq, false) => Ok(has),
+                (BinaryOp::NotEq, true) => Ok(has.negated()),
+                _ => Err(err!(Unsupported, "an array that varies can only be = ANY or <> ALL")
+                    .hint("write ANY (SELECT * FROM unnest(array))")),
+            };
+        }
+        let items: Vec<Scalar> = match array {
+            Scalar::Call(Function::ArrayOf, items) => items,
+            array => match array.eval(&[], &NoEnv)? {
+                Value::Array(array) => array.items.iter().cloned().map(Scalar::Const).collect(),
+                _ => return Ok(Scalar::Const(Value::Null)),
+            },
+        };
+        if items.is_empty() {
+            return Ok(Scalar::Const(Value::Boolean(all)));
+        }
+        if op == if all { BinaryOp::NotEq } else { BinaryOp::Eq } {
+            let found = Scalar::InList { expr: Box::new(value), list: items };
+            return Ok(if all { found.negated() } else { found });
+        }
+        let join = if all { BinaryOp::And } else { BinaryOp::Or };
+        let each = items.into_iter().map(|item| Scalar::binary(op, value.clone(), item));
+        Ok(each.reduce(|a, b| Scalar::binary(join, a, b)).expect("there is one"))
     }
 
     /// Turns the result of a query into a table with a name. Plans show its
@@ -1703,7 +1892,8 @@ impl<'a> Binder<'a> {
         &self,
         exprs: impl Iterator<Item = (&'s Scalar, Span)> + Clone,
     ) -> Result<Option<Type>> {
-        let dated = exprs.clone().any(|(e, _)| e.ty(&self.columns).is_some_and(is_moment));
+        let is_quotable = |ty| is_moment(ty) || matches!(ty, Type::Array(_));
+        let dated = exprs.clone().any(|(e, _)| e.ty(&self.columns).is_some_and(is_quotable));
         let mut shared = None;
         for (expr, span) in exprs {
             if !(dated && matches!(expr, Scalar::Const(Value::Text(_)))) {
@@ -1776,9 +1966,16 @@ impl<'a> Binder<'a> {
                 Scalar::binary(*op, left, self.condition(right, scope, calls)?)
             }
             ExprKind::Binary { op, left, right } => {
+                // '{a}' can be an array, but '{a}'::text cannot.
+                let plain = [left, right].map(|side| matches!(side.kind, ExprKind::Literal(_)));
                 let left = self.expr(left, scope, calls)?;
                 let right = self.expr(right, scope, calls)?;
+                let is_array =
+                    |side: &Scalar| matches!(side.ty(&self.columns), Some(Type::Array(_)));
                 match op {
+                    BinaryOp::Concat if is_array(&left) || is_array(&right) => {
+                        self.join_arrays(left, right, plain, expr.span)?
+                    }
                     BinaryOp::Concat => {
                         let text = |e: Scalar| match e.ty(&self.columns) {
                             Some(Type::Text) | None => e,
@@ -1836,6 +2033,11 @@ impl<'a> Binder<'a> {
                         .collect::<Result<_>>()?;
                 }
                 not(Scalar::InList { expr: Box::new(value), list: items }, *negated)
+            }
+            ExprKind::InArray { op, all, expr, array } => {
+                let value = (self.expr(expr, scope, calls)?, expr.span);
+                let array = (self.expr(array, scope, calls)?, array.span);
+                self.in_array((*op, *all), value, array)?
             }
             ExprKind::Quantified { .. } => unreachable!("it was expanded"),
             ExprKind::InQuery { expr, query, negated } => {
@@ -2049,6 +2251,17 @@ impl<'a> Binder<'a> {
             args.push(self.expr(expr, scope, calls)?);
         }
         let wanted = |i: usize| signature.args[i.min(most - 1)];
+        if signature.args.iter().any(|arg| matches!(arg, Arg::List | Arg::Item)) {
+            let mut typed = Vec::new();
+            for (i, (arg, expr)) in args.into_iter().zip(&call.args).enumerate() {
+                let arg = match wanted(i) {
+                    Arg::Is(ty) => self.coerce_at(arg, ty, expr.span)?,
+                    _ => arg,
+                };
+                typed.push((arg, wanted(i), expr.span));
+            }
+            return self.call_with_arrays(signature.function, name, typed);
+        }
         let any = args.iter().zip(&call.args).enumerate().filter(|(i, _)| wanted(*i) == Arg::Any);
         let shared = self.shared_type(any.map(|(_, (arg, expr))| (arg, expr.span)))?;
         for (i, arg) in args.iter_mut().enumerate() {
@@ -2059,6 +2272,7 @@ impl<'a> Binder<'a> {
                     shared.filter(|ty| !ty.is_numeric() || arg.ty(&self.columns).is_none())
                 }
                 Arg::Any => shared,
+                Arg::List | Arg::Item => unreachable!("they were handled above"),
                 Arg::Number | Arg::Fraction => match arg.ty(&self.columns) {
                     None => None,
                     Some(Type::Integer) if wanted(i) == Arg::Fraction => Some(Type::Real),
@@ -2154,7 +2368,7 @@ impl<'a> Binder<'a> {
 
     fn aggregate(
         &mut self,
-        function: AggregateFunction,
+        mut function: AggregateFunction,
         call: &ast::Call,
         scope: &Scope,
     ) -> Result<Aggregate> {
@@ -2194,6 +2408,10 @@ impl<'a> Binder<'a> {
                     fail!(Type, "{name}() needs conditions, not {ty}");
                 }
             }
+            AggregateFunction::ArrayAgg(_) => {
+                let of = Element::of(ty.unwrap_or(Type::Text));
+                function = AggregateFunction::ArrayAgg(of.ok_or_else(func::nested)?);
+            }
             AggregateFunction::StringAgg if ty != Some(Type::Text) => {
                 arg = arg.map(|a| Scalar::Cast(Box::new(a), Type::Text));
             }
@@ -2218,7 +2436,7 @@ impl<'a> Binder<'a> {
             fail!(Unsupported, "with DISTINCT, {name}() can only ORDER BY its first argument");
         }
         // To all others it is the same.
-        if function != AggregateFunction::StringAgg {
+        if !matches!(function, AggregateFunction::StringAgg | AggregateFunction::ArrayAgg(_)) {
             order.clear();
         }
         // The smallest of the distinct values is the smallest of all values.
@@ -2417,6 +2635,8 @@ fn aggregate_named(name: &str, star: bool) -> Option<AggregateFunction> {
         "min" => AggregateFunction::Min,
         "max" => AggregateFunction::Max,
         "string_agg" | "group_concat" => AggregateFunction::StringAgg,
+        // The type comes from the argument.
+        "array_agg" => AggregateFunction::ArrayAgg(Element::Text),
         "bool_and" => AggregateFunction::BoolAnd,
         "bool_or" => AggregateFunction::BoolOr,
         "stddev" | "stddev_samp" => AggregateFunction::Spread { root: true, sample: true },
@@ -2487,6 +2707,7 @@ fn aggregate_type(
         }
         AggregateFunction::Spread { .. } => Some(Type::Real),
         AggregateFunction::StringAgg => Some(Type::Text),
+        AggregateFunction::ArrayAgg(of) => Some(Type::Array(of)),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr => Some(Type::Boolean),
         AggregateFunction::Sum
         | AggregateFunction::Min
@@ -2810,6 +3031,11 @@ fn unify(a: Option<Type>, b: Option<Type>) -> Result<Option<Type>> {
             Ok(Some(Type::Timestamp))
         }
         (Some(a), Some(b)) if a.is_numeric() && b.is_numeric() => Ok(Some(Type::Real)),
+        (Some(Type::Array(x)), Some(Type::Array(y))) => {
+            let shared = unify(Some(x.ty()), Some(y.ty())).ok().flatten().and_then(Type::array);
+            let wrong = || err!(Type, "{} and {} do not go together", x.ty(), y.ty());
+            shared.map(Some).ok_or_else(wrong)
+        }
         (Some(a), Some(b)) => Err(err!(Type, "{a} and {b} do not go together")
             .hint("convert one of them with CAST(… AS …)")),
     }
@@ -2866,6 +3092,21 @@ pub fn coerce(expr: Scalar, to: Type, columns: &Columns) -> Result<Scalar> {
                 Err(err!(Type, "'{text}' is not a date").hint("dates are written as '2024-02-29'"))
             }
         },
+        (_, Scalar::Const(value @ Value::Text(_))) if matches!(to, Type::Array(_)) => {
+            Ok(Scalar::Const(cast(value, to)?))
+        }
+        // An array of integers can become one of other numbers, as an integer can.
+        (Some(Type::Array(from)), _)
+            if let Type::Array(of) = to
+                && matches!(
+                    (from.ty(), of.ty()),
+                    (Type::Integer | Type::Decimal, Type::Real)
+                        | (Type::Integer, Type::Decimal)
+                        | (Type::Date, Type::Timestamp)
+                ) =>
+        {
+            Ok(Scalar::Cast(Box::new(expr), to))
+        }
         (Some(from), _) => Err(err!(Type, "expected {to}, found {from}")),
     }
 }

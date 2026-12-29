@@ -37,8 +37,8 @@ pub fn courtesy(sql: &str) -> Option<Courtesy> {
     }
 }
 
-/// Changes questions to the catalog of PostgreSQL that need arrays or partitions,
-/// which are not there. The others find [tables](quarry) that look the same.
+/// Changes questions to the catalog of PostgreSQL that need things such as
+/// partitions, which are not there. The others find [tables](quarry) that look the same.
 fn catalog(sql: &str) -> Option<String> {
     // Parts of \d in psql about things that a database here never has.
     let foreign = [
@@ -53,12 +53,6 @@ fn catalog(sql: &str) -> Option<String> {
         && let Some((_, after)) = rest.split_once("END AS parent")
     {
         return Some(format!("{before} NULL AS parent {after}"));
-    }
-    if let Some((before, rest)) =
-        sql.split_once("pg_catalog.array_to_string(c.reloptions || array(")
-        && let Some((_, after)) = rest.split_once("), ', ')")
-    {
-        return Some(format!("{before} NULL {after}"));
     }
     if sql.contains("to_regtype(") {
         // psycopg looks for types from extensions, and there are none.

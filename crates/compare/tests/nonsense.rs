@@ -10,7 +10,7 @@ use compare::generate::Generator;
 use quarry::Database;
 use quarry::util::Rng;
 
-const WORDS: [&str; 64] = [
+const WORDS: [&str; 76] = [
     "(",
     ")",
     ",",
@@ -75,6 +75,18 @@ const WORDS: [&str; 64] = [
     "'(a|b*)+'",
     "99999999999999999999999999.99",
     "FILTER (WHERE k > 1)",
+    "ARRAY[1, NULL]",
+    "ARRAY[",
+    "]",
+    "'{a,\"b c\",NULL}'::text[]",
+    "[2:3]",
+    "@>",
+    "= ANY",
+    "unnest(ARRAY[k, id])",
+    "generate_subscripts(ARRAY[s], 1)",
+    "array_agg(k ORDER BY id)",
+    "ARRAY(SELECT 1)",
+    "array_append(NULL, k)",
 ];
 
 /// Cuts a text at every place where a word begins or ends.

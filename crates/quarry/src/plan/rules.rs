@@ -813,6 +813,7 @@ fn never_null(plan: &Logical) -> Vec<ColId> {
             sure.map(|(_, id)| *id).chain(*rowid).collect()
         }
         Logical::Series { column, .. } => vec![*column],
+        Logical::Unnest { columns, args } => columns[args.len()..].to_vec(),
         Logical::Filter { input, predicates } => rejected(never_null(input), predicates),
         Logical::Sort { input, .. }
         | Logical::Limit { input, .. }

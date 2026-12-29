@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::func::{Function, MAX_TEXT, too_long};
+use crate::array::{self, Array};
 use crate::date;
 use crate::decimal::Decimal;
 use crate::error::{Result, err, fail};
@@ -343,6 +344,19 @@ pub fn cast(value: &Value, to: Type) -> Result<Value> {
             }
         }
         _ if value.type_of() == Some(to) => value.clone(),
+        (Value::Text(text), Type::Array(of)) => {
+            let parts = array::split(text)
+                .ok_or_else(|| wrong().hint("arrays are written as ARRAY[1, 2] or '{1,2}'"))?;
+            let item = |part: Option<String>| match part {
+                Some(text) => cast(&Value::text(text), of.ty()),
+                None => Ok(Value::Null),
+            };
+            Array::value(of, parts.into_iter().map(item).collect::<Result<_>>()?)
+        }
+        (Value::Array(array), Type::Array(of)) => {
+            let items = array.items.iter().map(|item| cast(item, of.ty()));
+            Array::value(of, items.collect::<Result<_>>()?)
+        }
         _ => fail!(Type, "{value} cannot become {to}"),
     })
 }
@@ -358,6 +372,7 @@ pub fn can_cast(from: Type, to: Type) -> bool {
             (from, to),
             (Integer, Boolean) | (Boolean, Integer) | (Date, Timestamp) | (Timestamp, Date)
         )
+        || matches!((from, to), (Array(from), Array(to)) if can_cast(from.ty(), to.ty()))
 }
 
 /// Matches a pattern where `%` is any text and `_` any character. A backslash

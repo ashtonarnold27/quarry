@@ -9,6 +9,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use crate::array::{Array, Element};
 use crate::decimal::Decimal;
 use crate::error::{Error, Result, err};
 use crate::time::{self, Interval};
@@ -69,6 +70,8 @@ const DATE: u8 = 6;
 const DECIMAL: u8 = 7;
 const TIMESTAMP: u8 = 8;
 const INTERVAL: u8 = 9;
+/// The number of bytes that follow, the type, and the items as in a record.
+const ARRAY: u8 = 10;
 /// Added to the scale of a decimal number whose mantissa takes 12 bytes.
 const LONG_MANTISSA: u8 = 32;
 /// Texts up to this length keep their length in the tag.
@@ -127,8 +130,35 @@ pub fn encode_record<'a>(out: &mut Vec<u8>, values: impl ExactSizeIterator<Item 
                 out.extend_from_slice(&i.days.to_le_bytes());
                 out.extend_from_slice(&i.micros.to_le_bytes());
             }
+            Value::Array(array) => {
+                let mut items = vec![array.of as u8];
+                encode_record(&mut items, array.items.iter());
+                out.push(ARRAY);
+                put_varint(out, items.len() as u64);
+                out.extend_from_slice(&items);
+            }
         }
     }
+}
+
+fn decode_array(bytes: &[u8]) -> Result<Value> {
+    let (of, items) = bytes.split_first().ok_or_else(|| err!(Corrupt, "an array has no type"))?;
+    let of = Element::ALL.into_iter().find(|element| *element as u8 == *of);
+    let of = of.ok_or_else(|| err!(Corrupt, "an array has an unknown type"))?;
+    let mut at = 0;
+    let count = read_varint(items, &mut at)? as usize;
+    let mut values = Vec::with_capacity(count.min(items.len()));
+    for _ in 0..count {
+        let value = match read_raw(items, &mut at)? {
+            Raw::Array(_) => None,
+            raw => Some(raw.value()?),
+        };
+        match value.filter(|value| value.type_of().is_none_or(|ty| ty == of.ty())) {
+            Some(value) => values.push(value),
+            None => return Err(err!(Corrupt, "an array has an item of another type")),
+        }
+    }
+    Ok(Array::value(of, values))
 }
 
 fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8]> {
@@ -154,6 +184,9 @@ pub enum Raw<'a> {
     Date(i32),
     Timestamp(i64),
     Interval(Interval),
+    Array(&'a [u8]),
+    /// An array that is not in a record.
+    Whole(&'a Value),
 }
 
 impl<'a> Raw<'a> {
@@ -168,6 +201,7 @@ impl<'a> Raw<'a> {
             Value::Date(d) => Self::Date(*d),
             Value::Timestamp(t) => Self::Timestamp(*t),
             Value::Interval(i) => Self::Interval(*i),
+            Value::Array(_) => Self::Whole(value),
         }
     }
 
@@ -182,6 +216,8 @@ impl<'a> Raw<'a> {
             Self::Date(d) => Value::Date(d),
             Self::Timestamp(t) => Value::Timestamp(t),
             Self::Interval(i) => Value::Interval(i),
+            Self::Array(raw) => decode_array(raw)?,
+            Self::Whole(value) => value.clone(),
         })
     }
 
@@ -240,6 +276,10 @@ fn read_raw<'a>(bytes: &'a [u8], at: &mut usize) -> Result<Raw<'a>> {
             let micros = take(bytes, at, 8)?.try_into().expect("eight bytes");
             Raw::Interval(Interval { months, days, micros: i64::from_le_bytes(micros) })
         }
+        ARRAY => {
+            let len = read_varint(bytes, at)? as usize;
+            Raw::Array(take(bytes, at, len)?)
+        }
         TEXT | SHORT_TEXT.. => {
             let len = if tag == TEXT {
                 read_varint(bytes, at)? as usize
@@ -273,7 +313,7 @@ fn skip_raw(bytes: &[u8], at: &mut usize) -> Result<()> {
         REAL | TIMESTAMP => *at += 8,
         INTERVAL => *at += 16,
         NULL | FALSE | TRUE => {}
-        TEXT => {
+        TEXT | ARRAY => {
             let len = read_varint(bytes, at)? as usize;
             *at = at.checked_add(len).ok_or_else(cut_short)?;
         }
@@ -382,6 +422,18 @@ pub fn encode_key(out: &mut Vec<u8>, value: &Value) {
         Value::Interval(i) => {
             out.extend_from_slice(&(i.length() + (1 << 95)).to_be_bytes()[4..]);
         }
+        // A 1 before each item, a 2 for each NULL and a 0 at the end, so that
+        // the shorter of two arrays with the same beginning comes first.
+        Value::Array(array) => {
+            for item in &array.items {
+                if item.is_null() {
+                    out.push(2);
+                } else {
+                    encode_key(out, item);
+                }
+            }
+            out.push(0);
+        }
     }
 }
 
@@ -433,6 +485,20 @@ pub fn decode_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Resul
             Value::Decimal(number.ok_or_else(|| err!(Corrupt, "a number is too long"))?)
         }
         Type::Boolean => Value::Boolean(take(bytes, at, 1)?[0] ^ flip == 1),
+        Type::Array(of) => {
+            let mut items = Vec::new();
+            loop {
+                match take(bytes, at, 1)?[0] ^ flip {
+                    0 => break,
+                    2 => items.push(Value::Null),
+                    _ => {
+                        *at -= 1;
+                        items.push(decode_part(bytes, at, of.ty(), falls)?);
+                    }
+                }
+            }
+            Array::value(of, items)
+        }
         Type::Date => {
             let raw = u32::from_be_bytes(take(bytes, at, 4)?.try_into().expect("four bytes"));
             Value::Date((raw ^ whole as u32 ^ (1 << 31)) as i32)
@@ -463,6 +529,16 @@ pub fn skip_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Result<
         Type::Decimal => 24,
         Type::Date => 4,
         Type::Boolean => 1,
+        Type::Array(of) => loop {
+            match take(bytes, at, 1)?[0] ^ zero {
+                0 => return Ok(()),
+                2 => {}
+                _ => {
+                    *at -= 1;
+                    skip_part(bytes, at, of.ty(), falls)?;
+                }
+            }
+        },
         Type::Text => {
             // A pair 00 FF is a part of the text, and 00 00 is its end.
             loop {
@@ -527,6 +603,9 @@ mod tests {
                     Value::Interval(Interval { months, days, micros })
                 })
                 .boxed(),
+            Type::Array(of) => proptest::collection::vec(value(of.ty()), 0..4)
+                .prop_map(move |items| Array::value(of, items))
+                .boxed(),
         };
         prop_oneof![1 => Just(Value::Null), 6 => some].boxed()
     }
@@ -540,7 +619,8 @@ mod tests {
             Just(Type::Boolean),
             Just(Type::Date),
             Just(Type::Timestamp),
-            Just(Type::Interval)
+            Just(Type::Interval),
+            proptest::sample::select(&Element::ALL[..]).prop_map(Type::Array),
         ]
     }
 

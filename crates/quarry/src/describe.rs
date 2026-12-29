@@ -29,28 +29,39 @@ impl Connection {
     pub fn describe_for(&self, prepared: &Prepared, named: &[Option<Type>]) -> Result<Description> {
         let timed = |ty: &Type| matches!(ty, Type::Timestamp | Type::Interval);
         // All other types bend to what the statement wants.
+        let sent = named;
         let named: Vec<_> = named.iter().map(|ty| ty.filter(timed)).collect();
-        let found = self.look_at(prepared, &named)?;
+        let found = self.look_at(prepared, &named, sent)?;
         let wanted: Vec<_> = found.params.iter().map(|ty| ty.filter(timed)).collect();
         // One place can tell what a parameter is in all the others.
         if wanted.iter().any(Option::is_some) && wanted != named {
-            return self.look_at(prepared, &wanted);
+            return self.look_at(prepared, &wanted, sent);
         }
         Ok(found)
     }
 
-    fn look_at(&self, prepared: &Prepared, named: &[Option<Type>]) -> Result<Description> {
+    /// `named` decides what types mean, and `sent` is asked last, as in
+    /// `SELECT $1`.
+    fn look_at(
+        &self,
+        prepared: &Prepared,
+        named: &[Option<Type>],
+        sent: &[Option<Type>],
+    ) -> Result<Description> {
         let catalog = self.catalog()?;
         let mut binder = Binder::new(&catalog, &[]);
         let named = named.iter().enumerate();
         let named = named.map(|(i, ty)| binder.columns.add(format!("${}", i + 1), *ty));
-        let named = named.collect();
+        let named: Vec<_> = named.collect();
+        let params = named.clone();
         binder.open = Some(named);
         let fields = match prepared.statement() {
             Statement::Query(query) => {
                 let outputs = binder.query(query)?.outputs;
                 let field = |(name, id): (Arc<str>, _)| {
                     let ty = binder.columns.get(id).ty.or_else(|| binder.columns.wanted(id));
+                    let ty =
+                        ty.or_else(|| *sent.get(params.iter().position(|param| *param == id)?)?);
                     Field { name: name.to_string(), ty }
                 };
                 Some(outputs.into_iter().map(field).collect())

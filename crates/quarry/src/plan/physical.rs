@@ -113,6 +113,10 @@ pub enum Op {
     Series {
         args: Vec<Scalar>,
     },
+    Unnest {
+        args: Vec<Scalar>,
+        counted: bool,
+    },
     Filter {
         input: Plan,
         predicates: Vec<Scalar>,
@@ -679,6 +683,16 @@ impl<'a> Planner<'a> {
                 let op = Op::Series { args: args.clone() };
                 vec![make(op, vec![*column], rows, 0.0, rows * ROW, Order::default())]
             }
+            Logical::Unnest { columns, args } => {
+                let length = |arg: &Scalar| match arg {
+                    Scalar::Const(Value::Array(array)) => array.items.len() as f64,
+                    _ => 10.0,
+                };
+                let rows = args.iter().map(length).fold(0.0, f64::max);
+                let counted = columns.len() > args.len();
+                let op = Op::Unnest { args: args.clone(), counted };
+                vec![make(op, columns.clone(), rows, 0.0, rows * ROW, Order::default())]
+            }
             Logical::Filter { input, predicates } => {
                 let share = self.estimate(|e| e.all(predicates));
                 let (each, once) = self.expr_cost(predicates);
@@ -949,7 +963,7 @@ impl<'a> Planner<'a> {
                 let column = table.at(*ordinal);
                 let whole = match column.ty {
                     Type::Decimal => column.size.is_some(),
-                    ty => ty != Type::Interval,
+                    ty => !matches!(ty, Type::Interval | Type::Array(_)),
                 };
                 index.columns.contains(ordinal) && whole || table.rowid_column == Some(*ordinal)
             })
@@ -2144,7 +2158,11 @@ impl Physical {
 
     fn inputs_mut(&mut self) -> Vec<&mut Plan> {
         match &mut self.op {
-            Op::Scan(_) | Op::Values { .. } | Op::Series { .. } | Op::Working { .. } => Vec::new(),
+            Op::Scan(_)
+            | Op::Values { .. }
+            | Op::Series { .. }
+            | Op::Unnest { .. }
+            | Op::Working { .. } => Vec::new(),
             Op::Filter { input, .. }
             | Op::Project { input, .. }
             | Op::Lateral { input, .. }
@@ -2165,7 +2183,11 @@ impl Physical {
 
     pub fn inputs(&self) -> Vec<&Plan> {
         match &self.op {
-            Op::Scan(_) | Op::Values { .. } | Op::Series { .. } | Op::Working { .. } => Vec::new(),
+            Op::Scan(_)
+            | Op::Values { .. }
+            | Op::Series { .. }
+            | Op::Unnest { .. }
+            | Op::Working { .. } => Vec::new(),
             Op::Filter { input, .. }
             | Op::Project { input, .. }
             | Op::Lateral { input, .. }
@@ -2207,6 +2229,9 @@ impl Physical {
                 same(Logical::Values { columns: Vec::new(), rows: rows.clone() })
             }
             Op::Series { args } => same(Logical::Series { column: 0, args: args.clone() }),
+            Op::Unnest { args, .. } => {
+                same(Logical::Unnest { columns: Vec::new(), args: args.clone() })
+            }
             Op::Filter { predicates, .. } => ("Filter".into(), list(predicates)),
             Op::Project { exprs, .. } => {
                 same(Logical::Project { input: nothing(), exprs: exprs.clone() })

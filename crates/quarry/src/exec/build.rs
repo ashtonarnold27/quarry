@@ -147,6 +147,12 @@ impl Builder<'_> {
             Op::Series { args } => {
                 Box::new(Series { args: self.resolve_all(args, &[]), state: None })
             }
+            Op::Unnest { args, counted } => Box::new(Unnest {
+                args: self.resolve_all(args, &[]),
+                counted: *counted,
+                arrays: None,
+                at: 0,
+            }),
             Op::Filter { input, predicates } => {
                 let predicates = self.resolve_all(predicates, &input.columns);
                 Box::new(Filter { input: self.build(input, number), predicates })

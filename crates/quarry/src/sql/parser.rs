@@ -134,6 +134,10 @@ const SCHEMAS: [&str; 3] = ["public", "pg_catalog", "information_schema"];
 const MATCHES: [(&str, bool, bool); 4] =
     [("~", true, false), ("~*", true, true), ("!~", false, false), ("!~*", false, true)];
 
+/// The operators on arrays, and the functions that they are.
+const ARRAYS: [(&str, &str); 3] =
+    [("@>", "array_contains"), ("<@", "array_contains"), ("&&", "array_overlaps")];
+
 /// `a OPERATOR(pg_catalog.~) b` is a roundabout way to write `a ~ b`.
 fn plain_operators(tokens: &mut Vec<Token>) {
     let is = |token: &Token, symbol| matches!(token.kind, TokenKind::Symbol(s) if s == symbol);
@@ -910,6 +914,19 @@ impl<'a> Parser<'a> {
     }
 
     fn type_name(&mut self) -> Result<Type> {
+        let ty = self.item_type()?;
+        if !self.take_symbol("[") {
+            return Ok(ty);
+        }
+        self.expect_symbol("]")?;
+        if self.is_symbol("[") {
+            let error = err!(Unsupported, "an array cannot hold arrays");
+            return Err(error.at(self.peek().span));
+        }
+        Ok(ty.array().expect("it is not one itself"))
+    }
+
+    fn item_type(&mut self) -> Result<Type> {
         let token = self.peek().clone();
         if token.kind != TokenKind::Word {
             return Err(self.unexpected("a type"));
@@ -1315,9 +1332,10 @@ impl<'a> Parser<'a> {
         if self.take_symbol("(") {
             let args = if self.is_symbol(")") { Vec::new() } else { self.commas(Self::expr)? };
             self.expect_symbol(")")?;
+            let counted = self.take_words(&["with", "ordinality"]);
             let alias = self.alias()?;
             let columns = if alias.is_some() { self.optional_names()? } else { Vec::new() };
-            return Ok(TableRef::Function { name, args, alias, columns });
+            return Ok(TableRef::Function { name, args, counted, alias, columns });
         }
         if lateral {
             return Err(self.unexpected("a query or a function after LATERAL"));
@@ -1367,7 +1385,7 @@ impl<'a> Parser<'a> {
             // must be read together with its sign.
             let token = self.peek().clone();
             match token.kind {
-                TokenKind::Integer | TokenKind::Real => {
+                TokenKind::Integer | TokenKind::Real if !self.symbol_at(1, "::") => {
                     self.advance();
                     ExprKind::Literal(number(&token, "-")?)
                 }
@@ -1414,39 +1432,14 @@ impl<'a> Parser<'a> {
         if self.is_symbol("^") {
             return Some(POWER);
         }
-        if MATCHES.iter().any(|(symbol, ..)| self.is_symbol(symbol)) {
+        let of_arrays = ARRAYS.iter().any(|(symbol, _)| self.is_symbol(symbol));
+        if of_arrays || MATCHES.iter().any(|(symbol, ..)| self.is_symbol(symbol)) {
             return Some(COMPARISON);
         }
         const WORDS: [&str; 5] = ["is", "in", "like", "ilike", "between"];
         let after_not = usize::from(self.is_word("not"));
         let found = WORDS.iter().any(|word| self.word_at(after_not, word));
         found.then_some(COMPARISON)
-    }
-
-    /// `x = ANY (ARRAY[1, 2])`, which is `x IN (1, 2)`.
-    fn any_of_list(&mut self, op: BinaryOp, all: bool, left: Box<Expr>) -> Result<ExprKind> {
-        if !op.is_comparison() {
-            return Err(self.unexpected("a comparison before ANY or ALL"));
-        }
-        for _ in 0..4 {
-            self.advance();
-        }
-        let list = self.commas(Self::expr)?;
-        self.expect_symbol("]")?;
-        self.expect_symbol(")")?;
-        if op == if all { BinaryOp::NotEq } else { BinaryOp::Eq } {
-            return Ok(ExprKind::InList { expr: left, list, negated: all });
-        }
-        let join = if all { BinaryOp::And } else { BinaryOp::Or };
-        let compared = list.into_iter().map(|item| Expr {
-            span: item.span,
-            kind: ExprKind::Binary { op, left: left.clone(), right: Box::new(item) },
-        });
-        let whole = compared.reduce(|before, next| Expr {
-            span: before.span.to(next.span),
-            kind: ExprKind::Binary { op: join, left: Box::new(before), right: Box::new(next) },
-        });
-        Ok(whole.expect("a list has an item").kind)
     }
 
     fn infix(&mut self, left: Expr, precedence: u8) -> Result<ExprKind> {
@@ -1474,8 +1467,15 @@ impl<'a> Parser<'a> {
                     _ => ExprKind::Quantified { op, all, expr: left, query },
                 });
             }
-            if quantified && self.symbol_at(1, "(") && starts("array") && self.symbol_at(3, "[") {
-                return self.any_of_list(op, all, left);
+            if quantified && self.symbol_at(1, "(") {
+                if !op.is_comparison() {
+                    return Err(self.unexpected("a comparison before ANY or ALL"));
+                }
+                self.advance();
+                self.advance();
+                let array = Box::new(self.expr()?);
+                self.expect_symbol(")")?;
+                return Ok(ExprKind::InArray { op, all, expr: left, array });
             }
             let right = Box::new(self.binding(precedence + 1)?);
             return Ok(ExprKind::Binary { op, left, right });
@@ -1492,6 +1492,13 @@ impl<'a> Parser<'a> {
             }
             let expr = Box::new(Expr { kind: call, span: self.last });
             return Ok(ExprKind::Unary { op: UnaryOp::Not, expr });
+        }
+        if let Some((symbol, function)) = ARRAYS.iter().find(|a| self.take_symbol(a.0)) {
+            let mut args = vec![*left, self.binding(COMPARISON + 1)?];
+            if *symbol == "<@" {
+                args.reverse();
+            }
+            return Ok(ExprKind::Call(Box::new(Call::new(Ident::new(*function), args))));
         }
         if self.take_symbol("^") {
             let right = self.binding(precedence + 1)?;
@@ -1522,7 +1529,13 @@ impl<'a> Parser<'a> {
         if self.is_word("like") || self.is_word("ilike") {
             let ignore_case = self.is_word("ilike");
             self.advance();
-            let pattern = Box::new(self.binding(COMPARISON + 1)?);
+            let mut pattern = Box::new(self.binding(COMPARISON + 1)?);
+            if self.take_word("escape") {
+                let escape = self.binding(COMPARISON + 1)?;
+                let span = pattern.span;
+                let call = Call::new(Ident::new("like_escape"), vec![*pattern, escape]);
+                pattern = Box::new(Expr { kind: ExprKind::Call(Box::new(call)), span });
+            }
             return Ok(ExprKind::Like { expr: left, pattern, negated, ignore_case });
         }
         if self.take_word("between") {
@@ -1577,6 +1590,17 @@ impl<'a> Parser<'a> {
         loop {
             if self.take_symbol("::") {
                 let kind = self.cast(expr)?;
+                expr = Expr { kind, span: start.to(self.last) };
+            } else if self.take_symbol("[") {
+                let mut args = vec![expr, self.expr()?];
+                let name = if self.take_symbol(":") {
+                    args.push(self.expr()?);
+                    "array_slice"
+                } else {
+                    "array_get"
+                };
+                self.expect_symbol("]")?;
+                let kind = ExprKind::Call(Box::new(Call::new(Ident::new(name), args)));
                 expr = Expr { kind, span: start.to(self.last) };
             } else if self.is_word("collate") && self.peek_at(1).kind != TokenKind::End {
                 self.advance();
@@ -1684,6 +1708,24 @@ impl<'a> Parser<'a> {
         if self.take_word("case") {
             return self.case();
         }
+        if self.is_word("array") && self.symbol_at(1, "[") {
+            self.advance();
+            self.advance();
+            if self.take_symbol("]") {
+                // It takes the type of whatever it meets.
+                return Ok(ExprKind::Literal(Value::text("{}")));
+            }
+            let items = self.commas(Self::expr)?;
+            self.expect_symbol("]")?;
+            let name = Ident { name: "array".into(), span: token.span };
+            return Ok(ExprKind::Call(Box::new(Call::new(name, items))));
+        }
+        if self.is_word("array")
+            && self.symbol_at(1, "(")
+            && QUERY.into_iter().any(|word| self.word_at(2, word))
+        {
+            return self.array_of_query();
+        }
         if self.take_word("cast") {
             self.expect_symbol("(")?;
             let expr = self.expr()?;
@@ -1724,6 +1766,47 @@ impl<'a> Parser<'a> {
             return Ok(ExprKind::Column { table: Some(name), name: column });
         }
         Ok(ExprKind::Column { table: None, name })
+    }
+
+    /// `ARRAY(SELECT x …)`, which is `(SELECT coalesce(array_agg(x), '{}') …)`.
+    fn array_of_query(&mut self) -> Result<ExprKind> {
+        let span = self.advance().span;
+        self.advance();
+        let query = self.query()?;
+        self.expect_symbol(")")?;
+        let ident = |name: &str| Ident { name: name.into(), span };
+        let call = |name: &str, args| ExprKind::Call(Box::new(Call::new(ident(name), args)));
+        let expr = |kind| Expr { kind, span };
+        let item = expr(ExprKind::Column { table: None, name: ident("item") });
+        let empty = expr(ExprKind::Literal(Value::text("{}")));
+        let all = expr(call("array_agg", vec![item]));
+        let from = TableRef::Derived {
+            query: Box::new(query),
+            lateral: false,
+            alias: ident("items"),
+            columns: vec![ident("item")],
+        };
+        let select = Select {
+            items: vec![SelectItem::Expr {
+                expr: expr(call("coalesce", vec![all, empty])),
+                alias: Some(ident("array")),
+            }],
+            from: Some(from),
+            distinct: false,
+            distinct_on: Vec::new(),
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            windows: Vec::new(),
+        };
+        Ok(ExprKind::Subquery(Box::new(Query {
+            with: Vec::new(),
+            recursive: false,
+            body: SetExpr::Select(Box::new(select)),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        })))
     }
 
     fn case(&mut self) -> Result<ExprKind> {

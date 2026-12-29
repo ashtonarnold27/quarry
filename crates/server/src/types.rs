@@ -2,6 +2,8 @@
 
 use std::io::Write;
 
+use quarry::array::{self, Array, Element};
+use quarry::exec::eval::cast;
 use quarry::{Error, ErrorKind, Result, Type, Value, date, decimal::Decimal, time, time::Interval};
 
 use crate::wire::Out;
@@ -25,7 +27,21 @@ pub fn oid(ty: Option<Type>) -> (i32, i16) {
         Some(Type::Date) => (1082, 4),
         Some(Type::Timestamp) => (1114, 8),
         Some(Type::Interval) => (1186, 16),
+        Some(Type::Array(of)) => (oid_of_array(of), -1),
         Some(Type::Text) | None => (25, -1),
+    }
+}
+
+fn oid_of_array(of: Element) -> i32 {
+    match of {
+        Element::Integer => 1016,
+        Element::Real => 1022,
+        Element::Decimal => 1231,
+        Element::Text => 1009,
+        Element::Boolean => 1000,
+        Element::Date => 1182,
+        Element::Timestamp => 1115,
+        Element::Interval => 1187,
     }
 }
 
@@ -40,6 +56,14 @@ pub fn type_of(oid: i32) -> Result<Option<Type>> {
         // Times with a zone come in UTC, and that is how they stay.
         1114 | 1184 => Type::Timestamp,
         1186 => Type::Interval,
+        1005 | 1007 | 1016 | 1028 => Type::Array(Element::Integer),
+        1021 | 1022 => Type::Array(Element::Real),
+        1231 => Type::Array(Element::Decimal),
+        1000 => Type::Array(Element::Boolean),
+        1182 => Type::Array(Element::Date),
+        1115 | 1185 => Type::Array(Element::Timestamp),
+        1187 => Type::Array(Element::Interval),
+        1002 | 1003 | 1009 | 1014 | 1015 => Type::Array(Element::Text),
         18 | 19 | 25 | 1042 | 1043 => Type::Text,
         0 | 705 => return Ok(None),
         other => {
@@ -95,6 +119,7 @@ pub fn read(bytes: &[u8], format: i16, sent: i32, wanted: Option<Type>) -> Resul
                 wanted.unwrap_or(Type::Text),
             );
         }
+        (Type::Array(of), _) => read_array(bytes, of).ok_or_else(wrong)?,
         _ => return Err(wrong()),
     };
     // The engine keeps such numbers out of its tables.
@@ -102,6 +127,58 @@ pub fn read(bytes: &[u8], format: i16, sent: i32, wanted: Option<Type>) -> Resul
         return Err(wrong());
     }
     Ok(value)
+}
+
+/// An array as bytes: the number of dimensions, whether there is a `NULL`, the
+/// type of the items, the length and first place of each dimension, and then
+/// each item after its length.
+fn read_array(bytes: &[u8], of: Element) -> Option<Value> {
+    let mut rest = bytes;
+    let mut next = || {
+        let (four, after) = rest.split_first_chunk()?;
+        rest = after;
+        Some(i32::from_be_bytes(*four))
+    };
+    let (dimensions, _, sent) = (next()?, next()?, next()?);
+    if dimensions == 0 {
+        return Some(Array::value(of, Vec::new()));
+    }
+    let count = next().filter(|_| dimensions == 1)?;
+    next()?;
+    let mut items = Vec::new();
+    for _ in 0..count {
+        let (four, after) = rest.split_first_chunk()?;
+        let len = i32::from_be_bytes(*four);
+        if len == -1 {
+            rest = after;
+            items.push(Value::Null);
+            continue;
+        }
+        let (item, after) = after.split_at_checked(usize::try_from(len).ok()?)?;
+        rest = after;
+        let item = read(item, BINARY_FORMAT, sent, Some(of.ty())).ok()?;
+        items.push(cast(&item, of.ty()).ok()?);
+    }
+    rest.is_empty().then(|| Array::value(of, items))
+}
+
+fn write_array(out: &mut Vec<u8>, array: &Array) {
+    let mut number = |n: i32| out.extend(n.to_be_bytes());
+    number(i32::from(!array.items.is_empty()));
+    number(array.items.iter().any(Value::is_null).into());
+    number(oid(Some(array.of.ty())).0);
+    if array.items.is_empty() {
+        return;
+    }
+    number(array.items.len() as i32);
+    number(1);
+    for item in &array.items {
+        let start = out.len();
+        out.extend([0; 4]);
+        write_bytes(out, item);
+        let len = if item.is_null() { -1 } else { (out.len() - start - 4) as i32 };
+        out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+    }
 }
 
 fn parse(text: &str, ty: Type) -> Result<Value> {
@@ -117,6 +194,15 @@ fn parse(text: &str, ty: Type) -> Result<Value> {
             time::parse(word.strip_suffix("+00").unwrap_or(word)).map(Value::Timestamp)
         }
         Type::Interval => Interval::parse(word).map(Value::Interval),
+        Type::Array(of) => {
+            let parts = array::split(text)
+                .ok_or_else(|| Error::new(ErrorKind::Type, format!("'{text}' is not an array")))?;
+            let items = parts.into_iter().map(|part| match part {
+                Some(part) => parse(&part, of.ty()),
+                None => Ok(Value::Null),
+            });
+            Some(Array::value(of, items.collect::<Result<_>>()?))
+        }
         Type::Boolean => match &*word.to_lowercase() {
             "t" | "true" | "y" | "yes" | "on" | "1" => Some(Value::Boolean(true)),
             "f" | "false" | "n" | "no" | "off" | "0" => Some(Value::Boolean(false)),
@@ -143,29 +229,49 @@ pub fn write(out: &mut Out, value: &Value, ty: Option<Type>, format: i16) {
     out.value(|out| {
         let out = &mut out.0;
         if format == TEXT_FORMAT || value.type_of() != ty {
-            let done = match value {
-                Value::Boolean(b) => write!(out, "{}", if *b { 't' } else { 'f' }),
-                Value::Real(r) => write_real(out, *r),
-                other => write!(out, "{other}"),
-            };
-            return done.expect("a list can always grow");
+            return write_text(out, value);
         }
-        match value {
-            Value::Null => {}
-            Value::Integer(i) => out.extend(i.to_be_bytes()),
-            Value::Real(r) => out.extend(r.to_be_bytes()),
-            Value::Decimal(d) => write_decimal(out, *d),
-            Value::Text(text) => out.extend(text.as_bytes()),
-            Value::Boolean(b) => out.push(u8::from(*b)),
-            Value::Date(d) => out.extend((d - EPOCH).to_be_bytes()),
-            Value::Timestamp(t) => out.extend((t - time::from_day(EPOCH)).to_be_bytes()),
-            Value::Interval(i) => {
-                out.extend(i.micros.to_be_bytes());
-                out.extend(i.days.to_be_bytes());
-                out.extend(i.months.to_be_bytes());
-            }
-        }
+        write_bytes(out, value);
     });
+}
+
+fn write_text(out: &mut Vec<u8>, value: &Value) {
+    let done = match value {
+        Value::Boolean(b) => write!(out, "{}", if *b { 't' } else { 'f' }),
+        Value::Real(r) => write_real(out, *r),
+        Value::Array(array) => {
+            let item = |value: &Value| {
+                let mut text = Vec::new();
+                write_text(&mut text, value);
+                String::from_utf8(text).expect("it was text before")
+            };
+            let mut text = String::new();
+            array.write(&mut text, item).expect("a text can always grow");
+            out.extend(text.as_bytes());
+            Ok(())
+        }
+        other => write!(out, "{other}"),
+    };
+    done.expect("a list can always grow");
+}
+
+fn write_bytes(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => {}
+        Value::Array(array) => write_array(out, array),
+        Value::Integer(i) => out.extend(i.to_be_bytes()),
+        Value::Real(r) => out.extend(r.to_be_bytes()),
+        Value::Decimal(d) => write_decimal(out, *d),
+        Value::Text(text) => out.extend(text.as_bytes()),
+        Value::Boolean(b) => out.push(u8::from(*b)),
+        Value::Date(d) => out.extend((d - EPOCH).to_be_bytes()),
+        Value::Timestamp(t) => out.extend((t - time::from_day(EPOCH)).to_be_bytes()),
+        Value::Interval(i) => {
+            out.extend(i.micros.to_be_bytes());
+            out.extend(i.days.to_be_bytes());
+            out.extend(i.months.to_be_bytes());
+        }
+    }
 }
 
 /// PostgreSQL sends a decimal number as digits in base 10,000, without zeros at

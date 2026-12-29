@@ -19,6 +19,7 @@ mod postgres;
 mod row_values;
 pub mod rules;
 pub mod scalar;
+mod spread;
 pub mod stats;
 pub mod suggest;
 
@@ -26,6 +27,7 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::array::Element;
 use crate::catalog::COMPUTED;
 use crate::catalog::Table;
 use crate::error::{Result, err};
@@ -164,6 +166,7 @@ pub enum AggregateFunction {
     Min,
     Max,
     StringAgg,
+    ArrayAgg(Element),
     BoolAnd,
     BoolOr,
     /// The variance, or its root. A sample of `n` values has `n - 1` degrees
@@ -298,6 +301,11 @@ pub enum Logical {
         column: ColId,
         args: Vec<Scalar>,
     },
+    /// `unnest(array, …)`. One more column than arrays counts the rows.
+    Unnest {
+        columns: Vec<ColId>,
+        args: Vec<Scalar>,
+    },
     Filter {
         input: Box<Logical>,
         /// All of these must be true.
@@ -406,6 +414,7 @@ impl Logical {
                 columns.iter().map(|(_, id)| *id).chain(*rowid).collect()
             }
             Self::Values { columns, .. }
+            | Self::Unnest { columns, .. }
             | Self::Union { columns, .. }
             | Self::SetOp { columns, .. }
             | Self::Recursive { columns, .. }
@@ -442,6 +451,7 @@ impl Logical {
             Self::Scan { .. }
             | Self::Values { .. }
             | Self::Series { .. }
+            | Self::Unnest { .. }
             | Self::Working { .. } => Vec::new(),
             Self::Filter { input, .. }
             | Self::Project { input, .. }
@@ -464,6 +474,7 @@ impl Logical {
             Self::Scan { .. }
             | Self::Values { .. }
             | Self::Series { .. }
+            | Self::Unnest { .. }
             | Self::Working { .. } => self,
             Self::Filter { input, predicates } => Self::Filter { input: boxed(input), predicates },
             Self::Project { input, exprs } => Self::Project { input: boxed(input), exprs },
@@ -512,7 +523,7 @@ impl Logical {
             | Self::Recursive { .. }
             | Self::Working { .. } => {}
             Self::Values { rows, .. } => rows.iter().flatten().for_each(f),
-            Self::Series { args, .. } => args.iter().for_each(f),
+            Self::Series { args, .. } | Self::Unnest { args, .. } => args.iter().for_each(f),
             Self::Filter { predicates, .. } => predicates.iter().for_each(f),
             Self::Project { exprs, .. } => exprs.iter().for_each(|(_, e)| f(e)),
             Self::Join { on, .. } => on.iter().for_each(f),
@@ -544,7 +555,9 @@ impl Logical {
             | Self::Recursive { .. }
             | Self::Working { .. } => {}
             Self::Values { rows, .. } => rows.iter_mut().flatten().for_each(f),
-            Self::Series { args, .. } => args.iter_mut().for_each(f),
+            Self::Series { args, .. } | Self::Unnest { args, .. } => {
+                args.iter_mut().for_each(f);
+            }
             Self::Filter { predicates, .. } => predicates.iter_mut().for_each(f),
             Self::Project { exprs, .. } => exprs.iter_mut().for_each(|(_, e)| f(e)),
             Self::Join { on, .. } => on.iter_mut().for_each(f),
@@ -584,6 +597,7 @@ impl Logical {
             Self::Scan { .. }
             | Self::Values { .. }
             | Self::Series { .. }
+            | Self::Unnest { .. }
             | Self::Working { .. } => {}
             Self::Filter { input, .. }
             | Self::Project { input, .. }
@@ -659,6 +673,7 @@ impl Logical {
                 ("Values".into(), format!("{} row{s}", rows.len()))
             }
             Self::Series { args, .. } => ("Series".into(), list(args, ", ")),
+            Self::Unnest { args, .. } => ("Unnest".into(), list(args, ", ")),
             Self::Filter { predicates, .. } => ("Filter".into(), list(predicates, " AND ")),
             Self::Project { exprs, .. } => {
                 let parts: Vec<_> = exprs.iter().map(named).collect();
@@ -737,6 +752,7 @@ impl AggregateFunction {
             Self::Min => "min",
             Self::Max => "max",
             Self::StringAgg => "string_agg",
+            Self::ArrayAgg(_) => "array_agg",
             Self::BoolAnd => "bool_and",
             Self::BoolOr => "bool_or",
             Self::Spread { root: true, sample: true } => "stddev",

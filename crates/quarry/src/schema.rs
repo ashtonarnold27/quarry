@@ -567,7 +567,8 @@ fn rename_in(expr: &mut Expr, change: &dyn Fn(&mut Option<Ident>, &mut Ident)) {
         | ExprKind::Cast { expr, .. }
         | ExprKind::InQuery { expr, .. }
         | ExprKind::Quantified { expr, .. } => inside(expr),
-        ExprKind::Binary { left, right, .. } => {
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::InArray { expr: left, array: right, .. } => {
             inside(left);
             inside(right);
         }

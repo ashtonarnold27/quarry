@@ -73,6 +73,13 @@ pub enum ExprKind {
         query: Box<Query>,
         negated: bool,
     },
+    /// `expr op ANY (array)`, or `ALL`.
+    InArray {
+        op: BinaryOp,
+        all: bool,
+        expr: Box<Expr>,
+        array: Box<Expr>,
+    },
     /// `expr op ANY (query)`, or `ALL`.
     Quantified {
         op: BinaryOp,
@@ -379,6 +386,8 @@ pub enum TableRef {
     Function {
         name: Ident,
         args: Vec<Expr>,
+        /// `WITH ORDINALITY`: one more column numbers the rows.
+        counted: bool,
         alias: Option<Ident>,
         columns: Vec<Ident>,
     },

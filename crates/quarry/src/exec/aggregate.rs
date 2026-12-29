@@ -6,6 +6,7 @@ use super::func::too_long;
 use super::keys::{KeyTable, eval_into, sort_bytes};
 use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
+use crate::array::{Array, Element};
 use crate::decimal::{self, Decimal};
 use crate::error::{Result, err};
 use crate::plan::{Aggregate, AggregateFunction, Scalar};
@@ -45,6 +46,7 @@ pub enum Accumulator {
     },
     Best(Value, std::cmp::Ordering),
     Texts(Option<String>, String),
+    Array(Vec<Value>, Element),
     /// All values, which come in the order that was asked for.
     Ordered(Vec<Value>, AggregateFunction),
     /// Folds with `AND` or `OR`: stops mattering once it meets the value.
@@ -87,6 +89,7 @@ impl Accumulator {
             AggregateFunction::Min => Self::Best(Value::Null, Less),
             AggregateFunction::Max => Self::Best(Value::Null, Greater),
             AggregateFunction::StringAgg => Self::Texts(None, separator.into()),
+            AggregateFunction::ArrayAgg(of) => Self::Array(Vec::new(), of),
             AggregateFunction::Spread { root, sample } => {
                 Self::Spread { count: 0.0, mean: 0.0, squares: 0.0, root, sample }
             }
@@ -104,7 +107,7 @@ impl Accumulator {
         Self::Decimals { sum, count: 1, mean }
     }
 
-    /// Adds a value that is not `NULL`.
+    /// Adds a value that is not `NULL`, except in an array.
     pub fn add(&mut self, value: &Value) {
         match self {
             Self::Count(count) => *count += 1,
@@ -169,7 +172,7 @@ impl Accumulator {
                     None => *text = Some(new.to_string()),
                 }
             }
-            Self::Ordered(values, _) => values.push(value.clone()),
+            Self::Ordered(values, _) | Self::Array(values, _) => values.push(value.clone()),
             Self::Until(state, stop) => {
                 let value = value.is_true();
                 *state = Some(if value == *stop { value } else { state.unwrap_or(value) });
@@ -213,6 +216,8 @@ impl Accumulator {
             }
             Self::Best(best, _) => best.clone(),
             Self::Texts(text, _) => text.as_deref().map_or(Value::Null, Value::text),
+            Self::Array(values, _) if values.is_empty() => Value::Null,
+            Self::Array(values, of) => Array::value(*of, values.clone()),
             Self::Ordered(values, function) => pick(values, *function)?,
             Self::Until(state, _) => state.map_or(Value::Null, Value::Boolean),
         })
@@ -296,12 +301,14 @@ impl Group {
                 continue;
             };
             let value = arg.eval(row, ctx)?;
-            if value.is_null() {
+            let is_array = matches!(state, Accumulator::Array(..));
+            if value.is_null() && !is_array {
                 continue;
             }
-            let grows = matches!(state, Accumulator::Texts(..) | Accumulator::Ordered(..));
+            let grows =
+                is_array || matches!(state, Accumulator::Texts(..) | Accumulator::Ordered(..));
             if let Some(seen) = seen {
-                if seen.last == value || !seen.all.insert(value.clone()) {
+                if (seen.last == value && !value.is_null()) || !seen.all.insert(value.clone()) {
                     continue;
                 }
                 seen.last = value.clone();

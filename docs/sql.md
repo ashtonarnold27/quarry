@@ -4,11 +4,13 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 
 ## Types
 
-`INTEGER` (64 bits), `REAL`, `NUMERIC`, `TEXT`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `INTERVAL`. Adding a number to a date moves it by that many days.
+`INTEGER` (64 bits), `REAL`, `NUMERIC`, `TEXT`, `BOOLEAN`, `DATE`, `TIMESTAMP` and `INTERVAL`, and arrays of each. Adding a number to a date moves it by that many days.
 
 `NUMERIC` is for money: its arithmetic is exact, so `0.1 + 0.2 = 0.3`. A number that is written with a point is one, as in PostgreSQL, while `1e-1` is a `REAL`. `NUMERIC(8, 2)` rounds what is stored to two decimal places and refuses more than eight digits. A number has up to 28 digits. A product or quotient that needs more loses digits after the point, and a whole part that does not fit is an error.
 
 `TIMESTAMP` is a day with a time, down to a microsecond and without a time zone. `INTERVAL '1 month 2 days 03:30'` can be added to it, and the gap between two of them is one. A month after January 31 is the last day of February. `now()` and `current_date` give the time in UTC when the transaction began, and a column can have them as its `DEFAULT`. Parts come from `extract(hour FROM t)` or `hour(t)`, and `date_trunc` and `to_char` do what they do in PostgreSQL. `generate_series(start, stop, INTERVAL '1 day')` makes a calendar.
+
+`TEXT[]` is an array of texts, written as `ARRAY['a', 'b']` or `'{a,b}'`. `tags[1]` is its first item and `tags[2:3]` a part of it. `||` joins arrays and items, `@>`, `<@` and `&&` compare arrays as sets, and `'a' = ANY (tags)` looks for an item. `unnest(tags)` makes a row of each item, in `FROM` (also `WITH ORDINALITY`) or in `SELECT`, and `array_agg` and `ARRAY(SELECT …)` make an array of rows. The functions are those of PostgreSQL, such as `cardinality`, `array_position`, `array_remove`, `array_to_string` and `string_to_array`. An array can be a key and have an index, but it cannot hold arrays.
 
 ## Queries
 
@@ -22,13 +24,13 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 - `UNION [ALL]`, `INTERSECT`, `EXCEPT`, `VALUES`, `generate_series`
 - `ORDER BY … NULLS FIRST` or `LAST`, where `NULL` counts as the smallest value if nothing is said, as in SQLite, `LIMIT`, `OFFSET`, `FETCH FIRST n ROWS ONLY`
 - `= ANY (SELECT …)`, `> ALL (SELECT …)` and the like
-- `= ANY (ARRAY[1, 2])` and `<> ALL (ARRAY[1, 2])`, as a way to write `IN`. There are no arrays as values
-- `CASE`, `CAST` and `::`, `LIKE`, `BETWEEN`, `IS DISTINCT FROM`
+- `= ANY (array)`, `<> ALL (array)` and the like. A list of keys as a parameter, `id = ANY ($1)`, uses the index
+- `CASE`, `CAST` and `::`, `LIKE … ESCAPE`, `BETWEEN`, `IS DISTINCT FROM`
 - `~`, `~*`, `!~` and `!~*` for [regular expressions](decisions/0011-regular-expressions.md), and `regexp_replace`, `regexp_substr`, `regexp_count`, `regexp_instr` and `regexp_like`, with the syntax and the choices of PostgreSQL. `\1` inside a pattern and looking ahead or behind are not there.
 - `EXPLAIN` and `EXPLAIN ANALYZE`
 - `SUGGEST INDEXES FOR` a query, an update or a removal, which is [Quarry's own](decisions/0010-suggested-indexes.md)
 
-Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORDER BY` inside), `bool_and`, `bool_or`, `stddev`, `variance` and their `_samp` and `_pop` forms. `percentile_cont(0.5) WITHIN GROUP (ORDER BY price)` is a median, and `percentile_disc` and `mode` work in the same way. Window functions add `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value` and `nth_value`.
+Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` and `array_agg` (also with an `ORDER BY` inside), `bool_and`, `bool_or`, `stddev`, `variance` and their `_samp` and `_pop` forms. `percentile_cont(0.5) WITHIN GROUP (ORDER BY price)` is a median, and `percentile_disc` and `mode` work in the same way. Window functions add `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value` and `nth_value`.
 
 ## Changes
 
@@ -65,7 +67,7 @@ The tables `quarry_tables`, `quarry_columns`, `quarry_indexes` and `quarry_trigg
 
 ## Through the PostgreSQL protocol
 
-`quarry serve FILE` lets PostgreSQL clients use a database. `BEGIN` and `START TRANSACTION` accept isolation levels and `READ ONLY`, which change nothing: every transaction is serializable. `SET` is accepted and ignored. `\d` in `psql` lists and describes tables, views and indexes, and SQLAlchemy and pandas can create tables, fill them and read them. `COPY` fills a table or saves a query, in the formats `text`, `csv` and `binary`, so `\copy` in `psql` and the bulk loaders of drivers work. It adds all rows or none, and an error names the line and the column. Arrays and cursors made with `DECLARE` are not there.
+`quarry serve FILE` lets PostgreSQL clients use a database. `BEGIN` and `START TRANSACTION` accept isolation levels and `READ ONLY`, which change nothing: every transaction is serializable. `SET` is accepted and ignored. `\d` in `psql` lists and describes tables, views and indexes, and SQLAlchemy and pandas can create tables, fill them, read them, and find out how a table is made, with its keys and indexes. `COPY` fills a table or saves a query, in the formats `text`, `csv` and `binary`, so `\copy` in `psql` and the bulk loaders of drivers work. It adds all rows or none, and an error names the line and the column. Cursors made with `DECLARE` are not there.
 
 ## Not there
 

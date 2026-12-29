@@ -171,6 +171,7 @@ fn width(table: &Table, column: usize) -> f64 {
         Type::Date => 5.0,
         Type::Integer | Type::Real | Type::Timestamp => 9.0,
         Type::Interval => 13.0,
+        Type::Array(_) => 40.0,
         Type::Decimal => 25.0,
         Type::Text => {
             let Some(stats) = &table.stats else { return 20.0 };

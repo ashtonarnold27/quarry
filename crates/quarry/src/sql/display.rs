@@ -58,6 +58,7 @@ impl Expr {
             | ExprKind::Between { .. }
             | ExprKind::InList { .. }
             | ExprKind::InQuery { .. }
+            | ExprKind::InArray { .. }
             | ExprKind::Quantified { .. } => COMPARISON,
             _ => u8::MAX,
         }
@@ -126,6 +127,10 @@ impl Display for Expr {
             ExprKind::Quantified { op, all, expr, query } => {
                 expr.within(f, OPERAND)?;
                 write!(f, " {} {} ({query})", op.symbol(), if *all { "ALL" } else { "ANY" })
+            }
+            ExprKind::InArray { op, all, expr, array } => {
+                expr.within(f, OPERAND)?;
+                write!(f, " {} {} ({array})", op.symbol(), if *all { "ALL" } else { "ANY" })
             }
             ExprKind::Row(values) => write!(f, "({})", commas(values)),
             ExprKind::Exists(query) => write!(f, "EXISTS ({query})"),
@@ -338,8 +343,9 @@ impl Display for TableRef {
                 write!(f, "{name}")?;
                 alias.iter().try_for_each(|alias| write!(f, " AS {alias}"))
             }
-            Self::Function { name, args, alias, columns: names } => {
+            Self::Function { name, args, counted, alias, columns: names } => {
                 write!(f, "{name}({})", commas(args))?;
+                f.write_str(if *counted { " WITH ORDINALITY" } else { "" })?;
                 alias.iter().try_for_each(|alias| write!(f, " AS {alias}"))?;
                 columns(f, names)
             }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::eval::Env;
+use crate::array::{Array, Element};
 use crate::date;
 use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::{Error, Result, err, fail};
@@ -13,7 +14,21 @@ use crate::value::{Type, Value};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Function {
     Abs,
+    ArrayAppend,
+    ArrayCat,
+    ArrayContains,
+    ArrayGet,
+    ArrayHas,
+    ArrayLength,
+    ArrayOf,
+    ArrayOverlaps,
+    ArrayPosition,
+    ArrayPrepend,
+    ArrayRemove,
+    ArraySlice,
+    ArrayToString,
     Ascii,
+    Cardinality,
     Ceil,
     Chr,
     Coalesce,
@@ -31,6 +46,7 @@ pub enum Function {
     Least,
     Left,
     Length,
+    LikeEscape,
     Ln,
     Lower,
     Lpad,
@@ -61,6 +77,7 @@ pub enum Function {
     SplitPart,
     Sqrt,
     StartsWith,
+    StringToArray,
     Substr,
     ToChar,
     Translate,
@@ -85,6 +102,9 @@ pub enum Arg {
     /// A date, a time or an interval, unchanged.
     Moment,
     Any,
+    /// An array. All arrays and items of a call share the type of the items.
+    List,
+    Item,
 }
 
 pub struct Signature {
@@ -116,7 +136,21 @@ macro_rules! functions {
 
 pub const FUNCTIONS: &[Signature] = functions! {
     Abs "abs" [Arg::Number] 0 false "The number without its sign";
+    ArrayOf "array" [Arg::Item] 0 true "An array of these items, as with ARRAY[1, 2]";
+    ArrayAppend "array_append" [Arg::List, Arg::Item] 0 false "The array with one more item at the end";
+    ArrayCat "array_cat" [Arg::List, Arg::List] 0 false "Both arrays one after the other, as with ||";
+    ArrayContains "array_contains" [Arg::List, Arg::List] 0 false "Whether the first array has each item of the second, as with @>";
+    ArrayGet "array_get" [Arg::List, INTEGER] 0 false "The item at a place, counted from 1, as with a[1]";
+    ArrayHas "array_has" [Arg::List, Arg::Item] 0 false "Whether the array has the item, as with item = ANY (array)";
+    ArrayLength "array_length" [Arg::List, INTEGER] 0 false "The number of items, or NULL without any. The second argument is 1, for the first dimension";
+    ArrayOverlaps "array_overlaps" [Arg::List, Arg::List] 0 false "Whether the arrays have an item in common, as with &&";
+    ArrayPosition "array_position" [Arg::List, Arg::Item] 0 false "The place of the first such item, or NULL";
+    ArrayPrepend "array_prepend" [Arg::Item, Arg::List] 0 false "The array with one more item at the start";
+    ArrayRemove "array_remove" [Arg::List, Arg::Item] 0 false "The array without such items";
+    ArraySlice "array_slice" [Arg::List, INTEGER, INTEGER] 0 false "The items from one place to another, as with a[1:2]";
+    ArrayToString "array_to_string" [Arg::List, TEXT, TEXT] 1 false "The items joined by a separator. NULL is left out, or becomes the third argument";
     Ascii "ascii" [TEXT] 0 false "The number of the first character";
+    Cardinality "cardinality" [Arg::List] 0 false "The number of items of an array";
     Ceil "ceil" [Arg::Fraction] 0 false "The next whole number up";
     Chr "chr" [INTEGER] 0 false "The character with this number";
     Coalesce "coalesce" [Arg::Any] 0 true "The first argument that is not NULL";
@@ -134,6 +168,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Least "least" [Arg::Any] 0 true "The smallest argument, ignoring NULL";
     Left "left" [TEXT, INTEGER] 0 false "So many characters from the start, or all but so many if the number is negative";
     Length "length" [TEXT] 0 false "The number of characters";
+    LikeEscape "like_escape" [TEXT, TEXT] 0 false "A pattern of LIKE that has another character than \\ before a literal % or _";
     Ln "ln" [REAL] 0 false "The natural logarithm";
     Lower "lower" [TEXT] 0 false "The text in lower case";
     Lpad "lpad" [TEXT, INTEGER, TEXT] 1 false "The text filled up at the start to a length";
@@ -164,6 +199,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     SplitPart "split_part" [TEXT, TEXT, INTEGER] 0 false "One of the parts between separators, counted from 1";
     Sqrt "sqrt" [REAL] 0 false "The square root";
     StartsWith "starts_with" [TEXT, TEXT] 0 false "Whether the first text begins with the second";
+    StringToArray "string_to_array" [TEXT, TEXT, TEXT] 1 false "The parts of a text between separators. The third argument stands for NULL";
     Substr "substr" [TEXT, INTEGER, INTEGER] 1 false "Characters from a position, which counts from 1, and how many";
     ToChar "to_char" [Arg::Moment, TEXT] 0 false "The time in a pattern such as 'DD Mon YYYY HH24:MI'";
     Translate "translate" [TEXT, TEXT, TEXT] 0 false "Each character of the second text changed to the one at its place in the third, or left out if there is none";
@@ -177,7 +213,8 @@ pub const FUNCTIONS: &[Signature] = functions! {
 };
 
 /// Other names for the same functions.
-const ALIASES: [(&str, &str); 9] = [
+const ALIASES: [(&str, &str); 10] = [
+    ("array_upper", "array_length"),
     ("btrim", "trim"),
     ("ceiling", "ceil"),
     ("char_length", "length"),
@@ -204,7 +241,132 @@ fn number(value: f64) -> Result<Value> {
     }
 }
 
+pub fn nested() -> Error {
+    err!(Unsupported, "an array cannot hold arrays")
+}
+
+/// The pattern with `\\` in the place of another escape character.
+fn like_escape(pattern: &str, escape: &str) -> Result<Value> {
+    let mut chars = escape.chars();
+    let escape = chars.next();
+    if chars.next().is_some() {
+        fail!(Runtime, "the escape character must be one character");
+    }
+    let mut out = String::with_capacity(pattern.len() + 4);
+    let mut pattern = pattern.chars();
+    while let Some(c) = pattern.next() {
+        if Some(c) == escape {
+            let Some(next) = pattern.next() else {
+                fail!(Runtime, "the pattern ends with its escape character");
+            };
+            out.extend(['\\', next]);
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(Value::text(out))
+}
+
 impl Function {
+    /// The functions around arrays, some of which do something with `NULL`.
+    fn of_arrays(self, args: &[Value]) -> Result<Value> {
+        use Function::*;
+        const MOST: usize = 1 << 20;
+        let joined = |of: Element, items: Vec<Value>| {
+            if items.len() > MOST {
+                fail!(Runtime, "the array would be too long");
+            }
+            Ok(Array::value(of, items))
+        };
+        let count = |n: usize| Value::Integer(n as i64);
+        Ok(match (self, args) {
+            (ArrayAppend, [Value::Array(array), item]) => {
+                joined(array.of, array.items.iter().chain([item]).cloned().collect())?
+            }
+            (ArrayPrepend, [item, Value::Array(array)]) => {
+                joined(array.of, [item].into_iter().chain(&array.items).cloned().collect())?
+            }
+            (ArrayCat, [Value::Null, other] | [other, Value::Null]) => other.clone(),
+            (ArrayCat, [Value::Array(a), Value::Array(b)]) => {
+                joined(a.of, a.items.iter().chain(&b.items).cloned().collect())?
+            }
+            (ArrayPosition, [Value::Array(array), item]) => {
+                array.position(item).map_or(Value::Null, |at| count(at + 1))
+            }
+            (ArrayHas, [Value::Array(array), item]) => match array.position(item) {
+                _ if array.items.is_empty() => Value::Boolean(false),
+                _ if item.is_null() => Value::Null,
+                Some(_) => Value::Boolean(true),
+                None if array.position(&Value::Null).is_some() => Value::Null,
+                None => Value::Boolean(false),
+            },
+            (ArrayRemove, [Value::Array(array), item]) => {
+                let kept = array.items.iter().filter(|other| *other != item);
+                Array::value(array.of, kept.cloned().collect())
+            }
+            (ArrayToString, [Value::Array(array), Value::Text(separator), rest @ ..]) => {
+                let mut out = String::new();
+                let mut first = true;
+                for item in &array.items {
+                    let item = match (item, rest) {
+                        (Value::Null, [Value::Text(instead)]) => instead.to_string(),
+                        (Value::Null, _) => continue,
+                        (item, _) => item.to_string(),
+                    };
+                    if !first {
+                        out.push_str(separator);
+                    }
+                    first = false;
+                    out.push_str(&item);
+                    if out.len() > MAX_TEXT {
+                        fail!(Runtime, "the joined text would be too long");
+                    }
+                }
+                Value::text(out)
+            }
+            (StringToArray, [Value::Text(text), separator, rest @ ..]) => {
+                let parts: Vec<String> = match separator {
+                    _ if text.is_empty() => Vec::new(),
+                    Value::Text(separator) if separator.is_empty() => vec![text.to_string()],
+                    Value::Text(separator) => text.split(&**separator).map(str::to_owned).collect(),
+                    // Without a separator, each character is an item.
+                    _ => text.chars().map(String::from).collect(),
+                };
+                let items = parts.into_iter().map(|part| match rest {
+                    [Value::Text(null)] if part == **null => Value::Null,
+                    _ => Value::text(part),
+                });
+                joined(Element::Text, items.collect())?
+            }
+            (ArrayGet, [Value::Array(array), Value::Integer(at)]) => {
+                let at = usize::try_from(*at).ok().and_then(|at| at.checked_sub(1));
+                at.and_then(|at| array.items.get(at)).cloned().unwrap_or_default()
+            }
+            (ArraySlice, [Value::Array(array), Value::Integer(from), Value::Integer(to)]) => {
+                let from = usize::try_from(from.saturating_sub(1)).unwrap_or(0);
+                let to = usize::try_from(*to).unwrap_or(0).min(array.items.len());
+                Array::value(array.of, array.items.get(from..to).unwrap_or_default().to_vec())
+            }
+            (ArrayLength, [Value::Array(array), Value::Integer(1)]) if !array.items.is_empty() => {
+                count(array.items.len())
+            }
+            (Cardinality, [Value::Array(array)]) => count(array.items.len()),
+            (ArrayContains | ArrayOverlaps, [Value::Array(a), Value::Array(b)]) => {
+                // NULL is never the same as another.
+                let all: std::collections::HashSet<_> =
+                    a.items.iter().filter(|item| !item.is_null()).collect();
+                Value::Boolean(if self == ArrayContains {
+                    b.items.iter().all(|item| all.contains(item))
+                } else {
+                    b.items.iter().any(|item| all.contains(item))
+                })
+            }
+            _ => Value::Null,
+        })
+    }
+
     fn signature(self) -> &'static Signature {
         FUNCTIONS.iter().find(|s| s.function == self).expect("every function has a signature")
     }
@@ -226,9 +388,14 @@ impl Function {
         use Function::*;
         matches!(
             self,
-            Abs | Chr
+            Abs | ArrayAppend
+                | ArrayCat
+                | ArrayPrepend
+                | ArrayToString
+                | Chr
                 | DateTrunc
                 | Exp
+                | LikeEscape
                 | Ln
                 | Lpad
                 | Numeric
@@ -250,7 +417,21 @@ impl Function {
 
     pub fn returns(self, args: &[Option<Type>]) -> Option<Type> {
         use Function::*;
+        let list = || args.iter().find_map(|t| t.filter(|t| matches!(t, Type::Array(_))));
+        let item = || match list() {
+            Some(Type::Array(of)) => Some(of.ty()),
+            _ => None,
+        };
         Some(match self {
+            ArrayAppend | ArrayCat | ArrayPrepend | ArrayRemove | ArraySlice => return list(),
+            ArrayGet => return item(),
+            ArrayOf => {
+                let item = args.iter().find_map(|t| *t).unwrap_or(Type::Text);
+                return item.array();
+            }
+            ArrayContains | ArrayHas | ArrayOverlaps => Type::Boolean,
+            ArrayLength | ArrayPosition | Cardinality => Type::Integer,
+            StringToArray => Type::Array(Element::Text),
             Abs | Coalesce | Greatest | Least | Nullif => {
                 return args.iter().find_map(|t| *t);
             }
@@ -263,9 +444,9 @@ impl Function {
             | Quarter | RegexpCount | RegexpInstr | Sign | Week | Weekday | Year => Type::Integer,
             Epoch | Second => Type::Decimal,
             Now => Type::Timestamp,
-            Chr | Initcap | Translate | Left | Lower | Lpad | Ltrim | RegexpReplace
-            | RegexpSubstr | Repeat | Replace | Reverse | Right | Rpad | Rtrim | SplitPart
-            | Substr | ToChar | Trim | TypeOf | Upper => Type::Text,
+            ArrayToString | Chr | Initcap | LikeEscape | Translate | Left | Lower | Lpad
+            | Ltrim | RegexpReplace | RegexpSubstr | Repeat | Replace | Reverse | Right | Rpad
+            | Rtrim | SplitPart | Substr | ToChar | Trim | TypeOf | Upper => Type::Text,
             DateTrunc => args[1].unwrap_or(Type::Timestamp),
             RegexpLike | StartsWith => Type::Boolean,
         })
@@ -369,6 +550,13 @@ impl Function {
                 let message = args[0].to_string();
                 fail!(Constraint, "{message}")
             }
+            ArrayOf => {
+                let of = args.iter().find_map(Value::type_of).unwrap_or(Type::Text);
+                let of = Element::of(of).ok_or_else(nested)?;
+                return Ok(Array::value(of, args.to_vec()));
+            }
+            ArrayAppend | ArrayCat | ArrayHas | ArrayPosition | ArrayPrepend | ArrayRemove
+            | ArrayToString | StringToArray => return self.of_arrays(args),
             _ => {}
         }
         if args.iter().any(Value::is_null) {
@@ -378,6 +566,7 @@ impl Function {
             return self.regular(args);
         }
         match args {
+            [Value::Array(_), ..] => self.of_arrays(args),
             [Value::Integer(i)] => Ok(Value::Integer(match self {
                 Abs => i.checked_abs().ok_or_else(|| err!(Runtime, "integer overflow"))?,
                 Chr => {
@@ -416,6 +605,7 @@ impl Function {
             [Value::Text(a), Value::Text(b)] => Ok(match self {
                 Trim | Ltrim | Rtrim => Value::text(self.trim(a, |c| b.contains(c))),
                 StartsWith => Value::Boolean(a.starts_with(&**b)),
+                LikeEscape => return like_escape(a, b),
                 _ => {
                     Value::Integer(a.find(&**b).map_or(0, |at| a[..at].chars().count() as i64 + 1))
                 }

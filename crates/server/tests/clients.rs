@@ -67,6 +67,25 @@ fn values_of_every_type_go_in_and_come_out() {
 }
 
 #[test]
+fn arrays_go_in_and_come_out() {
+    let mut client = connect(serve());
+    client.batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT[], b REAL[])").unwrap();
+    let insert = client.prepare("INSERT INTO t VALUES ($1, $2, $3)").unwrap();
+    let texts = [None, Some(vec![]), Some(vec![Some("a \"b\""), None, Some("")])];
+    for (id, a) in texts.iter().enumerate() {
+        client.execute(&insert, &[&(id as i64), a, &vec![0.5, id as f64]]).unwrap();
+    }
+    for row in client.query("SELECT id, a, b FROM t", &[]).unwrap() {
+        let id: i64 = row.get(0);
+        assert_eq!(row.get::<_, Option<Vec<Option<&str>>>>(1), texts[id as usize]);
+        assert_eq!(row.get::<_, Vec<f64>>(2), [0.5, id as f64]);
+    }
+    let rows = client.query("SELECT id FROM t WHERE id = ANY ($1)", &[&vec![2_i64, 0, 7]]).unwrap();
+    let ids: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(ids, [0, 2]);
+}
+
+#[test]
 fn errors_have_the_codes_of_postgresql_and_the_connection_survives() {
     let mut client = connect(serve());
     client

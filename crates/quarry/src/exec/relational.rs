@@ -88,6 +88,49 @@ impl Operator for Series {
     }
 }
 
+/// The items of arrays, side by side. A shorter one is filled up with `NULL`.
+pub struct Unnest {
+    pub args: Vec<Scalar>,
+    /// Whether a last column counts the rows.
+    pub counted: bool,
+    pub arrays: Option<Vec<Value>>,
+    pub at: usize,
+}
+
+impl Operator for Unnest {
+    fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
+        let arrays = match &self.arrays {
+            Some(arrays) => arrays,
+            None => {
+                let arrays = self.args.iter().map(|arg| arg.eval(&[], ctx)).collect::<Result<_>>();
+                self.arrays.insert(arrays?)
+            }
+        };
+        let mut row = Vec::with_capacity(arrays.len() + 1);
+        let mut any = false;
+        for array in arrays {
+            let item =
+                if let Value::Array(array) = array { array.items.get(self.at) } else { None };
+            any |= item.is_some();
+            row.push(item.cloned().unwrap_or_default());
+        }
+        if !any {
+            return Ok(None);
+        }
+        ctx.step()?;
+        self.at += 1;
+        if self.counted {
+            row.push(Value::Integer(self.at as i64));
+        }
+        Ok(Some(row))
+    }
+
+    fn reset(&mut self) {
+        self.arrays = None;
+        self.at = 0;
+    }
+}
+
 pub struct Filter {
     pub input: BoxedOperator,
     pub predicates: Vec<Scalar>,

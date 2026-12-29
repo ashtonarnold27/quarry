@@ -66,7 +66,11 @@ With `--patterns` it sends random regular expressions with random texts instead,
 
 [`tools/copy_against_postgres.py`](../tools/copy_against_postgres.py) sends random data through `COPY`, with random delimiters, quotation marks and escapes, cut into pieces anywhere. Two thirds of it is broken. Both accept the same data, keep the same rows and write the same bytes back, in the binary format too, in all of 30,000 rounds.
 
-GitHub runs all four tools for each change, with new random numbers each time. Setting that up paid off at once, although no answer differed: the patterns took a minute longer than in PostgreSQL. Quarry looked through all of Unicode for each `[[:alpha:]]` and `\s` in a new pattern. Now it does that once, and the random patterns run seven times faster.
+[`tools/arrays_against_postgres.py`](../tools/arrays_against_postgres.py) builds arrays out of arrays, compares them, and takes them apart into rows. 20,000 of 20,000 queries agree. On the way it found that `-1::bigint` was not understood, which has nothing to do with arrays.
+
+[`tools/reflect.py`](../tools/reflect.py) lets SQLAlchemy make tables and then ask how they are made. It must find what it made.
+
+GitHub runs all of these tools for each change, with new random numbers each time. Setting that up paid off at once, although no answer differed: the patterns took a minute longer than in PostgreSQL. Quarry looked through all of Unicode for each `[[:alpha:]]` and `\s` in a new pattern. Now it does that once, and the random patterns run seven times faster.
 
 The first run showed what was not there yet, such as `DY` in a pattern, and that `max` of 0.50 and 0.5 keeps the later one.
 

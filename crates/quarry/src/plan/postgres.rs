@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use super::bind::Tables;
+use crate::array::{Array, Element};
 use crate::catalog::{COMPUTED, Catalog, Index, Table};
 use crate::error::Result;
 use crate::sql::ast::{Call, Expr, ExprKind, OnDelete, Statement};
@@ -23,7 +24,7 @@ const OWNER: i64 = 10;
 const HEAP: i64 = 2;
 const BTREE: i64 = 403;
 
-const TYPES: [(Type, i64, i64, &str, &str, &str); 8] = [
+const TYPES: [(Type, i64, i64, &str, &str, &str); 16] = [
     (Type::Integer, 20, 8, "int8", "bigint", "N"),
     (Type::Real, 701, 8, "float8", "double precision", "N"),
     (Type::Decimal, 1700, -1, "numeric", "numeric", "N"),
@@ -32,6 +33,14 @@ const TYPES: [(Type, i64, i64, &str, &str, &str); 8] = [
     (Type::Date, 1082, 4, "date", "date", "D"),
     (Type::Timestamp, 1114, 8, "timestamp", "timestamp without time zone", "D"),
     (Type::Interval, 1186, 16, "interval", "interval", "T"),
+    (Type::Array(Element::Integer), 1016, -1, "_int8", "bigint[]", "A"),
+    (Type::Array(Element::Real), 1022, -1, "_float8", "double precision[]", "A"),
+    (Type::Array(Element::Decimal), 1231, -1, "_numeric", "numeric[]", "A"),
+    (Type::Array(Element::Text), 1009, -1, "_text", "text[]", "A"),
+    (Type::Array(Element::Boolean), 1000, -1, "_bool", "boolean[]", "A"),
+    (Type::Array(Element::Date), 1182, -1, "_date", "date[]", "A"),
+    (Type::Array(Element::Timestamp), 1115, -1, "_timestamp", "timestamp without time zone[]", "A"),
+    (Type::Array(Element::Interval), 1187, -1, "_interval", "interval[]", "A"),
 ];
 
 fn type_row(
@@ -206,8 +215,13 @@ fn text(value: impl AsRef<str>) -> Value {
 }
 
 fn list(columns: &[usize]) -> Value {
-    let numbers: Vec<_> = columns.iter().map(|at| (at % COMPUTED + 1).to_string()).collect();
-    text(format!("{{{}}}", numbers.join(",")))
+    // An expression has no number.
+    let number = |at: &usize| if *at >= COMPUTED { 0 } else { *at as i64 + 1 };
+    integers(columns.iter().map(number))
+}
+
+fn integers(numbers: impl Iterator<Item = i64>) -> Value {
+    Array::value(Element::Integer, numbers.map(Value::Integer).collect())
 }
 
 /// One of the tables.
@@ -313,7 +327,7 @@ pub fn table(name: &str, catalog: &Catalog, views: &[(String, ViewColumns)]) -> 
                     ("relispopulated", Boolean),
                     ("relreplident", Text),
                     ("relispartition", Boolean),
-                    ("reloptions", Text),
+                    ("reloptions", Type::Array(Element::Text)),
                     ("relacl", Text),
                     ("relpartbound", Text),
                 ],
@@ -417,6 +431,12 @@ pub fn table(name: &str, catalog: &Catalog, views: &[(String, ViewColumns)]) -> 
             for table in tables() {
                 for index in indexes(table) {
                     let filter = index.index.and_then(|index| index.filter.as_ref());
+                    // 1 if it falls, and 2 if NULL comes first. PostgreSQL has a type
+                    // of its own for this, which looks like a text.
+                    let falls = |i: usize| index.index.is_some_and(|index| index.falls[i]);
+                    let orders: Vec<_> = (0..index.columns.len())
+                        .map(|i| if falls(i) { "1" } else { "2" })
+                        .collect();
                     rows.push(vec![
                         int(relation(&index.name)),
                         int(relation(&table.name)),
@@ -432,6 +452,8 @@ pub fn table(name: &str, catalog: &Catalog, views: &[(String, ViewColumns)]) -> 
                         no.clone(),
                         no.clone(),
                         list(&index.columns),
+                        text(orders.join(" ")),
+                        integers(index.columns.iter().map(|_| 0)),
                         null.clone(),
                         filter.map_or(Value::Null, |filter| text(filter.expr.to_string())),
                     ]);
@@ -452,7 +474,9 @@ pub fn table(name: &str, catalog: &Catalog, views: &[(String, ViewColumns)]) -> 
                     ("indisready", Boolean),
                     ("indisreplident", Boolean),
                     ("indnullsnotdistinct", Boolean),
-                    ("indkey", Text),
+                    ("indkey", Type::Array(Element::Integer)),
+                    ("indoption", Text),
+                    ("indclass", Type::Array(Element::Integer)),
                     ("indexprs", Text),
                     ("indpred", Text),
                 ],
@@ -494,7 +518,7 @@ pub fn table(name: &str, catalog: &Catalog, views: &[(String, ViewColumns)]) -> 
                     ("conindid", Integer),
                     ("conparentid", Integer),
                     ("confrelid", Integer),
-                    ("conkey", Text),
+                    ("conkey", Type::Array(Element::Integer)),
                 ],
                 rows,
             )
@@ -640,6 +664,7 @@ pub fn table(name: &str, catalog: &Catalog, views: &[(String, ViewColumns)]) -> 
                 .collect(),
         ),
         // Nothing of this kind exists here.
+        "pg_tablespace" => (&[("oid", Integer), ("spcname", Text), ("spcowner", Integer)], vec![]),
         "pg_collation" => {
             (&[("oid", Integer), ("collname", Text), ("collnamespace", Integer)], vec![])
         }
@@ -872,7 +897,10 @@ pub fn call(call: &Call) -> Option<Result<Expr>> {
     let first = arg(0);
     let sql = match call.name.name.as_str() {
         "pg_get_userbyid" => "'quarry'".into(),
-        "pg_table_is_visible" | "pg_type_is_visible" | "pg_function_is_visible" => "TRUE".into(),
+        "pg_table_is_visible"
+        | "pg_type_is_visible"
+        | "pg_function_is_visible"
+        | "pg_collation_is_visible" => "TRUE".into(),
         "pg_relation_is_publishable" => "FALSE".into(),
         "pg_encoding_to_char" => "'UTF8'".into(),
         "obj_description"
@@ -884,10 +912,14 @@ pub fn call(call: &Call) -> Option<Result<Expr>> {
         | "pg_get_function_result"
         | "pg_get_function_arguments"
         | "pg_get_ruledef"
-        | "pg_get_serial_sequence" => "NULL".into(),
+        | "pg_get_serial_sequence"
+        // Only for parts of tables that do not exist here.
+        | "json_build_object" => "NULL".into(),
         "pg_size_pretty" => format!("CAST({first} AS TEXT)"),
-        // There are no arrays, and whatever PostgreSQL has in one is text here.
-        "array_to_string" | "pg_get_expr" => first,
+        "pg_get_expr" => first,
+        "current_setting" => {
+            format!("CASE {first} WHEN 'default_table_access_method' THEN 'heap' ELSE '' END")
+        }
         "pg_partition_ancestors" => format!("CAST({first} AS INTEGER)"),
         "pg_get_constraintdef" | "pg_get_triggerdef" | "pg_get_viewdef" => {
             find("object_sql", &first, "0")

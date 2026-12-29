@@ -5,6 +5,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::array::{Array, Element};
 use crate::date;
 use crate::decimal::Decimal;
 use crate::time::{self, Interval};
@@ -19,6 +20,7 @@ pub enum Type {
     Date,
     Timestamp,
     Interval,
+    Array(Element),
 }
 
 impl Type {
@@ -32,7 +34,20 @@ impl Type {
             Self::Date => "DATE",
             Self::Timestamp => "TIMESTAMP",
             Self::Interval => "INTERVAL",
+            Self::Array(Element::Integer) => "INTEGER[]",
+            Self::Array(Element::Real) => "REAL[]",
+            Self::Array(Element::Decimal) => "NUMERIC[]",
+            Self::Array(Element::Text) => "TEXT[]",
+            Self::Array(Element::Boolean) => "BOOLEAN[]",
+            Self::Array(Element::Date) => "DATE[]",
+            Self::Array(Element::Timestamp) => "TIMESTAMP[]",
+            Self::Array(Element::Interval) => "INTERVAL[]",
         }
+    }
+
+    /// The type of an array of these, if there can be one.
+    pub fn array(self) -> Option<Self> {
+        Element::of(self).map(Self::Array)
     }
 
     pub fn is_numeric(self) -> bool {
@@ -61,6 +76,7 @@ pub enum Value {
     /// Microseconds since 1970-01-01.
     Timestamp(i64),
     Interval(Interval),
+    Array(Arc<Array>),
 }
 
 pub type Row = Vec<Value>;
@@ -90,6 +106,7 @@ impl Value {
             Self::Date(_) => Type::Date,
             Self::Timestamp(_) => Type::Timestamp,
             Self::Interval(_) => Type::Interval,
+            Self::Array(array) => Type::Array(array.of),
         })
     }
 
@@ -107,6 +124,7 @@ impl Value {
             Self::Text(_) => 4,
             Self::Timestamp(_) => 5,
             Self::Interval(_) => 6,
+            Self::Array(_) => 7,
         }
     }
 
@@ -117,6 +135,10 @@ impl Value {
             Self::Date(_) => format!("DATE '{self}'"),
             Self::Timestamp(_) => format!("TIMESTAMP '{self}'"),
             Self::Interval(_) => format!("INTERVAL '{self}'"),
+            Self::Array(array) => {
+                let text = array.to_string().replace('\'', "''");
+                format!("CAST('{text}' AS {})", Type::Array(array.of))
+            }
             Self::Null => "NULL".into(),
             Self::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.into(),
             // Without a point it would read back as an integer.
@@ -151,6 +173,7 @@ impl Ord for Value {
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
             (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::Interval(a), Self::Interval(b)) => a.cmp(b),
+            (Self::Array(a), Self::Array(b)) => a.order(b),
             _ => self.rank().cmp(&other.rank()),
         }
     }
@@ -189,6 +212,7 @@ impl Hash for Value {
             Self::Date(d) => state.write_i32(*d),
             Self::Timestamp(t) => state.write_i64(*t),
             Self::Interval(i) => state.write_u64(i.length() as u64),
+            Self::Array(array) => array.items.hash(state),
         }
     }
 }
@@ -206,6 +230,7 @@ impl fmt::Display for Value {
             Self::Date(d) => f.write_str(&date::format(*d)),
             Self::Timestamp(t) => f.write_str(&time::format(*t)),
             Self::Interval(i) => write!(f, "{i}"),
+            Self::Array(array) => write!(f, "{array}"),
         }
     }
 }
