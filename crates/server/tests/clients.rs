@@ -183,13 +183,46 @@ fn questions_about_postgresql_itself_get_an_answer() {
     client.execute("SET extra_float_digits = 3", &[]).unwrap();
     let version: String = client.query_one("SELECT version()", &[]).unwrap().get(0);
     assert!(version.starts_with("PostgreSQL 16.0, played by Quarry"));
-    // What psql sends for \d, but for its last lines.
-    let list = r#"SELECT n.nspname as "Schema", c.relname as "Name"
+    // What psql sends for \d.
+    let list = r#"SELECT n.nspname as "Schema",
+          c.relname as "Name",
+          CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' END as "Type",
+          pg_catalog.pg_get_userbyid(c.relowner) as "Owner"
         FROM pg_catalog.pg_class c
-        WHERE c.relkind IN ('r','p','v','m','S','f','')"#;
+             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam
+        WHERE c.relkind IN ('r','p','v','m','S','f','')
+              AND n.nspname <> 'pg_catalog'
+              AND n.nspname !~ '^pg_toast'
+              AND n.nspname <> 'information_schema'
+          AND pg_catalog.pg_table_is_visible(c.oid)
+        ORDER BY 1,2;"#;
     let names: Vec<String> =
         client.query(list, &[]).unwrap().iter().map(|row| row.get("Name")).collect();
     assert_eq!(names, ["t", "v"]);
+    // The first and the third question for \d t.
+    let find = "SELECT c.oid, n.nspname, c.relname
+        FROM pg_catalog.pg_class c
+             LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relname OPERATOR(pg_catalog.~) '^(t)$' COLLATE pg_catalog.default
+          AND pg_catalog.pg_table_is_visible(c.oid)
+        ORDER BY 2, 3;";
+    let oid: i64 = client.query_one(find, &[]).unwrap().get(0);
+    let columns = format!(
+        "SELECT a.attname,
+          pg_catalog.format_type(a.atttypid, a.atttypmod),
+          (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)
+           FROM pg_catalog.pg_attrdef d
+           WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),
+          a.attnotnull,
+          (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t
+           WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation
+        FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid = '{oid}' AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attnum;"
+    );
+    let column = client.query_one(&columns, &[]).unwrap();
+    assert_eq!((column.get(0), column.get(1)), ("id", "bigint"));
 }
 
 /// Whatever comes in, the server goes on for the others.

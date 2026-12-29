@@ -126,13 +126,36 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
     }
 }
 
+/// Names of schemas that can stand in front of a name.
+const SCHEMAS: [&str; 3] = ["public", "pg_catalog", "information_schema"];
+
 /// The operators for regular expressions, whether they ask for a match, and
 /// whether they ignore case.
 const MATCHES: [(&str, bool, bool); 4] =
     [("~", true, false), ("~*", true, true), ("!~", false, false), ("!~*", false, true)];
 
+/// `a OPERATOR(pg_catalog.~) b` is a roundabout way to write `a ~ b`.
+fn plain_operators(tokens: &mut Vec<Token>) {
+    let is = |token: &Token, symbol| matches!(token.kind, TokenKind::Symbol(s) if s == symbol);
+    let mut at = 0;
+    while at + 5 < tokens.len() {
+        if tokens[at].kind == TokenKind::Word
+            && tokens[at].text.eq_ignore_ascii_case("operator")
+            && is(&tokens[at + 1], "(")
+            && is(&tokens[at + 3], ".")
+            && is(&tokens[at + 5], ")")
+        {
+            tokens.remove(at + 5);
+            tokens.drain(at..at + 4);
+        }
+        at += 1;
+    }
+}
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
+    /// Columns that shall count up by themselves, and have yet to become a key.
+    counting: Vec<Ident>,
     at: usize,
     /// Where the newest consumed token was.
     last: Span,
@@ -143,7 +166,8 @@ impl<'a> Parser<'a> {
     fn new(sql: &'a str) -> Result<Self> {
         let mut tokens = tokenize(sql)?;
         tokens.retain(|t| t.kind != TokenKind::Comment);
-        Ok(Self { tokens, at: 0, last: Span::default(), depth: 0 })
+        plain_operators(&mut tokens);
+        Ok(Self { tokens, at: 0, last: Span::default(), depth: 0, counting: Vec::new() })
     }
 
     // Tokens.
@@ -263,6 +287,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A table can be named with its schema, which only matters for the tables
+    /// that describe the database.
+    fn table_name(&mut self) -> Result<Ident> {
+        let name = self.name("a table name")?;
+        if !SCHEMAS.contains(&&*name.name) || !self.take_symbol(".") {
+            return Ok(name);
+        }
+        let of = self.name("a table name")?;
+        let span = name.span.to(of.span);
+        let inside = name.name == "information_schema";
+        let name = if inside { format!("{}.{}", name.name, of.name) } else { of.name };
+        Ok(Ident { name, span })
+    }
+
+    /// Skips the schema in front of a function, a type or an operator.
+    fn skip_schema(&mut self) {
+        let schema = self.peek().text.to_lowercase();
+        if self.symbol_at(1, ".") && SCHEMAS.contains(&&*schema) {
+            self.advance();
+            self.advance();
+        }
+    }
+
     fn name(&mut self, what: &str) -> Result<Ident> {
         if !self.is_name() {
             return Err(self.unexpected(what));
@@ -326,7 +373,7 @@ impl<'a> Parser<'a> {
             "alter" => self.alter(),
             "analyze" => {
                 self.advance();
-                let table = if self.is_name() { Some(self.name("a table name")?) } else { None };
+                let table = if self.is_name() { Some(self.table_name()?) } else { None };
                 Ok(Statement::Analyze(table))
             }
             "suggest" => {
@@ -384,7 +431,7 @@ impl<'a> Parser<'a> {
             "truncate" => {
                 self.advance();
                 self.take_word("table");
-                let table = self.name("a table name")?;
+                let table = self.table_name()?;
                 let (alias, using, filter, returning) = (None, None, None, Vec::new());
                 Ok(Statement::Delete(Box::new(Delete { table, alias, using, filter, returning })))
             }
@@ -409,7 +456,7 @@ impl<'a> Parser<'a> {
     fn insert(&mut self) -> Result<Statement> {
         self.expect_word("insert")?;
         self.expect_word("into")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         let columns = if self.is_symbol("(") && !self.word_at(1, "select") {
             self.names()?
         } else {
@@ -464,7 +511,7 @@ impl<'a> Parser<'a> {
 
     fn update(&mut self) -> Result<Statement> {
         self.expect_word("update")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         let alias = self.alias()?;
         let set = self.assignments()?;
         let from = if self.take_word("from") { Some(self.from()?) } else { None };
@@ -476,7 +523,7 @@ impl<'a> Parser<'a> {
     fn merge(&mut self) -> Result<Statement> {
         self.expect_word("merge")?;
         self.expect_word("into")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         let alias = self.alias()?;
         self.expect_word("using")?;
         let source = self.table_ref()?;
@@ -523,7 +570,7 @@ impl<'a> Parser<'a> {
     fn delete(&mut self) -> Result<Statement> {
         self.expect_word("delete")?;
         self.expect_word("from")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         let alias = self.alias()?;
         let using = if self.take_word("using") { Some(self.from()?) } else { None };
         let filter = self.filter()?;
@@ -553,7 +600,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.take_words(&["if", "not", "exists"]);
         let name = self.name("an index name")?;
         self.expect_word("on")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         self.expect_symbol("(")?;
         let (mut columns, mut falls) = (Vec::new(), Vec::new());
         loop {
@@ -602,7 +649,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_word("on")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         if self.take_words(&["for", "each"]) {
             if self.is_word("statement") {
                 let word = self.peek().clone();
@@ -636,7 +683,7 @@ impl<'a> Parser<'a> {
 
     fn create_table(&mut self) -> Result<Statement> {
         let if_not_exists = self.take_words(&["if", "not", "exists"]);
-        let name = self.name("a table name")?;
+        let name = self.table_name()?;
         if self.take_word("as") {
             let query = Box::new(self.query()?);
             return Ok(Statement::CreateTableAs { name, if_not_exists, query });
@@ -653,8 +700,22 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_symbol(")")?;
+        self.only_keys_count(&constraints)?;
         let table = CreateTable { name, if_not_exists, columns, constraints };
         Ok(Statement::CreateTable(Box::new(table)))
+    }
+
+    /// Only the key of a table counts by itself here. It can also be made the key
+    /// after all columns: `id SERIAL, PRIMARY KEY (id)`.
+    fn only_keys_count(&mut self, constraints: &[TableConstraint]) -> Result<()> {
+        for column in std::mem::take(&mut self.counting) {
+            let is_key = |c: &TableConstraint| matches!(c, TableConstraint::PrimaryKey(names) if names[..] == [column.clone()]);
+            if !constraints.iter().any(is_key) {
+                let error = err!(Unsupported, "only an INTEGER PRIMARY KEY counts up by itself");
+                return Err(error.at(column.span));
+            }
+        }
+        Ok(())
     }
 
     fn table_constraint(&mut self) -> Result<Option<TableConstraint>> {
@@ -686,7 +747,7 @@ impl<'a> Parser<'a> {
 
     fn references(&mut self) -> Result<References> {
         self.expect_word("references")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         let columns = self.optional_names()?;
         let mut on_delete = OnDelete::Restrict;
         if self.take_words(&["on", "delete"]) {
@@ -774,10 +835,11 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        // Only the key of a table counts by itself here.
         if counts && !(column.primary_key && column.ty == Type::Integer) {
-            let error = err!(Unsupported, "only an INTEGER PRIMARY KEY counts up by itself");
-            return Err(error.at(column.name.span));
+            self.counting.push(column.name.clone());
+            if column.ty != Type::Integer {
+                self.only_keys_count(&[])?;
+            }
         }
         Ok(column)
     }
@@ -808,6 +870,15 @@ impl<'a> Parser<'a> {
 
     /// What a cast to the type that follows makes of an expression.
     fn cast(&mut self, expr: Expr) -> Result<ExprKind> {
+        self.skip_schema();
+        for (name, function) in
+            [("regclass", "regclass"), ("regnamespace", "regnamespace"), ("regtype", "format_type")]
+        {
+            if self.take_word(name) {
+                let call = Call::new(Ident::new(function), vec![expr]);
+                return Ok(ExprKind::Call(Box::new(call)));
+            }
+        }
         let ty = self.data_type()?;
         let span = expr.span;
         let kind = ExprKind::Cast { expr: Box::new(expr), ty };
@@ -844,9 +915,11 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected("a type"));
         }
         let ty = match token.text.to_lowercase().as_str() {
-            "integer" | "int" | "bigint" | "smallint" => Type::Integer,
-            "real" | "float" | "double" => Type::Real,
-            "text" | "varchar" | "char" | "string" => Type::Text,
+            "integer" | "int" | "bigint" | "smallint" | "int2" | "int4" | "int8" | "oid" => {
+                Type::Integer
+            }
+            "real" | "float" | "double" | "float4" | "float8" => Type::Real,
+            "text" | "varchar" | "char" | "string" | "name" => Type::Text,
             "boolean" | "bool" => Type::Boolean,
             "date" => Type::Date,
             "numeric" | "decimal" => Type::Decimal,
@@ -896,7 +969,7 @@ impl<'a> Parser<'a> {
         if kind == ObjectKind::Trigger && self.take_word("on") {
             // PostgreSQL wants to know the table, although names are unique
             // here.
-            self.name("a table name")?;
+            self.table_name()?;
         }
         Ok(Statement::Drop { kind, name, if_exists })
     }
@@ -904,13 +977,15 @@ impl<'a> Parser<'a> {
     fn alter(&mut self) -> Result<Statement> {
         self.expect_word("alter")?;
         self.expect_word("table")?;
-        let table = self.name("a table name")?;
+        let table = self.table_name()?;
         let change = if self.take_word("add") {
             match self.table_constraint()? {
                 Some(constraint) => TableChange::AddConstraint(constraint),
                 None => {
                     self.take_word("column");
-                    TableChange::AddColumn(Box::new(self.column_def()?))
+                    let column = self.column_def()?;
+                    self.only_keys_count(&[])?;
+                    TableChange::AddColumn(Box::new(column))
                 }
             }
         } else if self.take_word("alter") {
@@ -929,7 +1004,7 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected("NOT NULL or DEFAULT"));
             }
         } else if self.take_words(&["rename", "to"]) {
-            TableChange::RenameTo(self.name("a table name")?)
+            TableChange::RenameTo(self.table_name()?)
         } else if self.take_word("rename") {
             self.take_word("column");
             let from = self.name("a column name")?;
@@ -1135,7 +1210,7 @@ impl<'a> Parser<'a> {
         }
         let is_dot = |t: &Token, s| matches!(t.kind, TokenKind::Symbol(found) if found == s);
         if self.is_name() && is_dot(self.peek_at(1), ".") && is_dot(self.peek_at(2), "*") {
-            let table = self.name("a table name")?;
+            let table = self.table_name()?;
             self.advance();
             self.advance();
             return Ok(SelectItem::TableWildcard(table));
@@ -1236,7 +1311,7 @@ impl<'a> Parser<'a> {
                 columns: self.optional_names()?,
             });
         }
-        let name = self.name("a table name")?;
+        let name = self.table_name()?;
         if self.take_symbol("(") {
             let args = if self.is_symbol(")") { Vec::new() } else { self.commas(Self::expr)? };
             self.expect_symbol(")")?;
@@ -1348,6 +1423,32 @@ impl<'a> Parser<'a> {
         found.then_some(COMPARISON)
     }
 
+    /// `x = ANY (ARRAY[1, 2])`, which is `x IN (1, 2)`.
+    fn any_of_list(&mut self, op: BinaryOp, all: bool, left: Box<Expr>) -> Result<ExprKind> {
+        if !op.is_comparison() {
+            return Err(self.unexpected("a comparison before ANY or ALL"));
+        }
+        for _ in 0..4 {
+            self.advance();
+        }
+        let list = self.commas(Self::expr)?;
+        self.expect_symbol("]")?;
+        self.expect_symbol(")")?;
+        if op == if all { BinaryOp::NotEq } else { BinaryOp::Eq } {
+            return Ok(ExprKind::InList { expr: left, list, negated: all });
+        }
+        let join = if all { BinaryOp::And } else { BinaryOp::Or };
+        let compared = list.into_iter().map(|item| Expr {
+            span: item.span,
+            kind: ExprKind::Binary { op, left: left.clone(), right: Box::new(item) },
+        });
+        let whole = compared.reduce(|before, next| Expr {
+            span: before.span.to(next.span),
+            kind: ExprKind::Binary { op: join, left: Box::new(before), right: Box::new(next) },
+        });
+        Ok(whole.expect("a list has an item").kind)
+    }
+
     fn infix(&mut self, left: Expr, precedence: u8) -> Result<ExprKind> {
         let left = Box::new(left);
         if let Some(op) = self.infix_operator() {
@@ -1372,6 +1473,9 @@ impl<'a> Parser<'a> {
                     }
                     _ => ExprKind::Quantified { op, all, expr: left, query },
                 });
+            }
+            if quantified && self.symbol_at(1, "(") && starts("array") && self.symbol_at(3, "[") {
+                return self.any_of_list(op, all, left);
             }
             let right = Box::new(self.binding(precedence + 1)?);
             return Ok(ExprKind::Binary { op, left, right });
@@ -1470,9 +1574,22 @@ impl<'a> Parser<'a> {
         let start = self.peek().span;
         let kind = self.primary_kind()?;
         let mut expr = Expr { kind, span: start.to(self.last) };
-        while self.take_symbol("::") {
-            let kind = self.cast(expr)?;
-            expr = Expr { kind, span: start.to(self.last) };
+        loop {
+            if self.take_symbol("::") {
+                let kind = self.cast(expr)?;
+                expr = Expr { kind, span: start.to(self.last) };
+            } else if self.is_word("collate") && self.peek_at(1).kind != TokenKind::End {
+                self.advance();
+                self.skip_schema();
+                // Texts have one order, that of their bytes, as with "C".
+                let plain = ["c", "posix", "default", "ucs_basic"];
+                let name = self.advance();
+                if !plain.contains(&&*name.text.to_lowercase()) {
+                    return Err(err!(Unsupported, "there is no order {}", name.text).at(name.span));
+                }
+            } else {
+                break;
+            }
         }
         Ok(expr)
     }
@@ -1574,6 +1691,12 @@ impl<'a> Parser<'a> {
             let kind = self.cast(expr)?;
             self.expect_symbol(")")?;
             return Ok(kind);
+        }
+        let schema = self.peek().text.to_lowercase();
+        if schema == "pg_catalog"
+            || schema == "public" && !self.symbol_at(3, "(") && self.symbol_at(3, ".")
+        {
+            self.skip_schema();
         }
         // These two are functions as well as words of a join.
         let name = if self.symbol_at(1, "(") && (self.is_word("left") || self.is_word("right")) {
@@ -1871,6 +1994,7 @@ mod tests {
             "alter table t add constraint c foreign key (a) references u",
             "create table t (a integer generated always as identity primary key)",
             "truncate table t",
+            "select a = any (array[1, b]) or a <> all (array[1]) or a < any (array[1, 2, 3]) or a >= all (array[4, 5])",
             "insert into t default values",
             "insert into t values (1, default), (default, 2)",
             "update t set a = default, b = 1 where c",

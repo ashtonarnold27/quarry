@@ -427,11 +427,8 @@ impl Session {
             field(b'M', error.message());
             if let Some(hint) = error.hint_text() {
                 field(b'H', hint);
-            } else if sql.contains("pg_catalog") || sql.contains("information_schema") {
-                field(
-                    b'H',
-                    "quarry_tables, quarry_columns and quarry_indexes describe the database",
-                );
+            } else if sql.contains("pg_catalog") {
+                field(b'H', "only the most common tables of PostgreSQL's catalog are there");
             }
             if let Some(before) = error.span().and_then(|span| sql.get(..span.start)) {
                 // Counted in characters, from 1.

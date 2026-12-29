@@ -68,6 +68,9 @@ fn next_token(rest: &str, first: char) -> Scanned<'_> {
     if first == '\'' || first == '"' {
         return quoted(rest, first);
     }
+    if matches!(first, 'e' | 'E') && rest[1..].starts_with('\'') {
+        return escaped(rest);
+    }
     if first.is_alphabetic() || first == '_' {
         let len = run(rest, |c| c.is_alphanumeric() || c == '_');
         return Ok((TokenKind::Word, rest[..len].into(), len));
@@ -111,6 +114,46 @@ fn quoted(rest: &str, quote: char) -> Scanned<'_> {
     }
     let what = if quote == '"' { "name" } else { "text" };
     Err((format!("this {what} has no closing quote"), 1))
+}
+
+/// `E'a\nb'`, in which a backslash has a meaning.
+fn escaped(rest: &str) -> Scanned<'_> {
+    let mut text = String::new();
+    let mut chars = rest.char_indices().skip(2).peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\'' if chars.next_if(|(_, next)| *next == '\'').is_some() => text.push('\''),
+            '\'' => return Ok((TokenKind::Text, text.into(), at + 1)),
+            '\\' => match chars.next() {
+                Some((_, 'n')) => text.push('\n'),
+                Some((_, 't')) => text.push('\t'),
+                Some((_, 'r')) => text.push('\r'),
+                Some((_, 'b')) => text.push('\x08'),
+                Some((_, 'f')) => text.push('\x0c'),
+                Some((_, c @ ('x' | 'u'))) => {
+                    let most = if c == 'x' { 2 } else { 4 };
+                    let mut code = 0;
+                    for _ in 0..most {
+                        let Some((_, digit)) = chars.next_if(|(_, c)| c.is_ascii_hexdigit()) else {
+                            break;
+                        };
+                        code = code * 16 + digit.to_digit(16).unwrap_or(0);
+                    }
+                    let Some(c) = char::from_u32(code).filter(|c| *c != '\0') else {
+                        return Err((
+                            "this character does not exist".into(),
+                            chars.peek().map_or(at, |c| c.0),
+                        ));
+                    };
+                    text.push(c);
+                }
+                Some((_, c)) => text.push(c),
+                None => break,
+            },
+            c => text.push(c),
+        }
+    }
+    Err(("this text has no closing quote".into(), 2))
 }
 
 fn number(rest: &str) -> Scanned<'_> {

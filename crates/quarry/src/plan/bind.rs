@@ -110,6 +110,9 @@ pub struct RowNames<'a> {
     pub new: bool,
 }
 
+/// The columns of a made up table, and its rows.
+pub type Tables = (&'static [(&'static str, Type)], Vec<Vec<Value>>);
+
 pub struct Binder<'a> {
     pub catalog: &'a Catalog,
     params: &'a [Value],
@@ -1086,7 +1089,7 @@ impl<'a> Binder<'a> {
             let outputs = rename(bound.outputs, &view.columns, alias)?;
             return Ok(self.name_columns(BoundQuery { plan: bound.plan, outputs }, &alias.name));
         }
-        if let Some(bound) = self.system_table(&name.name) {
+        if let Some(bound) = self.system_table(&name.name)? {
             return Ok(bound);
         }
         let table = self.catalog.table(name)?.clone();
@@ -1223,7 +1226,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Tables about the database itself, made up on the spot.
-    fn system_table(&mut self, name: &str) -> Option<BoundQuery> {
+    fn system_table(&mut self, name: &str) -> Result<Option<BoundQuery>> {
         use Type::{Boolean, Integer, Text};
         let int = |n: usize| Value::Integer(n as i64);
         let tables = self.catalog.tables.values();
@@ -1316,7 +1319,13 @@ impl<'a> Binder<'a> {
                     })
                     .collect(),
             ),
-            _ => return None,
+            _ => {
+                let views = if postgres::wants_views(name) { self.view_columns() } else { vec![] };
+                match postgres::table(name, self.catalog, &views) {
+                    Some(table) => table,
+                    None => return Ok(None),
+                }
+            }
         };
         let outputs: Vec<_> = names
             .iter()
@@ -1324,7 +1333,22 @@ impl<'a> Binder<'a> {
             .collect();
         let columns = outputs.iter().map(|(_, id)| *id).collect();
         let rows = rows.into_iter().map(|r| r.into_iter().map(Scalar::Const).collect()).collect();
-        Some(BoundQuery { plan: Logical::Values { columns, rows }, outputs })
+        Ok(Some(BoundQuery { plan: Logical::Values { columns, rows }, outputs }))
+    }
+
+    /// The columns of each view that still works.
+    fn view_columns(&self) -> Vec<(String, postgres::ViewColumns)> {
+        let mut found = Vec::new();
+        for name in self.catalog.views.keys().filter(|name| !self.views.contains(name)) {
+            let mut binder = Binder::new(self.catalog, &[]);
+            binder.views.clone_from(&self.views);
+            let ident = Ident::new(name.as_str());
+            if let Ok(bound) = binder.named(&ident, &ident) {
+                let typed = |(name, id): (Arc<str>, ColId)| (name, binder.columns.get(id).ty);
+                found.push((name.clone(), bound.outputs.into_iter().map(typed).collect()));
+            }
+        }
+        found
     }
 
     // Changes to tables.
@@ -1656,13 +1680,13 @@ impl<'a> Binder<'a> {
 
     fn same_type(&self, left: Scalar, right: Scalar) -> Result<(Scalar, Scalar)> {
         let (l, r) = (left.ty(&self.columns), right.ty(&self.columns));
-        // A quoted text can stand for a date: day > '2024-01-01'.
-        if let Some(ty) = l.filter(|ty| is_moment(*ty))
+        // A quoted text can stand for a date or a number: day > '2024-01-01'.
+        if let Some(ty) = l.filter(|ty| *ty != Type::Text)
             && matches!(right, Scalar::Const(Value::Text(_)))
         {
             return Ok((left, coerce(right, ty, &self.columns)?));
         }
-        if let Some(ty) = r.filter(|ty| is_moment(*ty))
+        if let Some(ty) = r.filter(|ty| *ty != Type::Text)
             && matches!(left, Scalar::Const(Value::Text(_)))
         {
             return Ok((coerce(left, ty, &self.columns)?, right));
@@ -1994,6 +2018,9 @@ impl<'a> Binder<'a> {
         if window_named(name).is_some() {
             let error = err!(Name, "{name}() needs an OVER clause");
             return Err(error.hint(format!("for example {name}() OVER (ORDER BY …)")));
+        }
+        if let Some(meaning) = postgres::call(call) {
+            return self.expr(&meaning?, scope, calls);
         }
         let Some(signature) = func::find(name) else {
             let aggregates = ["count", "sum", "avg", "min", "max", "string_agg"];
@@ -2673,6 +2700,12 @@ pub fn coerce(expr: Scalar, to: Type, columns: &Columns) -> Result<Scalar> {
             };
             let value = cast(&Value::Text(text.clone()), to).map_err(|error| error.hint(hint))?;
             Ok(Scalar::Const(value))
+        }
+        (_, Scalar::Const(value @ Value::Text(text)))
+            if matches!(to, Type::Integer | Type::Real | Type::Decimal | Type::Boolean) =>
+        {
+            let wrong = |_| err!(Type, "'{text}' cannot stand for a value of type {to}");
+            Ok(Scalar::Const(cast(value, to).map_err(wrong)?))
         }
         (_, Scalar::Const(Value::Text(text))) if to == Type::Date => match date::parse(text) {
             Some(day) => Ok(Scalar::Const(Value::Date(day))),

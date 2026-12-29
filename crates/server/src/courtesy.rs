@@ -37,21 +37,28 @@ pub fn courtesy(sql: &str) -> Option<Courtesy> {
     }
 }
 
-/// Recognizes questions to the catalog of PostgreSQL by a phrase in them.
+/// Changes questions to the catalog of PostgreSQL that need arrays or partitions,
+/// which are not there. The others find [tables](quarry) that look the same.
 fn catalog(sql: &str) -> Option<String> {
-    let list = sql.contains("pg_catalog.pg_class c") && sql.contains(r#"n.nspname as "Schema""#);
-    if list && sql.contains("c.relkind IN ('r','p',") {
-        // \dt and \d in psql
-        let kinds = if sql.contains("'v'") { "'table', 'view'" } else { "'table'" };
-        return Some(format!(
-            r#"SELECT 'public' AS "Schema", name AS "Name", kind AS "Type", 'quarry' AS "Owner"
-               FROM quarry_tables WHERE kind IN ({kinds}) ORDER BY name"#
-        ));
+    // Parts of \d in psql about things that a database here never has.
+    let foreign = [
+        "FROM pg_catalog.pg_policy",
+        "FROM pg_catalog.pg_statistic_ext",
+        "FROM pg_catalog.pg_publication",
+    ];
+    if foreign.iter().any(|table| sql.contains(table)) {
+        return Some("SELECT NULL AS nothing WHERE FALSE".into());
     }
-    if let Some((_, rest)) = sql.split_once("pg_catalog.pg_class.relname IN (") {
-        // SQLAlchemy, before it creates tables
-        let (names, _) = rest.split_once(')')?;
-        return Some(format!("SELECT name AS relname FROM quarry_tables WHERE name IN ({names})"));
+    if let Some((before, rest)) = sql.split_once("CASE WHEN t.tgparentid != 0 THEN")
+        && let Some((_, after)) = rest.split_once("END AS parent")
+    {
+        return Some(format!("{before} NULL AS parent {after}"));
+    }
+    if let Some((before, rest)) =
+        sql.split_once("pg_catalog.array_to_string(c.reloptions || array(")
+        && let Some((_, after)) = rest.split_once("), ', ')")
+    {
+        return Some(format!("{before} NULL {after}"));
     }
     if sql.contains("to_regtype(") {
         // psycopg looks for types from extensions, and there are none.

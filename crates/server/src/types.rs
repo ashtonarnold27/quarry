@@ -31,7 +31,7 @@ pub fn oid(ty: Option<Type>) -> (i32, i16) {
 /// The type behind a number, or none if the client leaves the choice to us.
 pub fn type_of(oid: i32) -> Result<Option<Type>> {
     Ok(Some(match oid {
-        20 | 21 | 23 => Type::Integer,
+        20 | 21 | 23 | 26 => Type::Integer,
         700 | 701 => Type::Real,
         1700 => Type::Decimal,
         16 => Type::Boolean,

@@ -75,7 +75,7 @@ INSERT INTO orders (id, item, price) VALUES (8, 'tea', 3.500001);
 ----
 error: Constraint failed: orders.item, price must be unique, and 'tea', 3.50 exist
 
-INSERT INTO orders (id, item, price) VALUES (8, 'tea', '3.5');
+INSERT INTO orders (id, item, price) VALUES (8, 'tea', 'cheap');
 ----
 error: Type error: column price has type NUMERIC, but the value is TEXT
 

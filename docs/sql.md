@@ -22,6 +22,7 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 - `UNION [ALL]`, `INTERSECT`, `EXCEPT`, `VALUES`, `generate_series`
 - `ORDER BY … NULLS FIRST`, `LIMIT`, `OFFSET`, `FETCH FIRST n ROWS ONLY`
 - `= ANY (SELECT …)`, `> ALL (SELECT …)` and the like
+- `= ANY (ARRAY[1, 2])` and `<> ALL (ARRAY[1, 2])`, as a way to write `IN`. There are no arrays as values
 - `CASE`, `CAST` and `::`, `LIKE`, `BETWEEN`, `IS DISTINCT FROM`
 - `~`, `~*`, `!~` and `!~*` for [regular expressions](decisions/0011-regular-expressions.md), and `regexp_replace`, `regexp_substr`, `regexp_count`, `regexp_instr` and `regexp_like`, with the syntax and the choices of PostgreSQL. `\1` inside a pattern and looking ahead or behind are not there.
 - `EXPLAIN` and `EXPLAIN ANALYZE`
@@ -54,7 +55,7 @@ Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORD
 - `ANALYZE` collects statistics for the planner
 - `VACUUM` gives unused space back to the disk
 
-The tables `quarry_tables`, `quarry_columns` and `quarry_indexes` describe the database.
+The tables `quarry_tables`, `quarry_columns`, `quarry_indexes` and `quarry_triggers` describe the database. So do `information_schema.tables`, `columns`, `table_constraints` and `key_column_usage`, and the tables of `pg_catalog` that `psql` reads.
 
 ## CSV files
 
@@ -64,7 +65,7 @@ The tables `quarry_tables`, `quarry_columns` and `quarry_indexes` describe the d
 
 ## Through the PostgreSQL protocol
 
-`quarry serve FILE` lets PostgreSQL clients use a database. `BEGIN` and `START TRANSACTION` accept isolation levels and `READ ONLY`, which change nothing: every transaction is serializable. `SET` is accepted and ignored. `COPY`, cursors made with `DECLARE`, and the tables of `pg_catalog` are not there.
+`quarry serve FILE` lets PostgreSQL clients use a database. `BEGIN` and `START TRANSACTION` accept isolation levels and `READ ONLY`, which change nothing: every transaction is serializable. `SET` is accepted and ignored. `\d` in `psql` lists and describes tables, views and indexes, and SQLAlchemy and pandas can create tables, fill them and read them. `COPY`, arrays and cursors made with `DECLARE` are not there.
 
 ## Not there
 
