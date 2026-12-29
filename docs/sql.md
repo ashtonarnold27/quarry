@@ -4,7 +4,9 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 
 ## Types
 
-`INTEGER` (64 bits), `REAL`, `TEXT`, `BOOLEAN` and `DATE`. Adding a number to a date moves it by that many days.
+`INTEGER` (64 bits), `REAL`, `NUMERIC`, `TEXT`, `BOOLEAN` and `DATE`. Adding a number to a date moves it by that many days.
+
+`NUMERIC` is for money: its arithmetic is exact, so `0.1 + 0.2 = 0.3`. A number that is written with a point is one, as in PostgreSQL, while `1e-1` is a `REAL`. `NUMERIC(8, 2)` rounds what is stored to two decimal places and refuses more than eight digits. A number has up to 28 digits. A product or quotient that needs more loses digits after the point, and a whole part that does not fit is an error.
 
 ## Queries
 
@@ -58,4 +60,4 @@ The tables `quarry_tables`, `quarry_columns` and `quarry_indexes` describe the d
 
 ## Not there
 
-Triggers, exact decimal numbers, and times of day. A database file belongs to one process at a time.
+Triggers and times of day. A database file belongs to one process at a time.

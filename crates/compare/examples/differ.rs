@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let theirs = sqlite();
     for statement in Generator::new(args[0].parse()?).setup() {
         connection.execute(&statement)?;
-        theirs.execute_batch(&statement)?;
+        theirs.execute_batch(&compare::in_sqlite(&statement))?;
     }
     let sql = &args[1];
     for option in &args[2..] {

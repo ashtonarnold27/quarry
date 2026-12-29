@@ -110,8 +110,9 @@ impl Generator {
     pub fn setup(&mut self) -> Vec<String> {
         let mut statements = Vec::new();
         for table in TABLES {
+            let real = self.pick(&["REAL", "NUMERIC"]);
             statements.push(format!(
-                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER, r REAL, s TEXT, d DATE)"
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER, r {real}, s TEXT, d DATE)"
             ));
             let count = self.pick(&[0, 3, 10, 25, 40, 60]);
             if count > 0 {

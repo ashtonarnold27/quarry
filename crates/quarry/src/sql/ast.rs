@@ -465,6 +465,8 @@ pub struct CreateTable {
 pub struct ColumnDef {
     pub name: Ident,
     pub ty: Type,
+    /// The digits and decimal places of a `NUMERIC(10, 2)`.
+    pub size: Option<(i64, i64)>,
     pub primary_key: bool,
     pub not_null: bool,
     pub unique: bool,

@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use super::scalar::{Scalar, Subquery, SubqueryKind};
 use super::*;
-use crate::catalog::{Catalog, suggest};
+use crate::catalog::{Catalog, Column, suggest};
 use crate::date;
 use crate::error::{Error, ErrorKind, Span, fail};
+use crate::exec::eval::cast;
 use crate::exec::func::{self, Arg, FUNCTIONS, Function};
 use crate::sql::ast::{
     BinaryOp, Cte, Delete, Expr, ExprKind, Grouping, Ident, JoinKind, JoinOn, Query, Select,
@@ -1217,9 +1218,9 @@ impl<'a> Binder<'a> {
             }
             targets.push(column);
             let scalar = self.expr(expr, &scope, &mut Calls::none("SET"))?;
-            let ty = table.columns[column].ty;
-            let scalar = self.assign(scalar, ty, &name.name, expr.span)?;
-            exprs.push((self.columns.add(&*name.name, Some(ty)), scalar));
+            let column = &table.columns[column];
+            let scalar = self.assign(scalar, column, expr.span)?;
+            exprs.push((self.columns.add(&*name.name, Some(column.ty)), scalar));
         }
         let named = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
         let outputs = named.collect();
@@ -1241,13 +1242,15 @@ impl<'a> Binder<'a> {
         }
         // Convert literals inside VALUES, so that a wrong one is found early
         // and a text can stand for a date.
+        let mut fitted = false;
         let (plan, outputs) = match plan {
             Logical::Values { mut rows, columns } => {
+                fitted = true;
                 for row in &mut rows {
                     for (scalar, &column) in row.iter_mut().zip(targets) {
                         let column = &table.columns[column];
                         let expr = std::mem::take(scalar);
-                        *scalar = self.assign(expr, column.ty, &column.name, Span::default())?;
+                        *scalar = self.assign(expr, column, Span::default())?;
                     }
                 }
                 for (id, &column) in columns.iter().zip(targets) {
@@ -1260,8 +1263,10 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::new();
         for ((_, id), &column) in outputs.iter().zip(targets) {
             let column = &table.columns[column];
-            let expr =
-                self.assign(Scalar::Column(*id), column.ty, &column.name, Span::default())?;
+            let mut expr = Scalar::Column(*id);
+            if !fitted {
+                expr = self.assign(expr, column, Span::default())?;
+            }
             exprs.push((self.columns.add(column.name.clone(), Some(column.ty)), expr));
         }
         let outputs = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
@@ -1270,18 +1275,32 @@ impl<'a> Binder<'a> {
     }
 
     /// Fits a value to the column that it will be stored in.
-    fn assign(&mut self, expr: Scalar, ty: Type, name: &str, span: Span) -> Result<Scalar> {
+    fn assign(&mut self, mut expr: Scalar, column: &Column, span: Span) -> Result<Scalar> {
+        let Column { name, ty, .. } = column;
         let found = expr.ty(&self.columns);
-        coerce(expr, ty, &self.columns).map_err(|error| {
+        if (found, *ty) == (Some(Type::Real), Type::Decimal) {
+            expr = Scalar::Cast(Box::new(expr), *ty);
+        }
+        let expr = coerce(expr, *ty, &self.columns).map_err(|error| {
             let found = found.map_or("NULL", Type::name);
             let hint = error.hint_text().map(String::from);
             let error =
                 err!(Type, "column {name} has type {ty}, but the value is {found}").at(span);
             match hint {
                 Some(hint) => error.hint(hint),
-                None if found == "REAL" => error.hint("round it with CAST(… AS INTEGER)"),
+                None if found == "REAL" || found == "NUMERIC" => {
+                    error.hint("round it with CAST(… AS INTEGER)")
+                }
                 None => error,
             }
+        })?;
+        Ok(match column.size {
+            // Rounds to the decimal places of the column.
+            Some((digits, scale)) if !matches!(expr, Scalar::Const(Value::Null)) => {
+                let limits = [digits, scale].map(|n| Scalar::Const(Value::Integer(n)));
+                Scalar::Call(Function::Numeric, std::iter::once(expr).chain(limits).collect())
+            }
+            _ => expr,
         })
     }
 
@@ -1291,7 +1310,7 @@ impl<'a> Binder<'a> {
         &mut self,
         table: &Arc<Table>,
         extra: Option<&str>,
-        exprs: &[(&Expr, Option<Type>)],
+        exprs: &[(&Expr, Goal)],
         place: &'static str,
     ) -> Result<Vec<Scalar>> {
         let mut sources = Vec::new();
@@ -1307,14 +1326,15 @@ impl<'a> Binder<'a> {
             scope.hidden = extra.columns.iter().map(|(_, id)| *id).collect();
         }
         let mut bound = Vec::new();
-        for (expr, ty) in exprs {
+        for (expr, goal) in exprs {
             let mut scalar = self.expr(expr, &scope, &mut Calls::none(place))?;
             if scalar.has_subquery() {
                 return Err(err!(Unsupported, "{place} cannot contain a subquery").at(expr.span));
             }
-            if let Some(ty) = ty {
-                scalar = self.coerce_at(scalar, *ty, expr.span)?;
-            }
+            scalar = match goal {
+                Goal::Condition => self.coerce_at(scalar, Type::Boolean, expr.span)?,
+                Goal::Store(column) => self.assign(scalar, column, expr.span)?,
+            };
             scalar.substitute(&|id| ids.iter().position(|i| *i == id).map(Scalar::Slot));
             bound.push(scalar);
         }
@@ -1443,8 +1463,8 @@ impl<'a> Binder<'a> {
             ExprKind::Unary { op: UnaryOp::Negate, expr } => {
                 let scalar = self.boxed(expr, scope, calls)?;
                 match scalar.ty(&self.columns) {
-                    None | Some(Type::Integer | Type::Real) => Scalar::Negate(scalar),
-                    Some(ty) => fail!(Type, "{ty} has no negative"),
+                    Some(ty) if !ty.is_numeric() => fail!(Type, "{ty} has no negative"),
+                    _ => Scalar::Negate(scalar),
                 }
             }
             ExprKind::Binary { op: op @ (BinaryOp::And | BinaryOp::Or), left, right } => {
@@ -1563,7 +1583,7 @@ impl<'a> Binder<'a> {
     }
 
     fn arithmetic(&self, op: BinaryOp, left: Scalar, right: Scalar) -> Result<Scalar> {
-        use Type::{Date, Integer, Real};
+        use Type::{Date, Decimal, Integer, Real};
         let (l, r) = (left.ty(&self.columns), right.ty(&self.columns));
         Ok(match (l, r) {
             (Some(Date), Some(Integer) | None) | (Some(Integer) | None, Some(Date))
@@ -1574,7 +1594,7 @@ impl<'a> Binder<'a> {
             (Some(Date), Some(Integer | Date) | None) if op == BinaryOp::Subtract => {
                 Scalar::binary(op, left, right)
             }
-            (Some(Integer | Real) | None, Some(Integer | Real) | None) => {
+            (Some(Integer | Real | Decimal) | None, Some(Integer | Real | Decimal) | None) => {
                 let (left, right) = self.same_type(left, right)?;
                 Scalar::binary(op, left, right)
             }
@@ -1700,8 +1720,10 @@ impl<'a> Binder<'a> {
                     shared.filter(|ty| !ty.is_numeric() || arg.ty(&self.columns).is_none())
                 }
                 Arg::Any => shared,
-                Arg::Number => match arg.ty(&self.columns) {
-                    None | Some(Type::Integer | Type::Real) => None,
+                Arg::Number | Arg::Fraction => match arg.ty(&self.columns) {
+                    None => None,
+                    Some(Type::Integer) if wanted(i) == Arg::Fraction => Some(Type::Real),
+                    Some(ty) if ty.is_numeric() => None,
                     Some(ty) => {
                         let span = call.args[i].span;
                         return Err(err!(Type, "{name}() needs a number, not {ty}").at(span));
@@ -1740,8 +1762,9 @@ impl<'a> Binder<'a> {
             AggregateFunction::Sum | AggregateFunction::Avg | AggregateFunction::Spread { .. } => {
                 match ty {
                     None | Some(Type::Real) => {}
-                    Some(Type::Integer) if function == AggregateFunction::Sum => {}
-                    Some(Type::Integer) => {
+                    Some(Type::Integer | Type::Decimal) if function == AggregateFunction::Sum => {}
+                    Some(Type::Decimal) if function == AggregateFunction::Avg => {}
+                    Some(Type::Integer | Type::Decimal) => {
                         arg = arg.map(|a| Scalar::Cast(Box::new(a), Type::Real));
                     }
                     Some(ty) => fail!(Type, "{name}() needs numbers, not {ty}"),
@@ -1828,7 +1851,8 @@ impl<'a> Binder<'a> {
                 {
                     fail!(Type, "{name}() needs numbers, not {ty}");
                 }
-                if takes_reals {
+                let is_exact = ty == Some(Type::Decimal) && function == AggregateFunction::Avg;
+                if takes_reals && !is_exact {
                     args =
                         args.into_iter().map(|a| Scalar::Cast(Box::new(a), Type::Real)).collect();
                 }
@@ -1956,6 +1980,9 @@ fn aggregate_type(
 ) -> Option<Type> {
     match function {
         AggregateFunction::CountRows | AggregateFunction::Count => Some(Type::Integer),
+        AggregateFunction::Avg if arg.and_then(|a| a.ty(columns)) == Some(Type::Decimal) => {
+            Some(Type::Decimal)
+        }
         AggregateFunction::Avg | AggregateFunction::Spread { .. } => Some(Type::Real),
         AggregateFunction::StringAgg => Some(Type::Text),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr => Some(Type::Boolean),
@@ -2102,6 +2129,10 @@ fn ordinal(expr: &Expr, count: usize, clause: &str) -> Result<Option<usize>> {
 fn default_name(expr: &Expr) -> Arc<str> {
     match &expr.kind {
         ExprKind::Column { name, .. } => name.name.as_str().into(),
+        // This is what x::NUMERIC(10, 2) stands for.
+        ExprKind::Call(call) if call.name.name == "numeric" && call.args.len() == 3 => {
+            default_name(&call.args[0])
+        }
         ExprKind::Call(call) => call.name.name.as_str().into(),
         ExprKind::Case { .. } => "case".into(),
         ExprKind::Cast { expr, .. } => default_name(expr),
@@ -2263,10 +2294,21 @@ fn unify(a: Option<Type>, b: Option<Type>) -> Result<Option<Type>> {
     match (a, b) {
         (None, ty) | (ty, None) => Ok(ty),
         (Some(a), Some(b)) if a == b => Ok(Some(a)),
+        (Some(Type::Integer), Some(Type::Decimal)) | (Some(Type::Decimal), Some(Type::Integer)) => {
+            Ok(Some(Type::Decimal))
+        }
         (Some(a), Some(b)) if a.is_numeric() && b.is_numeric() => Ok(Some(Type::Real)),
         (Some(a), Some(b)) => Err(err!(Type, "{a} and {b} do not go together")
             .hint("convert one of them with CAST(… AS …)")),
     }
+}
+
+/// What an expression over a row is for.
+pub enum Goal<'a> {
+    /// It says yes or no.
+    Condition,
+    /// Its value goes into this column.
+    Store(&'a Column),
 }
 
 /// Converts an expression to a type, if that needs no guessing.
@@ -2277,12 +2319,16 @@ pub fn coerce(expr: Scalar, to: Type, columns: &Columns) -> Result<Scalar> {
             Ok(expr)
         }
         (Some(from), _) if from == to => Ok(expr),
-        (Some(Type::Integer), Scalar::Const(Value::Integer(i))) if to == Type::Real => {
-            Ok(Scalar::Const(Value::Real(*i as f64)))
+        (Some(Type::Integer | Type::Decimal), Scalar::Const(value)) if to == Type::Real => {
+            Ok(Scalar::Const(cast(value, to)?))
         }
-        (Some(Type::Integer), _) if to == Type::Real => {
-            Ok(Scalar::Cast(Box::new(expr), Type::Real))
+        (Some(Type::Integer | Type::Decimal), _) if to == Type::Real => {
+            Ok(Scalar::Cast(Box::new(expr), to))
         }
+        (Some(Type::Integer), Scalar::Const(value)) if to == Type::Decimal => {
+            Ok(Scalar::Const(cast(value, to)?))
+        }
+        (Some(Type::Integer), _) if to == Type::Decimal => Ok(Scalar::Cast(Box::new(expr), to)),
         (_, Scalar::Const(Value::Text(text))) if to == Type::Date => match date::parse(text) {
             Some(day) => Ok(Scalar::Const(Value::Date(day))),
             None => {

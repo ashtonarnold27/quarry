@@ -13,7 +13,7 @@ use crate::exec::RunOptions;
 use crate::exec::build::{Execution, Measured};
 use crate::exec::eval::Env;
 use crate::explain::Report;
-use crate::plan::bind::{Binder, BoundQuery};
+use crate::plan::bind::{Binder, BoundQuery, Goal};
 use crate::plan::physical::{PlannerOptions, QueryPlan, plan};
 use crate::plan::stats::TableStats;
 use crate::plan::{ColId, Logical, Scalar};
@@ -754,6 +754,7 @@ impl Runner<'_> {
             name: Ident { name: field.name.clone(), span: name.span },
             // Nothing but NULL has no type.
             ty: field.ty.unwrap_or(Type::Text),
+            size: None,
             primary_key: false,
             not_null: false,
             unique: false,
@@ -1024,10 +1025,10 @@ pub(crate) fn bind_conflict(
     for (name, expr) in &conflict.set {
         let column = table.column(name)?;
         targets.push(column);
-        exprs.push((expr, Some(table.columns[column].ty)));
+        exprs.push((expr, Goal::Store(&table.columns[column])));
     }
     if let Some(filter) = &conflict.filter {
-        exprs.push((filter, Some(Type::Boolean)));
+        exprs.push((filter, Goal::Condition));
     }
     let mut bound = binder.row_exprs(table, Some("excluded"), &exprs, "ON CONFLICT")?;
     let filter = if conflict.filter.is_some() { bound.pop() } else { None };

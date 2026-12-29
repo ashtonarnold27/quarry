@@ -9,6 +9,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use crate::decimal::Decimal;
 use crate::error::{Error, Result, err};
 use crate::value::{Type, Value};
 
@@ -64,6 +65,9 @@ const TEXT: u8 = 3;
 const FALSE: u8 = 4;
 const TRUE: u8 = 5;
 const DATE: u8 = 6;
+const DECIMAL: u8 = 7;
+/// Added to the scale of a decimal number whose mantissa takes 12 bytes.
+const LONG_MANTISSA: u8 = 32;
 /// Texts up to this length keep their length in the tag.
 const SHORT_TEXT: u8 = 16;
 
@@ -80,6 +84,20 @@ pub fn encode_record(out: &mut Vec<u8>, values: &[Value]) {
             Value::Real(r) => {
                 out.push(REAL);
                 out.extend_from_slice(&r.to_le_bytes());
+            }
+            Value::Decimal(d) => {
+                out.push(DECIMAL);
+                let scale = d.scale() as u8;
+                match i64::try_from(d.mantissa()) {
+                    Ok(mantissa) => {
+                        out.push(scale);
+                        put_varint(out, zigzag(mantissa));
+                    }
+                    Err(_) => {
+                        out.push(LONG_MANTISSA + scale);
+                        out.extend_from_slice(&d.mantissa().to_le_bytes()[..12]);
+                    }
+                }
             }
             Value::Text(text) => {
                 if text.len() < usize::from(u8::MAX - SHORT_TEXT) {
@@ -116,6 +134,7 @@ pub enum Raw<'a> {
     Null,
     Integer(i64),
     Real(f64),
+    Decimal(Decimal),
     Text(&'a [u8]),
     Boolean(bool),
     Date(i32),
@@ -127,6 +146,7 @@ impl<'a> Raw<'a> {
             Value::Null => Self::Null,
             Value::Integer(i) => Self::Integer(*i),
             Value::Real(r) => Self::Real(*r),
+            Value::Decimal(d) => Self::Decimal(*d),
             Value::Text(text) => Self::Text(text.as_bytes()),
             Value::Boolean(b) => Self::Boolean(*b),
             Value::Date(d) => Self::Date(*d),
@@ -138,6 +158,7 @@ impl<'a> Raw<'a> {
             Self::Null => Value::Null,
             Self::Integer(i) => Value::Integer(i),
             Self::Real(r) => Value::Real(r),
+            Self::Decimal(d) => Value::Decimal(d),
             Self::Text(raw) => Value::Text(utf8(raw)?),
             Self::Boolean(b) => Value::Boolean(b),
             Self::Date(d) => Value::Date(d),
@@ -152,6 +173,7 @@ impl<'a> Raw<'a> {
             (Self::Integer(a), Raw::Integer(b)) => Some(a.cmp(&b)),
             (Self::Date(a), Raw::Date(b)) => Some(a.cmp(&b)),
             (Self::Real(a), Raw::Real(b)) => a.partial_cmp(&b),
+            (Self::Decimal(a), Raw::Decimal(b)) => Some(a.cmp(&b)),
             // The bytes of UTF-8 sort as the characters do.
             (Self::Text(a), Raw::Text(b)) => Some(<[u8]>::cmp(a, b)),
             _ => self.value().ok()?.compare(&other.value().ok()?),
@@ -168,6 +190,18 @@ fn read_raw<'a>(bytes: &'a [u8], at: &mut usize) -> Result<Raw<'a>> {
         REAL => {
             let raw = take(bytes, at, 8)?;
             Raw::Real(f64::from_le_bytes(raw.try_into().expect("eight bytes")))
+        }
+        DECIMAL => {
+            let head = take(bytes, at, 1)?[0];
+            let mantissa = if head < LONG_MANTISSA {
+                unzigzag(read_varint(bytes, at)?).into()
+            } else {
+                let mut wide = [0; 16];
+                wide[4..].copy_from_slice(take(bytes, at, 12)?);
+                i128::from_le_bytes(wide) >> 32
+            };
+            let number = Decimal::exact(mantissa, (head % LONG_MANTISSA).into());
+            Raw::Decimal(number.ok_or_else(|| err!(Corrupt, "a number is too long"))?)
         }
         FALSE => Raw::Boolean(false),
         TRUE => Raw::Boolean(true),
@@ -193,7 +227,10 @@ fn skip_raw(bytes: &[u8], at: &mut usize) -> Result<()> {
     *at += 1;
     match tag {
         SHORT_TEXT.. => *at += usize::from(tag - SHORT_TEXT),
-        INTEGER | DATE => {
+        DECIMAL if *bytes.get(*at).ok_or_else(cut_short)? >= LONG_MANTISSA => *at += 13,
+        INTEGER | DATE | DECIMAL => {
+            // The scale of a decimal number is one byte.
+            *at += usize::from(tag == DECIMAL);
             while *bytes.get(*at).ok_or_else(cut_short)? >= 0x80 {
                 *at += 1;
             }
@@ -291,6 +328,7 @@ pub fn encode_key(out: &mut Vec<u8>, value: &Value) {
             let flipped = if bits >> 63 == 1 { !bits } else { bits ^ (1 << 63) };
             out.extend_from_slice(&flipped.to_be_bytes());
         }
+        Value::Decimal(d) => out.extend_from_slice(&d.sort_key()),
         Value::Text(text) => {
             // A text ends with 00 00, and a 00 inside it becomes 00 FF, so "a"
             // sorts before "ab" whatever follows it in the key.
@@ -340,6 +378,12 @@ pub fn decode_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Resul
             let bits = if bits >> 63 == 1 { bits ^ (1 << 63) } else { !bits };
             Value::Real(f64::from_bits(bits))
         }
+        Type::Decimal => {
+            let mut key: [u8; 24] = take(bytes, at, 24)?.try_into().expect("24 bytes");
+            key.iter_mut().for_each(|byte| *byte ^= flip);
+            let number = Decimal::from_sort_key(key);
+            Value::Decimal(number.ok_or_else(|| err!(Corrupt, "a number is too long"))?)
+        }
         Type::Boolean => Value::Boolean(take(bytes, at, 1)?[0] ^ flip == 1),
         Type::Date => {
             let raw = u32::from_be_bytes(take(bytes, at, 4)?.try_into().expect("four bytes"));
@@ -367,6 +411,7 @@ pub fn skip_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Result<
     }
     let len = match ty {
         Type::Integer | Type::Real => 8,
+        Type::Decimal => 24,
         Type::Date => 4,
         Type::Boolean => 1,
         Type::Text => {
@@ -411,6 +456,12 @@ mod tests {
                 .prop_filter("no NaN", |r| !r.is_nan())
                 .prop_map(|r| Value::Real(r + 0.0))
                 .boxed(),
+            Type::Decimal => (any::<i128>(), 0..=28u32, 0..=28u32)
+                .prop_map(|(n, digits, scale)| {
+                    let mantissa = n % 10i128.pow(digits).max(1);
+                    Value::Decimal(Decimal::exact(mantissa, scale).unwrap())
+                })
+                .boxed(),
             Type::Text => proptest::collection::vec(
                 prop_oneof![Just('\0'), Just('a'), Just('b'), any::<char>()],
                 0..12,
@@ -427,6 +478,7 @@ mod tests {
         prop_oneof![
             Just(Type::Integer),
             Just(Type::Real),
+            Just(Type::Decimal),
             Just(Type::Text),
             Just(Type::Boolean),
             Just(Type::Date)

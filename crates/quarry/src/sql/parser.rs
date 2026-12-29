@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use super::lexer::{Token, TokenKind, tokenize};
 use crate::date;
+use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::{Error, Result, Span, err};
 use crate::value::{Type, Value};
 
@@ -575,6 +576,7 @@ impl<'a> Parser<'a> {
         let mut column = ColumnDef {
             name,
             ty,
+            size: self.size(ty)?,
             primary_key: false,
             not_null: false,
             unique: false,
@@ -628,6 +630,41 @@ impl<'a> Parser<'a> {
         Ok(column)
     }
 
+    fn count(&mut self, what: &str) -> Result<i64> {
+        let count = self.peek().text.parse().map_err(|_| self.unexpected(what))?;
+        self.advance();
+        Ok(count)
+    }
+
+    /// The digits and decimal places after `NUMERIC`, if there are any.
+    fn size(&mut self, ty: Type) -> Result<Option<(i64, i64)>> {
+        let start = self.peek().span;
+        if ty != Type::Decimal || !self.take_symbol("(") {
+            return Ok(None);
+        }
+        let digits = self.count("the number of digits")?;
+        let scale =
+            if self.take_symbol(",") { self.count("the number of decimal places")? } else { 0 };
+        self.expect_symbol(")")?;
+        let most = i64::from(MAX_DIGITS);
+        if !(1..=most).contains(&digits) || scale > digits {
+            let error = err!(Syntax, "NUMERIC takes up to {most} digits, then the decimal places");
+            return Err(error.at(start.to(self.last)));
+        }
+        Ok(Some((digits, scale)))
+    }
+
+    /// What a cast to the type that follows makes of an expression.
+    fn cast(&mut self, expr: Expr) -> Result<ExprKind> {
+        let ty = self.data_type()?;
+        let span = expr.span;
+        let kind = ExprKind::Cast { expr: Box::new(expr), ty };
+        let Some((digits, scale)) = self.size(ty)? else { return Ok(kind) };
+        let limits = [digits, scale].map(|n| ExprKind::Literal(Value::Integer(n)));
+        let args = std::iter::once(kind).chain(limits).map(|kind| Expr { kind, span });
+        Ok(ExprKind::Call(Box::new(Call::new(Ident::new("numeric"), args.collect()))))
+    }
+
     /// The type of a cast.
     fn data_type(&mut self) -> Result<Type> {
         let ty = self.type_name()?;
@@ -644,8 +681,7 @@ impl<'a> Parser<'a> {
         if ty != Type::Text || !self.take_symbol("(") {
             return Ok(None);
         }
-        let limit = self.peek().text.parse().map_err(|_| self.unexpected("a length"))?;
-        self.advance();
+        let limit = self.count("a length")?;
         self.expect_symbol(")")?;
         Ok(Some(limit))
     }
@@ -661,11 +697,7 @@ impl<'a> Parser<'a> {
             "text" | "varchar" | "char" | "string" => Type::Text,
             "boolean" | "bool" => Type::Boolean,
             "date" => Type::Date,
-            "numeric" | "decimal" => {
-                return Err(err!(Unsupported, "there are no exact decimal numbers")
-                    .at(token.span)
-                    .hint("use REAL, or INTEGER with the amount in cents"));
-            }
+            "numeric" | "decimal" => Type::Decimal,
             "timestamp" | "datetime" | "time" => {
                 return Err(err!(Unsupported, "there is no type for a time of day")
                     .at(token.span)
@@ -674,7 +706,7 @@ impl<'a> Parser<'a> {
             _ => {
                 return Err(self
                     .unexpected("a type")
-                    .hint("the types are INTEGER, REAL, TEXT, BOOLEAN and DATE"));
+                    .hint("the types are INTEGER, REAL, NUMERIC, TEXT, BOOLEAN and DATE"));
             }
         };
         self.advance();
@@ -1229,8 +1261,7 @@ impl<'a> Parser<'a> {
         let kind = self.primary_kind()?;
         let mut expr = Expr { kind, span: start.to(self.last) };
         while self.take_symbol("::") {
-            let ty = self.data_type()?;
-            let kind = ExprKind::Cast { expr: Box::new(expr), ty };
+            let kind = self.cast(expr)?;
             expr = Expr { kind, span: start.to(self.last) };
         }
         Ok(expr)
@@ -1294,6 +1325,13 @@ impl<'a> Parser<'a> {
             })?;
             return Ok(ExprKind::Literal(Value::Date(day)));
         }
+        if self.is_word("numeric") && self.peek_at(1).kind == TokenKind::Text {
+            self.advance();
+            let text = self.advance();
+            let number = Decimal::parse(&text.text)
+                .ok_or_else(|| err!(Syntax, "'{}' is not a number", text.text).at(text.span))?;
+            return Ok(ExprKind::Literal(Value::Decimal(number)));
+        }
         if self.take_word("exists") {
             self.expect_symbol("(")?;
             let query = Box::new(self.query()?);
@@ -1305,11 +1343,11 @@ impl<'a> Parser<'a> {
         }
         if self.take_word("cast") {
             self.expect_symbol("(")?;
-            let expr = Box::new(self.expr()?);
+            let expr = self.expr()?;
             self.expect_word("as")?;
-            let ty = self.data_type()?;
+            let kind = self.cast(expr)?;
             self.expect_symbol(")")?;
-            return Ok(ExprKind::Cast { expr, ty });
+            return Ok(kind);
         }
         // These two are functions as well as words of a join.
         let name = if self.symbol_at(1, "(") && (self.is_word("left") || self.is_word("right")) {
@@ -1488,11 +1526,13 @@ fn number(token: &Token, sign: &str) -> Result<Value> {
     } else {
         format!("{sign}{}", token.text).into()
     };
-    let value = if token.kind == TokenKind::Integer {
-        text.parse().ok().map(Value::Integer)
-    } else {
-        text.parse().ok().filter(|r: &f64| r.is_finite()).map(|r| Value::Real(r + 0.0))
-    };
+    // As in PostgreSQL, a number with a point is exact. One with an exponent is
+    // a real here, and so is one that is too long.
+    let whole = || text.parse().ok().map(Value::Integer);
+    let exact = || Decimal::parse(&text).map(Value::Decimal);
+    let real = || text.parse().ok().filter(|r: &f64| r.is_finite()).map(|r| Value::Real(r + 0.0));
+    let value = if text.contains(['e', 'E']) { real() } else { whole().or_else(exact) };
+    let value = value.or_else(|| real().filter(|_| token.kind != TokenKind::Integer));
     value.ok_or_else(|| err!(Syntax, "{text} is too big").at(token.span))
 }
 
@@ -1571,6 +1611,7 @@ mod tests {
             "select (a = b) = c, a between 1 and 2 + 3, (a between 1 and 2) is null, a not in (1, 2)",
             "select x is distinct from y, x is not true, x::text like 'a%', cast(x as real) not ilike y",
             "select case when a then b else c end, case x when 1 then 2 end, exists (select 1)",
+            "select numeric '12', numeric '1.50', 99999999999999999999, x::numeric(10, 2) from t",
             "select count(*), count(distinct x) filter (where y > 1), sum(x) over (partition by a, b order by c desc nulls last rows between 1 preceding and unbounded following)",
             "select extract(year from d), rank() over (), max(x) over (rows unbounded preceding)",
             "with recursive t (n) as (values (1) union all select n + 1 from t where n < 5) select * from t",
@@ -1628,9 +1669,9 @@ mod tests {
         );
         assert!(error("selct 1").ends_with("Hint: did you mean SELECT?"));
         assert!(error("select a from order").contains("write \"order\" to use it as a name"));
-        assert!(error("create table t (a decimal(10, 2))").contains("cents"));
+        assert!(error("create table t (a decimal(40, 2))").contains("up to 28 digits"));
         assert!(error("select 1 +").contains("expected an expression, found the end"));
-        assert!(error("select 9223372036854775808").contains("too big"));
+        assert!(error("select 99999999999999999999999999999").contains("too big"));
     }
 
     #[test]

@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use super::func::{Function, MAX_TEXT};
+use super::func::{Function, MAX_TEXT, too_long};
 use crate::date;
+use crate::decimal::Decimal;
 use crate::error::{Result, err, fail};
 use crate::plan::Scalar;
 use crate::sql::ast::BinaryOp;
@@ -95,6 +96,7 @@ impl Scalar {
             Self::Negate(expr) => match &*expr.peek(row, env)? {
                 Value::Integer(i) => Ok(Value::Integer(i.checked_neg().ok_or_else(overflow)?)),
                 Value::Real(r) => Ok(Value::Real(0.0 - r)),
+                Value::Decimal(d) => Ok(Value::Decimal(d.negate())),
                 _ => Ok(Value::Null),
             },
             Self::IsNull(expr) => Ok(Value::Boolean(expr.peek(row, env)?.is_null())),
@@ -226,6 +228,19 @@ fn arithmetic(op: BinaryOp, left: &Value, right: &Value) -> Result<Value> {
             }
             Ok(Value::Real(result + 0.0))
         }
+        (Value::Decimal(a), Value::Decimal(b)) => {
+            if b.is_zero() && matches!(op, Divide | Modulo) {
+                return Err(zero());
+            }
+            let result = match op {
+                Add => a.plus(*b),
+                Subtract => a.minus(*b),
+                Multiply => a.times(*b),
+                Divide => a.over(*b),
+                _ => a.remainder(*b),
+            };
+            result.map(Value::Decimal).ok_or_else(too_long)
+        }
         (Value::Date(a), Value::Integer(b)) if op == Add => day(i64::from(*a).checked_add(*b)),
         (Value::Integer(a), Value::Date(b)) if op == Add => day(i64::from(*b).checked_add(*a)),
         (Value::Date(a), Value::Integer(b)) => day(i64::from(*a).checked_sub(*b)),
@@ -246,6 +261,15 @@ pub fn cast(value: &Value, to: Type) -> Result<Value> {
                 return Err(overflow());
             }
             Value::Integer(rounded as i64)
+        }
+        (Value::Decimal(d), Type::Integer) => Value::Integer(d.to_integer().ok_or_else(overflow)?),
+        (Value::Decimal(d), Type::Real) => Value::Real(d.to_real()),
+        (Value::Integer(i), Type::Decimal) => Value::Decimal((*i).into()),
+        (Value::Real(r), Type::Decimal) => {
+            Value::Decimal(Decimal::from_real(*r).ok_or_else(too_long)?)
+        }
+        (Value::Text(text), Type::Decimal) => {
+            Value::Decimal(Decimal::parse(text).ok_or_else(wrong)?)
         }
         (Value::Boolean(b), Type::Integer) => Value::Integer(i64::from(*b)),
         (Value::Integer(i), Type::Boolean) => Value::Boolean(*i != 0),
@@ -283,7 +307,8 @@ pub fn can_cast(from: Type, to: Type) -> bool {
     from == to
         || from == Text
         || to == Text
-        || matches!((from, to), (Integer, Real | Boolean) | (Real | Boolean, Integer))
+        || from.is_numeric() && to.is_numeric()
+        || matches!((from, to), (Integer, Boolean) | (Boolean, Integer))
 }
 
 /// Matches a pattern where `%` is any text and `_` any character. A backslash

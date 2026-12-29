@@ -12,7 +12,7 @@ use crate::codec::{key_rowid, rowid_key};
 use crate::error::{Result, err, fail};
 use crate::exec::eval::{Env, NoEnv};
 use crate::plan::Scalar;
-use crate::plan::bind::Binder;
+use crate::plan::bind::{Binder, Goal};
 use crate::sql::ast::OnDelete;
 use crate::storage::txn::Txn;
 use crate::util::{FastMap, FastSet};
@@ -438,8 +438,7 @@ impl<'a> Changes<'a> {
 }
 
 pub fn bind_checks(catalog: &Catalog, table: &Arc<Table>) -> Result<Vec<Check>> {
-    let exprs: Vec<_> =
-        table.checks.iter().map(|e| (e, Some(crate::value::Type::Boolean))).collect();
+    let exprs: Vec<_> = table.checks.iter().map(|e| (e, Goal::Condition)).collect();
     let bound = Binder::new(catalog, &[]).row_exprs(table, None, &exprs, "CHECK")?;
     Ok(bound.into_iter().zip(table.checks.iter().map(|c| c.to_string())).collect())
 }

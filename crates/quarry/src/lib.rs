@@ -19,6 +19,7 @@ mod change;
 pub mod codec;
 pub mod date;
 pub mod db;
+pub mod decimal;
 mod describe;
 pub mod error;
 pub mod exec;

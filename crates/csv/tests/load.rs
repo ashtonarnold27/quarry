@@ -30,8 +30,8 @@ fn types_and_names_are_found() {
         .query("SELECT full_name, height, \"order\", notes, notes IS NULL FROM people ORDER BY id")
         .unwrap();
     let show = |row: &[Value]| row.iter().map(Value::to_sql).collect::<Vec<_>>().join(" ");
-    assert_eq!(show(&rows[0]), "'Hopper, Grace' 2.0 NULL '' FALSE");
-    assert_eq!(show(&rows[1]), "'Ada' 1.65 1 NULL TRUE");
+    assert_eq!(show(&rows[0]), "'Hopper, Grace' 2.0e0 NULL '' FALSE");
+    assert_eq!(show(&rows[1]), "'Ada' 1.65e0 1 NULL TRUE");
 }
 
 #[test]

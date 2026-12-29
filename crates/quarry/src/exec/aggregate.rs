@@ -1,9 +1,11 @@
 //! `GROUP BY` and aggregate functions.
 
 use super::access::passes;
+use super::func::too_long;
 use super::keys::{KeyTable, eval_into, sort_bytes};
 use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
+use crate::decimal::{self, Decimal};
 use crate::error::{Result, err};
 use crate::plan::{Aggregate, AggregateFunction, Scalar};
 use crate::util::FastSet;
@@ -17,6 +19,13 @@ pub enum Accumulator {
     Integers(i128, bool),
     Reals(RealSum, i64),
     Average(RealSum, i64),
+    /// The sum or the mean of decimal numbers. The sum is none once it has too
+    /// many digits.
+    Decimals {
+        sum: Option<decimal::Sum>,
+        count: i64,
+        mean: bool,
+    },
     /// Welford's method: the number of values, their mean, and the sum of their
     /// squared distances from it.
     Spread {
@@ -62,7 +71,7 @@ impl Accumulator {
         use std::cmp::Ordering::{Greater, Less};
         match function {
             AggregateFunction::CountRows | AggregateFunction::Count => Self::Count(0),
-            // Turns into Reals at the first real.
+            // Turns into Reals or Decimals at the first such number.
             AggregateFunction::Sum => Self::Integers(0, false),
             AggregateFunction::Avg => Self::Average(RealSum::default(), 0),
             AggregateFunction::Min => Self::Best(Value::Null, Less),
@@ -76,6 +85,12 @@ impl Accumulator {
         }
     }
 
+    fn decimals(first: Decimal, mean: bool) -> Self {
+        let mut sum = decimal::Sum::default();
+        let sum = sum.add(first).map(|()| sum);
+        Self::Decimals { sum, count: 1, mean }
+    }
+
     /// Adds a value that is not `NULL`.
     pub fn add(&mut self, value: &Value) {
         match self {
@@ -87,12 +102,23 @@ impl Accumulator {
                     sum.add(*r);
                     *self = Self::Reals(sum, 1);
                 }
+                Value::Decimal(d) => *self = Self::decimals(*d, false),
                 _ => {}
             },
             Self::Reals(sum, count) | Self::Average(sum, count) => {
                 if let Value::Real(r) = value {
                     sum.add(*r);
                     *count += 1;
+                } else if let Value::Decimal(d) = value {
+                    *self = Self::decimals(*d, true);
+                }
+            }
+            Self::Decimals { sum, count, .. } => {
+                if let (Value::Decimal(d), Some(total)) = (value, &mut *sum) {
+                    *count += 1;
+                    if total.add(*d).is_none() {
+                        *sum = None;
+                    }
                 }
             }
             Self::Spread { count, mean, squares, .. } => {
@@ -136,6 +162,13 @@ impl Accumulator {
             Self::Reals(sum, _) => Value::Real(sum.total()?),
             Self::Average(_, 0) => Value::Null,
             Self::Average(sum, count) => Value::Real(sum.total()? / *count as f64),
+            Self::Decimals { sum, count, mean } => {
+                let mut result = sum.and_then(decimal::Sum::total);
+                if *mean {
+                    result = result.and_then(|total| total.over((*count).into()));
+                }
+                Value::Decimal(result.ok_or_else(too_long)?)
+            }
             Self::Spread { count, squares, root, sample, .. } => {
                 let freedom = count - f64::from(u8::from(*sample));
                 if freedom <= 0.0 {

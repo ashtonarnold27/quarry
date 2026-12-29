@@ -74,6 +74,7 @@ fn position(low: &Value, high: &Value, value: &Value) -> f64 {
     let number = |v: &Value| match v {
         Value::Integer(i) => Some(*i as f64),
         Value::Real(r) => Some(*r),
+        Value::Decimal(d) => Some(d.to_real()),
         Value::Date(d) => Some(f64::from(*d)),
         _ => None,
     };

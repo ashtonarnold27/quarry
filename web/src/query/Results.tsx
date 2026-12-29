@@ -124,5 +124,5 @@ async function saveCsv(result: Result) {
 }
 
 function isNumber(type: string | null | undefined): boolean {
-  return type === 'INTEGER' || type === 'REAL';
+  return type === 'INTEGER' || type === 'REAL' || type === 'NUMERIC';
 }

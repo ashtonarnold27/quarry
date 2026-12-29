@@ -14,6 +14,7 @@ use crate::codec::{
 };
 use crate::error::{Error, Result, err, fail};
 use crate::exec::eval::NoEnv;
+use crate::exec::func::fit;
 use crate::plan::Scalar;
 use crate::plan::stats::TableStats;
 use crate::sql::ast::*;
@@ -27,6 +28,8 @@ use crate::value::{Type, Value};
 pub struct Column {
     pub name: Arc<str>,
     pub ty: Type,
+    /// The digits and decimal places of a `NUMERIC(10, 2)`.
+    pub size: Option<(i64, i64)>,
     pub not_null: bool,
     pub default: Value,
 }
@@ -156,12 +159,18 @@ impl Table {
                 return Err(err!(Name, "there are two columns named {name}").at(name.span));
             }
             let default = match &column.default {
-                Some(expr) => crate::plan::constant(expr, column.ty)?,
+                Some(expr) => match (crate::plan::constant(expr, column.ty)?, column.size) {
+                    (Value::Decimal(number), Some(size)) => {
+                        fit(number, size).map_err(|e| e.at(expr.span))?
+                    }
+                    (value, _) => value,
+                },
                 None => Value::Null,
             };
             table.columns.push(Column {
                 name: column.name.name.as_str().into(),
                 ty: column.ty,
+                size: column.size,
                 not_null: column.not_null,
                 default,
             });
@@ -373,7 +382,8 @@ impl Table {
         }
         let nothing = vec![Value::Null; self.columns.len()];
         let is_strict = expr.eval(&nothing, &NoEnv).is_ok_and(|value| value.is_null());
-        let column = Column { name: name.into(), ty, not_null: false, default: Value::Null };
+        let column =
+            Column { name: name.into(), ty, size: None, not_null: false, default: Value::Null };
         self.computed.push(Computed { column, source: source.clone(), expr, is_strict });
         Ok(COMPUTED + self.computed.len() - 1)
     }
@@ -387,7 +397,15 @@ impl Index {
 
     /// Takes the value of the column at `place` from a key.
     pub fn decode(&self, table: &Table, key: &[u8], at: &mut usize, place: usize) -> Result<Value> {
-        decode_part(key, at, table.at(self.columns[place]).ty, self.falls[place])
+        let column = table.at(self.columns[place]);
+        let value = decode_part(key, at, column.ty, self.falls[place])?;
+        Ok(match (value, column.size) {
+            // A key has no zeros at the end.
+            (Value::Decimal(number), Some((_, scale))) => {
+                Value::Decimal(number.round(scale).unwrap_or(number))
+            }
+            (value, _) => value,
+        })
     }
 
     /// Passes over that value.

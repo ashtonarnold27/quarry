@@ -27,6 +27,7 @@ Mistakes that this found, all of them in queries that looked too odd to write a 
 - Tables that fell into three or more groups with nothing to link them crashed the planner. It showed up only after about ten thousand seeds.
 - An outer column that a subquery selected kept its identity, so later rules confused the two.
 - `NOT (a, b) IN (SELECT …)` forgot that the answer can be `NULL`. This came up in the first run after rows of values were added, which is what the tests are for.
+- `ROLLUP (x, y)` over a subquery that selects one column as both `x` and `y` could not tell the two apart. The new seeds of a CI run found it.
 
 ## SQLite's own tests
 

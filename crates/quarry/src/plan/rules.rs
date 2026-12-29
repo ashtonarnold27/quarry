@@ -167,7 +167,7 @@ impl Logical {
 fn simplify(mut plan: Logical, columns: &Columns) -> Logical {
     plan.visit_all_exprs_mut(&mut |expr| {
         simplify_expr(expr);
-        expr.visit_mut(&mut |part| whole_reals(part, columns));
+        expr.visit_mut(&mut |part| whole_numbers(part, columns));
     });
     simplify_filters(plan)
 }
@@ -433,7 +433,7 @@ fn simplify_part(expr: &mut Scalar) {
 /// One condition in the form that all conditions of a query get.
 pub fn normal(mut condition: Scalar, columns: &Columns) -> Vec<Scalar> {
     simplify_expr(&mut condition);
-    condition.visit_mut(&mut |part| whole_reals(part, columns));
+    condition.visit_mut(&mut |part| whole_numbers(part, columns));
     simplify_conditions(vec![condition])
         .unwrap_or_else(|| vec![Scalar::Const(Value::Boolean(false))])
 }
@@ -441,7 +441,7 @@ pub fn normal(mut condition: Scalar, columns: &Columns) -> Vec<Scalar> {
 /// An expression in the form that those of a query get.
 pub fn normal_expr(mut expr: Scalar, columns: &Columns) -> Scalar {
     simplify_expr(&mut expr);
-    expr.visit_mut(&mut |part| whole_reals(part, columns));
+    expr.visit_mut(&mut |part| whole_numbers(part, columns));
     expr
 }
 
@@ -455,21 +455,24 @@ fn fold(expr: &Scalar) -> Option<Scalar> {
     expr.eval(&[], &NoEnv).ok().map(Scalar::Const)
 }
 
-/// An integer column compared with 5.0 had to become a real first, which hides
+/// An integer column compared with 5.0 had to become a decimal number first, which hides
 /// it from indexes. Compare it with 5 instead.
-fn whole_reals(expr: &mut Scalar, columns: &Columns) {
+fn whole_numbers(expr: &mut Scalar, columns: &Columns) {
     /// Up to here every whole real is one integer exactly.
     const EXACT: f64 = 9_007_199_254_740_992.0;
     let Scalar::Binary { op, left, right } = expr else { return };
     if op.is_comparison()
-        && let (Scalar::Cast(inner, Type::Real), Scalar::Const(Value::Real(r))) =
+        && let (Scalar::Cast(inner, Type::Real | Type::Decimal), Scalar::Const(value)) =
             (&mut **left, &**right)
         && let Scalar::Column(id) = **inner
         && columns.get(id).ty == Some(Type::Integer)
-        && r.fract() == 0.0
-        && r.abs() < EXACT
+        && let Some(whole) = match value {
+            Value::Real(r) => (r.fract() == 0.0 && r.abs() < EXACT).then_some(*r as i64),
+            Value::Decimal(d) if d.trunc() == *d => d.to_integer(),
+            _ => None,
+        }
     {
-        let whole = Scalar::Const(Value::Integer(*r as i64));
+        let whole = Scalar::Const(Value::Integer(whole));
         *expr = Scalar::binary(*op, Scalar::Column(id), whole);
     }
 }

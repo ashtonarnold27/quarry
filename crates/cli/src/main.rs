@@ -251,7 +251,7 @@ fn show(outcome: &Outcome) {
             line(&mut widths.iter().map(|w| "─".repeat(*w)));
             for row in &cells {
                 line(&mut row.iter().zip(&widths).zip(fields).map(|((cell, w), field)| {
-                    if matches!(field.ty, Some(Type::Integer | Type::Real)) {
+                    if matches!(field.ty, Some(Type::Integer | Type::Real | Type::Decimal)) {
                         format!("{cell:>w$}")
                     } else {
                         format!("{cell:<w$}")

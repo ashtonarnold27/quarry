@@ -295,7 +295,7 @@ impl Scalar {
                     | BinaryOp::Modulo
             ),
             Self::Negate(_) | Self::Subquery(_) => true,
-            Self::Cast(_, ty) => !matches!(ty, Type::Text | Type::Real),
+            Self::Cast(_, ty) => !matches!(ty, Type::Text | Type::Real | Type::Decimal),
             Self::Call(function, _) => function.can_fail(),
             _ => false,
         })
@@ -356,6 +356,7 @@ impl Scalar {
         const TIGHT: u8 = 9;
         const OPERAND: u8 = 5;
         let (own, text) = match self {
+            Self::Const(value @ (Value::Real(_) | Value::Decimal(_))) => (TIGHT, value.to_string()),
             Self::Const(value) => (TIGHT, value.to_sql()),
             Self::Param(index, _) => (TIGHT, format!("${}", index + 1)),
             Self::Column(id) => (TIGHT, columns.label(*id)),

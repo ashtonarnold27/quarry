@@ -372,6 +372,9 @@ impl Display for References {
 impl Display for ColumnDef {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         write!(f, "{} {}", self.name, self.ty)?;
+        if let Some((digits, scale)) = self.size {
+            write!(f, "({digits}, {scale})")?;
+        }
         for (on, words) in [
             (self.primary_key, " PRIMARY KEY"),
             (self.not_null, " NOT NULL"),

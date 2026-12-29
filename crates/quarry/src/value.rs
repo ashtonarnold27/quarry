@@ -6,11 +6,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::date;
+use crate::decimal::Decimal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Integer,
     Real,
+    Decimal,
     Text,
     Boolean,
     Date,
@@ -21,6 +23,7 @@ impl Type {
         match self {
             Self::Integer => "INTEGER",
             Self::Real => "REAL",
+            Self::Decimal => "NUMERIC",
             Self::Text => "TEXT",
             Self::Boolean => "BOOLEAN",
             Self::Date => "DATE",
@@ -28,7 +31,7 @@ impl Type {
     }
 
     pub fn is_numeric(self) -> bool {
-        matches!(self, Self::Integer | Self::Real)
+        matches!(self, Self::Integer | Self::Real | Self::Decimal)
     }
 }
 
@@ -45,6 +48,7 @@ pub enum Value {
     Null,
     Integer(i64),
     Real(f64),
+    Decimal(Decimal),
     Text(Arc<str>),
     Boolean(bool),
     /// Days since 1970-01-01.
@@ -72,6 +76,7 @@ impl Value {
             Self::Null => return None,
             Self::Integer(_) => Type::Integer,
             Self::Real(_) => Type::Real,
+            Self::Decimal(_) => Type::Decimal,
             Self::Text(_) => Type::Text,
             Self::Boolean(_) => Type::Boolean,
             Self::Date(_) => Type::Date,
@@ -87,7 +92,7 @@ impl Value {
         match self {
             Self::Null => 0,
             Self::Boolean(_) => 1,
-            Self::Integer(_) | Self::Real(_) => 2,
+            Self::Integer(_) | Self::Real(_) | Self::Decimal(_) => 2,
             Self::Date(_) => 3,
             Self::Text(_) => 4,
         }
@@ -100,6 +105,15 @@ impl Value {
             Self::Date(_) => format!("DATE '{self}'"),
             Self::Null => "NULL".into(),
             Self::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            // Without a point it would read back as an integer.
+            Self::Decimal(d) if d.scale() == 0 && d.to_integer().is_some() => {
+                format!("NUMERIC '{d}'")
+            }
+            // Without an exponent it would read back as a decimal number.
+            Self::Real(r) => {
+                let text = self.to_string();
+                if text.contains('e') || r.is_infinite() { text } else { text + "e0" }
+            }
             _ => self.to_string(),
         }
     }
@@ -113,6 +127,11 @@ impl Ord for Value {
             (Self::Real(a), Self::Real(b)) => compare_reals(*a, *b),
             (Self::Integer(a), Self::Real(b)) => compare_reals(*a as f64, *b),
             (Self::Real(a), Self::Integer(b)) => compare_reals(*a, *b as f64),
+            (Self::Decimal(a), Self::Decimal(b)) => a.cmp(b),
+            (Self::Integer(a), Self::Decimal(b)) => Decimal::from(*a).cmp(b),
+            (Self::Decimal(a), Self::Integer(b)) => a.cmp(&Decimal::from(*b)),
+            (Self::Real(a), Self::Decimal(b)) => compare_reals(*a, b.to_real()),
+            (Self::Decimal(a), Self::Real(b)) => compare_reals(a.to_real(), *b),
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
             (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
             (Self::Date(a), Self::Date(b)) => a.cmp(b),
@@ -145,9 +164,10 @@ impl Hash for Value {
         state.write_u8(self.rank());
         match self {
             Self::Null => {}
-            // An integer equals a real of the same size, so they hash alike.
+            // Numbers of different types can be equal, so they hash alike.
             Self::Integer(i) => state.write_u64((*i as f64 + 0.0).to_bits()),
             Self::Real(r) => state.write_u64((r + 0.0).to_bits()),
+            Self::Decimal(d) => state.write_u64((d.to_real() + 0.0).to_bits()),
             Self::Text(text) => state.write(text.as_bytes()),
             Self::Boolean(b) => state.write_u8(u8::from(*b)),
             Self::Date(d) => state.write_i32(*d),
@@ -162,6 +182,7 @@ impl fmt::Display for Value {
             Self::Integer(i) => write!(f, "{i}"),
             // Always with a point or an exponent, so that 1.0 stays a real.
             Self::Real(r) => write!(f, "{r:?}"),
+            Self::Decimal(d) => write!(f, "{d}"),
             Self::Text(text) => f.write_str(text),
             Self::Boolean(b) => write!(f, "{b}"),
             Self::Date(d) => f.write_str(&date::format(*d)),

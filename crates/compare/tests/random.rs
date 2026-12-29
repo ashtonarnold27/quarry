@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use compare::generate::{Generator, TABLES};
 use compare::{
-    compare, plain, quarry_rows, show, sqlite, sqlite_rows, sqlite_rows_soon, with_params,
+    compare, in_sqlite, plain, quarry_rows, show, sqlite, sqlite_rows, sqlite_rows_soon,
+    with_params,
 };
 use quarry::plan::physical::PlannerOptions;
 use quarry::util::Rng;
@@ -105,7 +106,8 @@ fn queries_agree_with_sqlite_under_every_planner() {
         connection.max_steps = 300_000;
         let mut theirs = sqlite();
         for statement in generator.setup() {
-            theirs.execute_batch(&statement).map_err(|e| format!("{statement}: {e}"))?;
+            let same = in_sqlite(&statement);
+            theirs.execute_batch(&same).map_err(|e| format!("{statement}: {e}"))?;
             connection.execute(&statement).map_err(|e| format!("{statement}: {e}"))?;
         }
         for _ in 0..25 {
@@ -164,7 +166,8 @@ fn changes_agree_with_sqlite() {
         let mut connection = database.connect();
         let theirs = sqlite();
         for statement in generator.setup() {
-            theirs.execute_batch(&statement).map_err(|e| format!("{statement}: {e}"))?;
+            let same = in_sqlite(&statement);
+            theirs.execute_batch(&same).map_err(|e| format!("{statement}: {e}"))?;
             connection.execute(&statement).map_err(|e| format!("{statement}: {e}"))?;
         }
         for _ in 0..40 {

@@ -125,7 +125,7 @@ Ann
 SELECT 2 ^ 3 ^ 2, -2 ^ 2, 2 * 3 ^ 2, mod(7, 3), trunc(-2.7);
 ----
 power | power | 2 * power(3, 2) | 7 % 3 | trunc
-64.0 | 4.0 | 18.0 | 1 | -2.0
+64.0 | 4.0 | 18.0 | 1 | -2
 
 SELECT position('b' IN 'abc'), substring('abcdef' FROM 2 FOR 3), trim(BOTH 'x' FROM 'xxaxbx'), trim(LEADING FROM '  a '), rtrim('abcc', 'bc'), trim('x' FROM 'xa');
 ----

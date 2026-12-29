@@ -935,7 +935,10 @@ impl<'a> Planner<'a> {
         let table = relation.table;
         let covering = index.is_some_and(|index| {
             relation.columns.iter().all(|(ordinal, _)| {
-                index.columns.contains(ordinal) || table.rowid_column == Some(*ordinal)
+                // A key does not say how many zeros a number ends with.
+                let column = table.at(*ordinal);
+                let whole = column.ty != Type::Decimal || column.size.is_some();
+                index.columns.contains(ordinal) && whole || table.rowid_column == Some(*ordinal)
             })
         });
         // The order of an index is only worth something if someone wants it.

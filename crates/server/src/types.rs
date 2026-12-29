@@ -1,13 +1,16 @@
-//! The five types of Quarry, as PostgreSQL numbers and writes them.
+//! The types of Quarry, as PostgreSQL numbers and writes them.
 
 use std::io::Write;
 
-use quarry::{Error, ErrorKind, Result, Type, Value, date};
+use quarry::{Error, ErrorKind, Result, Type, Value, date, decimal::Decimal};
 
 use crate::wire::Out;
 
 /// PostgreSQL counts days from 2000-01-01.
 const EPOCH: i32 = 10_957;
+
+/// The sign of a negative decimal number.
+const MINUS: i16 = 0x4000;
 
 pub const TEXT_FORMAT: i16 = 0;
 
@@ -16,6 +19,7 @@ pub fn oid(ty: Option<Type>) -> (i32, i16) {
     match ty {
         Some(Type::Integer) => (20, 8),
         Some(Type::Real) => (701, 8),
+        Some(Type::Decimal) => (1700, -1),
         Some(Type::Boolean) => (16, 1),
         Some(Type::Date) => (1082, 4),
         Some(Type::Text) | None => (25, -1),
@@ -26,7 +30,8 @@ pub fn oid(ty: Option<Type>) -> (i32, i16) {
 pub fn type_of(oid: i32) -> Result<Option<Type>> {
     Ok(Some(match oid {
         20 | 21 | 23 => Type::Integer,
-        700 | 701 | 1700 => Type::Real,
+        700 | 701 => Type::Real,
+        1700 => Type::Decimal,
         16 => Type::Boolean,
         1082 => Type::Date,
         18 | 19 | 25 | 1042 | 1043 => Type::Text,
@@ -61,9 +66,8 @@ pub fn read(bytes: &[u8], format: i16, sent: i32, wanted: Option<Type>) -> Resul
         (Type::Real, [a, b, c, d]) if sent == 700 => {
             Value::Real(f64::from(f32::from_be_bytes([*a, *b, *c, *d])))
         }
-        (Type::Real, _) if sent != 1700 => {
-            Value::Real(f64::from_be_bytes(bytes.try_into().map_err(|_| wrong())?))
-        }
+        (Type::Real, _) => Value::Real(f64::from_be_bytes(bytes.try_into().map_err(|_| wrong())?)),
+        (Type::Decimal, _) => Value::Decimal(read_decimal(bytes).ok_or_else(wrong)?),
         (Type::Boolean, [b]) => Value::Boolean(*b != 0),
         (Type::Date, [a, b, c, d]) => {
             let days = i32::from_be_bytes([*a, *b, *c, *d]);
@@ -90,6 +94,7 @@ fn parse(text: &str, ty: Type) -> Result<Value> {
         Type::Text => Some(Value::text(text)),
         Type::Integer => word.parse().ok().map(Value::Integer),
         Type::Real => word.parse().ok().filter(|r: &f64| r.is_finite()).map(Value::Real),
+        Type::Decimal => Decimal::parse(word).map(Value::Decimal),
         Type::Date => date::parse(word).map(Value::Date),
         Type::Boolean => match &*word.to_lowercase() {
             "t" | "true" | "y" | "yes" | "on" | "1" => Some(Value::Boolean(true)),
@@ -128,11 +133,46 @@ pub fn write(out: &mut Out, value: &Value, ty: Option<Type>, format: i16) {
             Value::Null => {}
             Value::Integer(i) => out.extend(i.to_be_bytes()),
             Value::Real(r) => out.extend(r.to_be_bytes()),
+            Value::Decimal(d) => write_decimal(out, *d),
             Value::Text(text) => out.extend(text.as_bytes()),
             Value::Boolean(b) => out.push(u8::from(*b)),
             Value::Date(d) => out.extend((d - EPOCH).to_be_bytes()),
         }
     });
+}
+
+/// PostgreSQL sends a decimal number as digits in base 10,000, without zeros at
+/// either end, and the place of the first.
+fn write_decimal(out: &mut Vec<u8>, number: Decimal) {
+    let places = number.scale().div_ceil(4);
+    let mut rest = number.mantissa().unsigned_abs() * 10u128.pow(places * 4 - number.scale());
+    let mut digits = Vec::new();
+    while rest > 0 {
+        digits.push((rest % 10_000) as i16);
+        rest /= 10_000;
+    }
+    let weight = if digits.is_empty() { 0 } else { digits.len() as i16 - places as i16 - 1 };
+    let zeros = digits.iter().take_while(|digit| **digit == 0).count();
+    let sign = if number.signum() < 0 { MINUS } else { 0 };
+    let head = [(digits.len() - zeros) as i16, weight, sign, number.scale() as i16];
+    head.iter().chain(digits[zeros..].iter().rev()).for_each(|n| out.extend(n.to_be_bytes()));
+}
+
+fn read_decimal(bytes: &[u8]) -> Option<Decimal> {
+    let mut numbers = bytes.chunks(2).map(|two| two.try_into().map(i16::from_be_bytes).ok());
+    let mut next = || numbers.next().flatten();
+    let (count, weight, sign, scale) = (next()?, next()?, next()?, next()?);
+    if ![0, MINUS].contains(&sign) {
+        return None;
+    }
+    let mut number = Decimal::ZERO;
+    for place in 0..count {
+        let digit = next().filter(|digit| (0..10_000).contains(digit))?;
+        let power = 4 * (i32::from(weight) - i32::from(place));
+        number = number.plus(Decimal::parse(&format!("{digit}e{power}"))?)?;
+    }
+    let number = number.round(scale.into())?;
+    Some(if sign == MINUS { number.negate() } else { number })
 }
 
 /// PostgreSQL leaves out a zero after the point, and has powers for numbers
@@ -158,6 +198,10 @@ mod tests {
             Value::Real(1e300),
             Value::Real(-2.5e-9),
             Value::Real(3.0),
+            Value::Decimal(Decimal::parse("12345.60").unwrap()),
+            Value::Decimal(Decimal::parse("-0.000123").unwrap()),
+            Value::Decimal(Decimal::parse("9999999999999999999999999999").unwrap()),
+            Value::Decimal(Decimal::ZERO),
             Value::text("ä 'x'"),
             Value::Boolean(true),
             Value::Date(0),

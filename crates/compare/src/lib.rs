@@ -15,6 +15,12 @@ pub fn sqlite() -> Sqlite {
     sqlite
 }
 
+/// SQLite would make whole numbers of some decimal numbers, which divide
+/// differently.
+pub fn in_sqlite(statement: &str) -> String {
+    statement.replace("r NUMERIC", "r REAL")
+}
+
 /// As [`sqlite_rows`], but gives up if the query takes too long.
 pub fn sqlite_rows_soon(
     sqlite: &mut Sqlite,
@@ -57,10 +63,12 @@ pub fn prepared_rows(statement: &mut rusqlite::Statement) -> rusqlite::Result<Ve
     Ok(found)
 }
 
-/// SQLite has no dates and no booleans, so they become text and numbers.
+/// SQLite has no dates, no booleans and no exact decimal numbers, so they become
+/// text and other numbers.
 pub fn plain(rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
     let one = |value| match value {
         Value::Boolean(b) => Value::Integer(b.into()),
+        Value::Decimal(d) => Value::Real(d.to_real()),
         Value::Date(_) => Value::text(value.to_string()),
         other => other,
     };

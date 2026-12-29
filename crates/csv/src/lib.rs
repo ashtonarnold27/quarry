@@ -6,6 +6,7 @@ mod write;
 
 use std::collections::HashSet;
 
+use quarry::decimal::Decimal;
 use quarry::sql::ast::Ident;
 use quarry::{Connection, Error, ErrorKind, Outcome, Result, Row, Type, Value, date};
 
@@ -41,6 +42,7 @@ fn value(text: &str, ty: Type) -> Option<Value> {
             let is_exact = !is_whole || digits.parse().is_ok_and(|n: u64| n <= EXACT);
             (real.is_finite() && is_exact).then_some(Value::Real(real))
         }
+        Type::Decimal if is_number => Decimal::parse(text).map(Value::Decimal),
         Type::Boolean if text.eq_ignore_ascii_case("true") => Some(Value::Boolean(true)),
         Type::Boolean if text.eq_ignore_ascii_case("false") => Some(Value::Boolean(false)),
         Type::Date => date::parse(text).map(Value::Date),

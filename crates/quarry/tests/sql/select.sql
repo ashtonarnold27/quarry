@@ -146,7 +146,7 @@ Barbara | Edsger | 3
 SELECT 1 + 2 * 3, 7 / 2, 7 % 3, -7 / 2, 7 / 2.0, 'a' || 'b', NOT TRUE, NULL IS NULL, 2 > 1;
 ----
 1 + 2 * 3 | 7 / 2 | 7 % 3 | -7 / 2 | 7 / 2.0 | 'a' || 'b' | NOT TRUE | NULL IS NULL | 2 > 1
-7 | 3 | 1 | -3 | 3.5 | ab | false | true | true
+7 | 3 | 1 | -3 | 3.5000000000000000 | ab | false | true | true
 
 SELECT 1 / 0;
 ----

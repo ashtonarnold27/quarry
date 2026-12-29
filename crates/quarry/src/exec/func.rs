@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use super::eval::Env;
 use crate::date;
-use crate::error::{Result, err, fail};
+use crate::decimal::{Decimal, MAX_DIGITS};
+use crate::error::{Error, Result, err, fail};
 use crate::value::{Type, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub enum Function {
     Ltrim,
     Month,
     Nullif,
+    Numeric,
     Power,
     Quarter,
     Random,
@@ -55,8 +57,10 @@ pub enum Function {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Arg {
     Is(Type),
-    /// An integer or a real, unchanged.
+    /// Any number, unchanged.
     Number,
+    /// A real or a decimal number, unchanged. An integer becomes a real.
+    Fraction,
     Any,
 }
 
@@ -90,12 +94,12 @@ macro_rules! functions {
 
 pub const FUNCTIONS: &[Signature] = functions! {
     Abs "abs" [Arg::Number] 0 false "The number without its sign";
-    Ceil "ceil" [REAL] 0 false "The next whole number up";
+    Ceil "ceil" [Arg::Fraction] 0 false "The next whole number up";
     Coalesce "coalesce" [Arg::Any] 0 true "The first argument that is not NULL";
     DateTrunc "date_trunc" [TEXT, DATE] 0 false "The first day of the 'week', 'month', 'quarter' or 'year'";
     Day "day" [DATE] 0 false "The day of the month";
     Exp "exp" [REAL] 0 false "e raised to a power";
-    Floor "floor" [REAL] 0 false "The next whole number down";
+    Floor "floor" [Arg::Fraction] 0 false "The next whole number down";
     Greatest "greatest" [Arg::Any] 0 true "The largest argument, ignoring NULL";
     Instr "instr" [TEXT, TEXT] 0 false "Where the second text begins in the first, or 0";
     Least "least" [Arg::Any] 0 true "The smallest argument, ignoring NULL";
@@ -107,6 +111,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Ltrim "ltrim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at the start";
     Month "month" [DATE] 0 false "The month, from 1 to 12";
     Nullif "nullif" [Arg::Any, Arg::Any] 0 false "NULL if both are equal, otherwise the first";
+    Numeric "numeric" [Arg::Is(Type::Decimal), INTEGER, INTEGER] 0 false "The number with so many decimal places, or an error if it has more digits than allowed, as for NUMERIC(10, 2)";
     Power "power" [REAL, REAL] 0 false "The first number raised to the second";
     Quarter "quarter" [DATE] 0 false "The quarter, from 1 to 4";
     Random "random" [] 0 false "A random number from 0 up to 1";
@@ -114,7 +119,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Replace "replace" [TEXT, TEXT, TEXT] 0 false "The first text with the second changed to the third";
     Reverse "reverse" [TEXT] 0 false "The text backwards";
     Right "right" [TEXT, INTEGER] 0 false "So many characters from the end, or all but so many if the number is negative";
-    Round "round" [REAL, INTEGER] 1 false "The number rounded to some decimal places";
+    Round "round" [Arg::Fraction, INTEGER] 1 false "The number rounded to some decimal places";
     Rpad "rpad" [TEXT, INTEGER, TEXT] 1 false "The text filled up at the end to a length";
     Rtrim "rtrim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at the end";
     Sign "sign" [Arg::Number] 0 false "-1, 0 or 1";
@@ -123,7 +128,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     StartsWith "starts_with" [TEXT, TEXT] 0 false "Whether the first text begins with the second";
     Substr "substr" [TEXT, INTEGER, INTEGER] 1 false "Characters from a position, which counts from 1, and how many";
     Trim "trim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at either end";
-    Trunc "trunc" [REAL] 0 false "The number without its decimal places";
+    Trunc "trunc" [Arg::Fraction] 0 false "The number without its decimal places";
     TypeOf "typeof" [Arg::Any] 0 false "The name of the type";
     Upper "upper" [TEXT] 0 false "The text in upper case";
     Weekday "weekday" [DATE] 0 false "The day of the week, from 1 for Monday to 7";
@@ -179,6 +184,7 @@ impl Function {
                 | Exp
                 | Ln
                 | Lpad
+                | Numeric
                 | Power
                 | Repeat
                 | Replace
@@ -195,7 +201,9 @@ impl Function {
             Abs | Coalesce | Greatest | Least | Nullif => {
                 return args.iter().find_map(|t| *t);
             }
-            Ceil | Exp | Floor | Ln | Power | Random | Round | Sqrt | Trunc => Type::Real,
+            Ceil | Floor | Round | Trunc => return args[0].or(Some(Type::Real)),
+            Exp | Ln | Power | Random | Sqrt => Type::Real,
+            Numeric => Type::Decimal,
             Day | Instr | Length | Month | Quarter | Sign | Weekday | Year => Type::Integer,
             Left | Lower | Lpad | Ltrim | Repeat | Replace | Reverse | Right | Rpad | Rtrim
             | SplitPart | Substr | Trim | TypeOf | Upper => Type::Text,
@@ -233,6 +241,13 @@ impl Function {
                 _ => i.signum(),
             })),
             [Value::Real(r)] => self.of_real(*r),
+            [Value::Decimal(d)] => self.of_decimal(*d),
+            [Value::Decimal(d), Value::Integer(places)] => {
+                d.round(*places).map(Value::Decimal).ok_or_else(too_long)
+            }
+            [Value::Decimal(d), Value::Integer(digits), Value::Integer(scale)] => {
+                fit(*d, (*digits, *scale))
+            }
             [Value::Real(r), Value::Integer(places)] => round(*r, *places),
             [Value::Real(base), Value::Real(exponent)] => number(base.powf(*exponent)),
             [Value::Text(text)] => Ok(self.of_text(text)),
@@ -332,6 +347,18 @@ impl Function {
         }
     }
 
+    fn of_decimal(self, d: Decimal) -> Result<Value> {
+        let result = match self {
+            Self::Abs => Some(d.abs()),
+            Self::Ceil => d.ceil(),
+            Self::Floor => d.floor(),
+            Self::Trunc => Some(d.trunc()),
+            Self::Sign => return Ok(Value::Integer(d.signum())),
+            _ => d.round(0),
+        };
+        result.map(Value::Decimal).ok_or_else(too_long)
+    }
+
     fn of_text(self, text: &Arc<str>) -> Value {
         match self {
             Self::Length => Value::Integer(text.chars().count() as i64),
@@ -352,6 +379,20 @@ impl Function {
             _ => i64::from(weekday(day)),
         }
     }
+}
+
+pub fn too_long() -> Error {
+    err!(Runtime, "the number has more than {MAX_DIGITS} digits")
+}
+
+/// Gives a number the decimal places of a `NUMERIC(digits, scale)`.
+pub fn fit(number: Decimal, (digits, scale): (i64, i64)) -> Result<Value> {
+    let rounded = number.round(scale).ok_or_else(too_long)?;
+    let whole = u32::try_from(digits - scale).unwrap_or(0).min(MAX_DIGITS);
+    if rounded.trunc().mantissa().unsigned_abs() >= 10u128.pow(whole) {
+        fail!(Runtime, "{number} does not fit NUMERIC({digits}, {scale})");
+    }
+    Ok(Value::Decimal(rounded))
 }
 
 /// 1970-01-01 was a Thursday.
