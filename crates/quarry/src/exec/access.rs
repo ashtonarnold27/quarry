@@ -1,8 +1,10 @@
 //! Reading tables and indexes.
 
+use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::eval::like_bytes;
 use super::sieve::Sieve;
 use super::{Ctx, Operator};
 use crate::catalog::{Index, Table};
@@ -19,39 +21,132 @@ use crate::value::{Row, Type, Value};
 /// From a key up to but not including another, or to the end.
 type Bounds = (Vec<u8>, Option<Vec<u8>>);
 
-/// A condition on one column.
+/// A condition that can be checked on the bytes of a row, before the row is
+/// made. Each belongs to one column.
 pub enum Test {
     Compare(BinaryOp, Value),
+    /// Keeps the value for a later `CompareKept`.
+    Keep(usize),
+    /// Compares a value that was kept with this one.
+    CompareKept(usize, BinaryOp),
+    Like {
+        pattern: Arc<str>,
+        wanted: bool,
+    },
+    Among {
+        list: Vec<Value>,
+        wanted: bool,
+    },
+    IsNull(bool),
     /// The value must be among the keys of a join.
     Listed(Rc<Sieve>),
 }
 
-impl Test {
-    /// Takes a condition apart, if it is one. `ordinals` leads from slots to
-    /// columns.
-    pub fn of(condition: &Scalar, ordinals: &[usize]) -> Option<(usize, Self)> {
-        use BinaryOp::*;
-        let Scalar::Binary { op, left, right } = condition else { return None };
-        if !matches!(op, Eq | NotEq | Less | LessEq | Greater | GreaterEq) {
-            return None;
-        }
-        let (Scalar::Slot(slot), Scalar::Const(value)) = (&**left, &**right) else { return None };
-        Some((*ordinals.get(*slot)?, Self::Compare(*op, value.clone())))
-    }
+/// How many values can be kept at a time.
+const KEPT: usize = 4;
 
-    fn passes(&self, raw: Raw) -> Result<bool> {
-        let (op, value) = match self {
-            Self::Compare(op, value) => (op, value),
-            Self::Listed(sieve) => return Ok(sieve.passes(raw)),
-        };
-        let Some(order) = raw.compare(value)? else { return Ok(false) };
-        Ok(match op {
-            BinaryOp::Eq => order.is_eq(),
-            BinaryOp::NotEq => order.is_ne(),
-            BinaryOp::Less => order.is_lt(),
-            BinaryOp::LessEq => order.is_le(),
-            BinaryOp::Greater => order.is_gt(),
-            _ => order.is_ge(),
+/// Takes the conditions out of `filter` that can be checked without making a
+/// row. `ordinal` leads from slots to columns.
+pub fn take_tests(
+    filter: &mut Vec<Scalar>,
+    ordinal: impl Fn(usize) -> Option<usize>,
+) -> Vec<(usize, Test)> {
+    let mut tests = Vec::new();
+    let mut kept = 0;
+    let column = |expr: &Scalar| match expr {
+        Scalar::Slot(slot) => ordinal(*slot),
+        _ => None,
+    };
+    filter.retain(|condition| {
+        if let Some(test) = test_of(condition, &column) {
+            tests.push(test);
+            return false;
+        }
+        if let Scalar::Binary { op, left, right } = condition
+            && op.is_comparison()
+            && kept < KEPT
+            && let (Some(a), Some(b)) = (column(left), column(right))
+            && a != b
+        {
+            // Columns are read in rising order.
+            let (first, second, op) = if a < b { (a, b, *op) } else { (b, a, op.flipped()) };
+            tests.push((first, Test::Keep(kept)));
+            tests.push((second, Test::CompareKept(kept, op)));
+            kept += 1;
+            return false;
+        }
+        true
+    });
+    tests
+}
+
+fn test_of(
+    condition: &Scalar,
+    column: &impl Fn(&Scalar) -> Option<usize>,
+) -> Option<(usize, Test)> {
+    let (condition, wanted) = match condition {
+        Scalar::Not(inner) => (&**inner, false),
+        _ => (condition, true),
+    };
+    match condition {
+        Scalar::Binary { op, left, right } if wanted && op.is_comparison() => match &**right {
+            Scalar::Const(value) => Some((column(left)?, Test::Compare(*op, value.clone()))),
+            _ => None,
+        },
+        Scalar::Like { expr, pattern, ignore_case: false } => match &**pattern {
+            Scalar::Const(Value::Text(pattern)) => {
+                Some((column(expr)?, Test::Like { pattern: pattern.clone(), wanted }))
+            }
+            _ => None,
+        },
+        Scalar::InList { expr, list } if list.len() <= 16 => {
+            let value = |item: &Scalar| match item {
+                Scalar::Const(value) if !value.is_null() => Some(value.clone()),
+                _ => None,
+            };
+            let list = list.iter().map(value).collect::<Option<Vec<_>>>()?;
+            Some((column(expr)?, Test::Among { list, wanted }))
+        }
+        Scalar::IsNull(expr) => Some((column(expr)?, Test::IsNull(wanted))),
+        _ => None,
+    }
+}
+
+fn holds(op: BinaryOp, order: Ordering) -> bool {
+    match op {
+        BinaryOp::Eq => order.is_eq(),
+        BinaryOp::NotEq => order.is_ne(),
+        BinaryOp::Less => order.is_lt(),
+        BinaryOp::LessEq => order.is_le(),
+        BinaryOp::Greater => order.is_gt(),
+        _ => order.is_ge(),
+    }
+}
+
+impl Test {
+    #[inline]
+    fn passes<'a>(&self, raw: Raw<'a>, kept: &mut [Raw<'a>; KEPT]) -> Result<bool> {
+        Ok(match self {
+            Self::Compare(op, value) => {
+                raw.compare(Raw::of(value)).is_some_and(|order| holds(*op, order))
+            }
+            Self::Keep(at) => {
+                kept[*at] = raw;
+                true
+            }
+            Self::CompareKept(at, op) => {
+                kept[*at].compare(raw).is_some_and(|order| holds(*op, order))
+            }
+            Self::Like { pattern, wanted } => match raw {
+                Raw::Text(text) => like_bytes(text, pattern)? == *wanted,
+                _ => false,
+            },
+            Self::Among { list, wanted } => {
+                let is_equal = |v: &Value| raw.compare(Raw::of(v)) == Some(Ordering::Equal);
+                !matches!(raw, Raw::Null) && list.iter().any(is_equal) == *wanted
+            }
+            Self::IsNull(wanted) => matches!(raw, Raw::Null) == *wanted,
+            Self::Listed(sieve) => sieve.passes(raw),
         })
     }
 }
@@ -273,7 +368,9 @@ impl Reader {
                         for (ordinal, test) in &self.tests {
                             let slot = self.wanted.iter().position(|w| w == ordinal);
                             found &= match slot {
-                                Some(slot) => test.passes(Raw::of(&out[base + slot]))?,
+                                Some(slot) => {
+                                    test.passes(Raw::of(&out[base + slot]), &mut [Raw::Null; KEPT])?
+                                }
                                 None => true,
                             };
                         }
@@ -314,17 +411,24 @@ impl Reader {
     }
 }
 
-fn passes_tests(table: &Table, tests: &[(usize, Test)], rowid: i64, record: &[u8]) -> Result<bool> {
+fn passes_tests<'a>(
+    table: &'a Table,
+    tests: &[(usize, Test)],
+    rowid: i64,
+    record: &'a [u8],
+) -> Result<bool> {
     // Without a test there is no need to look.
     if tests.is_empty() {
         return Ok(true);
     }
+    let mut kept = [Raw::Null; KEPT];
     check_columns(record, tests, |ordinal, test, raw| {
-        test.passes(if table.rowid_column == Some(ordinal) {
+        let raw = if table.rowid_column == Some(ordinal) {
             Raw::Integer(rowid)
         } else {
             raw.unwrap_or_else(|| Raw::of(&table.columns[ordinal].default))
-        })
+        };
+        test.passes(raw, &mut kept)
     })
 }
 

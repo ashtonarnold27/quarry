@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::access::{Jumper, Reader, Scan, Test};
+use super::access::{Jumper, Reader, Scan, Test, take_tests};
 use super::aggregate::{HashAggregate, SortedAggregate};
 use super::join::{HashJoin, IndexJoin, Lateral, MergeJoin, NestedLoop};
 use super::keys::SortBy;
@@ -110,13 +110,7 @@ impl Builder<'_> {
                 let mut reader = Reader::new(access, ranges);
                 let mut filter = self.resolve_all(&access.filter, &plan.columns);
                 if !access.covering {
-                    // Simple conditions can be checked before the row is made.
-                    filter.retain(|condition| {
-                        let test = Test::of(condition, &reader.wanted);
-                        let keep = test.is_none();
-                        reader.tests.extend(test);
-                        keep
-                    });
+                    reader.tests = take_tests(&mut filter, |slot| reader.wanted.get(slot).copied());
                 }
                 for (ordinal, id) in &access.columns {
                     let own = self.sieves.iter().filter(|(other, _)| other == id);
@@ -197,10 +191,18 @@ impl Builder<'_> {
                 let own = right.columns.iter().map(|(_, id)| *id).chain(right.rowid);
                 let both: Vec<_> = left.columns.iter().copied().chain(own).collect();
                 let ranges = self.ranges(right.ranges.as_deref(), &left.columns);
+                let mut reader = Reader::new(right, ranges);
+                let mut filter = self.resolve_all(&right.filter, &both);
+                if !right.covering {
+                    let own = |slot: usize| slot.checked_sub(left.columns.len());
+                    let ordinal = |slot| reader.wanted.get(own(slot)?).copied();
+                    reader.tests = take_tests(&mut filter, ordinal);
+                    reader.tests.sort_by_key(|(ordinal, _)| *ordinal);
+                }
                 Box::new(IndexJoin {
                     kind: *kind,
-                    reader: Reader::new(right, ranges),
-                    filter: self.resolve_all(&right.filter, &both),
+                    reader,
+                    filter,
                     right_width: both.len() - left.columns.len(),
                     left: self.build(left, number),
                     current: None,

@@ -292,6 +292,60 @@ pub fn can_cast(from: Type, to: Type) -> bool {
 /// On a mismatch it goes back only to the last `%`, because if a match exists
 /// at all, one exists in which every earlier `%` is as short as it was found.
 pub fn like(text: &str, pattern: &str) -> bool {
+    if pattern.bytes().any(|b| b == b'_' || b == b'\\') {
+        like_by_characters(text, pattern)
+    } else {
+        like_by_parts(text.as_bytes(), pattern.as_bytes())
+    }
+}
+
+/// The same for a text that nobody has looked at yet.
+pub fn like_bytes(text: &[u8], pattern: &str) -> Result<bool> {
+    if pattern.bytes().any(|b| b == b'_' || b == b'\\') {
+        let text = std::str::from_utf8(text);
+        let text = text.map_err(|_| err!(Corrupt, "a text is not valid UTF-8"))?;
+        Ok(like_by_characters(text, pattern))
+    } else {
+        Ok(like_by_parts(text, pattern.as_bytes()))
+    }
+}
+
+/// Without `_` the parts between the `%` must follow one another. In UTF-8 no
+/// character looks like a piece of another, so bytes will do.
+fn like_by_parts(mut text: &[u8], pattern: &[u8]) -> bool {
+    let mut parts = pattern.split(|b| *b == b'%');
+    let first = parts.next().unwrap_or_default();
+    let Some(rest) = text.strip_prefix(first) else { return false };
+    text = rest;
+    let Some(last) = parts.next_back() else { return text.is_empty() };
+    let Some(middle) = text.strip_suffix(last) else { return false };
+    text = middle;
+    parts.all(|part| match find(text, part) {
+        Some(at) => {
+            text = &text[at + part.len()..];
+            true
+        }
+        None => false,
+    })
+}
+
+fn find(text: &[u8], part: &[u8]) -> Option<usize> {
+    let [first, .., last] = part else {
+        return match part {
+            [] => Some(0),
+            [one] => text.iter().position(|b| b == one),
+            _ => unreachable!("covered above"),
+        };
+    };
+    // Two bytes tell nearly all places apart, so the rest is rarely compared.
+    let ends = text.get(part.len() - 1..)?;
+    let mut places = text.iter().zip(ends).enumerate();
+    places.find_map(|(at, (a, b))| {
+        (a == first && b == last && text[at..at + part.len()] == *part).then_some(at)
+    })
+}
+
+fn like_by_characters(text: &str, pattern: &str) -> bool {
     let (mut text, mut pattern) = (text.chars(), pattern.chars());
     let mut retry: Option<(std::str::Chars, std::str::Chars)> = None;
     loop {
@@ -372,7 +426,10 @@ mod tests {
             let p: String = pattern.iter().collect();
             for text in &texts {
                 let t: String = text.iter().collect();
-                assert_eq!(like(&t, &p), slow_like(text, &pattern), "{t} LIKE {p}");
+                let expected = slow_like(text, &pattern);
+                assert_eq!(like(&t, &p), expected, "{t} LIKE {p}");
+                assert_eq!(like_by_characters(&t, &p), expected, "{t} LIKE {p}");
+                assert_eq!(like_bytes(t.as_bytes(), &p).unwrap(), expected, "{t} LIKE {p}");
             }
         }
         assert!(like("50%", "50\\%") && !like("505", "50\\%"));

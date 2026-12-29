@@ -145,12 +145,17 @@ impl<'a> Raw<'a> {
     }
 
     /// Compares as SQL does: with `NULL` there is no answer.
-    pub fn compare(self, other: &Value) -> Result<Option<Ordering>> {
-        // The bytes of UTF-8 sort as the characters do.
-        if let (Self::Text(a), Value::Text(b)) = (self, other) {
-            return Ok(Some(a.cmp(b.as_bytes())));
+    #[inline]
+    pub fn compare(self, other: Raw) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Null, _) | (_, Raw::Null) => None,
+            (Self::Integer(a), Raw::Integer(b)) => Some(a.cmp(&b)),
+            (Self::Date(a), Raw::Date(b)) => Some(a.cmp(&b)),
+            (Self::Real(a), Raw::Real(b)) => a.partial_cmp(&b),
+            // The bytes of UTF-8 sort as the characters do.
+            (Self::Text(a), Raw::Text(b)) => Some(<[u8]>::cmp(a, b)),
+            _ => self.value().ok()?.compare(&other.value().ok()?),
         }
-        Ok(self.value()?.compare(other))
     }
 }
 
@@ -245,10 +250,10 @@ pub fn decode_columns(
 
 /// Looks at columns, in rising order, until `check` says no. A column that was
 /// added after the row was written comes as none.
-pub fn check_columns<T>(
-    bytes: &[u8],
+pub fn check_columns<'a, T>(
+    bytes: &'a [u8],
     checks: &[(usize, T)],
-    check: impl Fn(usize, &T, Option<Raw>) -> Result<bool>,
+    mut check: impl FnMut(usize, &T, Option<Raw<'a>>) -> Result<bool>,
 ) -> Result<bool> {
     let mut at = 0;
     let count = read_varint(bytes, &mut at)? as usize;
