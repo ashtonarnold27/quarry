@@ -35,6 +35,8 @@ const calls: Calls = {
   sample: (name) => replace(new Engine(name)),
   open: (bytes) => replace(Engine.open(bytes)),
   export: () => database().export(),
+  backup: () => [database().file(), database().log()],
+  recover: (file, log) => replace(Engine.recover(file, log)),
   run: (session, sql, trace, off) => JSON.parse(database().run(session, sql, trace, off)),
   schema: () => JSON.parse(database().schema()),
   tree: (root) => JSON.parse(database().tree(root)),
@@ -75,6 +77,9 @@ self.onmessage = async (
     const call = calls[name] as (...args: never[]) => unknown;
     self.postMessage({ id, value: call(...args) });
   } catch (error) {
-    self.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
+    // After a trap the memory of the engine can no longer be trusted.
+    const broken = error instanceof WebAssembly.RuntimeError;
+    const text = error instanceof Error ? error.message : String(error);
+    self.postMessage({ id, error: text, broken });
   }
 };

@@ -346,6 +346,9 @@ main {
 .primary:hover:not(:disabled) {
   background: #f0ea6e;
 }
+.run.stop {
+  background: var(--bad);
+}
 .write .run {
   position: absolute;
   right: 14px;

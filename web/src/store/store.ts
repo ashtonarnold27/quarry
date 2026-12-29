@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { ask } from '../engine/client';
+import { ask, Gone, stop } from '../engine/client';
 import type { Result, Run, Schema } from '../engine/types';
 import { EXAMPLES } from '../query/examples';
 
@@ -8,6 +8,7 @@ export type View = 'query' | 'storage' | 'transactions' | 'crash';
 /** Events to record. More would not be watched, and take time to hand over. */
 const TRACE = 4000;
 const SQL_KEY = 'quarry.sql';
+const STOPPED = 'stopped';
 
 interface State {
   view: View;
@@ -34,6 +35,7 @@ interface State {
   toggle(bit: number): void;
   select(statement: number): void;
   refresh(): Promise<void>;
+  stop(): void;
 }
 
 /** The statement to show first: one that failed, or the last with a plan. */
@@ -44,17 +46,28 @@ export function mostTelling(results: Result[]): number {
   return planned >= 0 ? planned : results.length - 1;
 }
 
+/** Brings the database back as it was after the last commit. */
+let restore: () => Promise<unknown> = () => ask('sample', 'night-trains');
+
+async function keep() {
+  const [file, log] = await ask('backup');
+  restore = () => ask('recover', file, log);
+}
+
 export const useStore = create<State>((set, get) => {
-  const replace = async (make: () => Promise<unknown>) => {
+  const replaceWith = async (make: () => Promise<unknown>) => {
     set({ loading: true, problem: null });
     try {
       await make();
-      set({ run: null });
       await get().refresh();
     } catch (error) {
       set({ problem: error instanceof Error ? error.message : String(error) });
     }
     set({ loading: false });
+  };
+  const replace = (make: () => Promise<unknown>) => {
+    set({ run: null });
+    return replaceWith(make);
   };
   return {
     view: 'query',
@@ -73,8 +86,16 @@ export const useStore = create<State>((set, get) => {
       localStorage.setItem(SQL_KEY, sql);
       set({ sql });
     },
-    load: (sample) => replace(() => ask('sample', sample)),
-    openFile: (bytes) => replace(() => ask('open', bytes)),
+    load: (sample) =>
+      replace(() => {
+        restore = () => ask('sample', sample);
+        return restore();
+      }),
+    openFile: (bytes) =>
+      replace(async () => {
+        await ask('open', bytes);
+        restore = () => ask('open', bytes);
+      }),
     execute: async (given) => {
       const sql = given ?? get().sql;
       if (get().running || !sql.trim()) return;
@@ -82,9 +103,23 @@ export const useStore = create<State>((set, get) => {
       try {
         const run = await ask('run', 0, sql, TRACE, get().off);
         set({ run, ranSql: sql, shown: mostTelling(run.results) });
+        if (run.results.some((r) => r.changed || r.message)) await keep();
         await get().refresh();
       } catch (error) {
-        set({ problem: error instanceof Error ? error.message : String(error) });
+        const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof Gone) {
+          const stopped = message === STOPPED;
+          const why = {
+            kind: stopped ? 'Stopped' : 'The engine broke down',
+            message: 'The database is back as it was after the last commit.',
+            hint: null,
+            span: null,
+          };
+          set({ run: { parsing: 0, results: [{ sql, error: why }] }, ranSql: sql, shown: 0 });
+          await replaceWith(restore);
+        } else {
+          set({ problem: message });
+        }
       }
       set({ running: false });
     },
@@ -98,6 +133,7 @@ export const useStore = create<State>((set, get) => {
       if (ranSql && isQuestion) void get().execute(ranSql);
     },
     select: (shown) => set({ shown }),
+    stop: () => stop(STOPPED),
     refresh: async () => {
       const schema = await ask('schema');
       set({ schema, version: get().version + 1 });

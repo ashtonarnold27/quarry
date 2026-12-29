@@ -211,6 +211,9 @@ export interface Calls {
   sample(name: string): null;
   open(bytes: Uint8Array): null;
   export(): Uint8Array;
+  /** Copies of the database file and its log, and how to go on from them. */
+  backup(): [Uint8Array, Uint8Array];
+  recover(file: Uint8Array, log: Uint8Array): null;
   run(session: number, sql: string, trace: number, off: number): Run;
   schema(): Schema;
   tree(root: number): Tree;

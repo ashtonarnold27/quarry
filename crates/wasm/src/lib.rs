@@ -22,6 +22,8 @@ pub use lab::CrashLab;
 const MOST_ROWS: usize = 1_000;
 /// Rows that a query may look at. More would freeze the page for too long.
 const MOST_STEPS: u64 = 50_000_000;
+/// Bytes that a query may hold. A tab that runs out of memory cannot recover.
+const MOST_MEMORY: u64 = 512 << 20;
 
 #[cfg(target_arch = "wasm32")]
 mod time {
@@ -76,8 +78,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn on(bytes: Vec<u8>) -> quarry::Result<Self> {
-        let files = [MemoryFile::new(bytes), MemoryFile::default()];
+    fn on(file: Vec<u8>, log: Vec<u8>) -> quarry::Result<Self> {
+        let files = [MemoryFile::new(file), MemoryFile::new(log)];
         let storage = files.clone().map(Box::new);
         let [file, wal] = storage;
         let options = PagerOptions { cache_pages: 2048, ..PagerOptions::default() };
@@ -87,7 +89,7 @@ impl Engine {
     }
 
     fn sample(name: &str) -> quarry::Result<Self> {
-        let engine = Self::on(Vec::new())?;
+        let engine = Self::on(Vec::new(), Vec::new())?;
         let statements = match name {
             "night-trains" => samples::night_trains(1.0),
             _ => Vec::new(),
@@ -106,6 +108,7 @@ impl Engine {
         let connection = &mut self.connections[session & 1];
         connection.planner = planner(off);
         connection.max_steps = MOST_STEPS;
+        connection.max_memory = MOST_MEMORY;
         let start = time::now();
         let statements = match parse(sql) {
             Ok(statements) => statements,
@@ -196,7 +199,7 @@ impl Engine {
 
     /// Opens the bytes of a database file.
     pub fn open(bytes: Vec<u8>) -> Result<Self, JsError> {
-        Self::on(bytes).map_err(|e| fail(&e))
+        Self::on(bytes, Vec::new()).map_err(|e| fail(&e))
     }
 
     /// The database as a file, which the command line can open too.
@@ -206,6 +209,21 @@ impl Engine {
             Ok(None) => Err(JsError::new("Finish the open transactions first.")),
             Err(e) => Err(fail(&e)),
         }
+    }
+
+    /// Goes on from copies of both files.
+    pub fn recover(file: Vec<u8>, log: Vec<u8>) -> Result<Self, JsError> {
+        Self::on(file, log).map_err(|e| fail(&e))
+    }
+
+    /// All that a disk would have now. A copy of both files is enough to go on
+    /// from the last commit, even while a transaction is open.
+    pub fn file(&self) -> Vec<u8> {
+        self.files[0].bytes()
+    }
+
+    pub fn log(&self) -> Vec<u8> {
+        self.files[1].bytes()
     }
 
     /// Runs statements in one of the two sessions. `trace` limits the events

@@ -50,6 +50,26 @@ test('the planner explains itself and can lose an ability', async ({ page }) => 
   await expect(page.locator('.sketch')).toContainText('Scan');
 });
 
+test('a query that never ends can be stopped, and changes stay', async ({ page }) => {
+  await write(page, 'CREATE TABLE kept (x INTEGER); INSERT INTO kept VALUES (7)');
+  await expect(page.locator('.tables')).toContainText('kept');
+  await write(
+    page,
+    'WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT count(*) FROM r',
+  );
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await expect(page.getByRole('alert')).toContainText('Stopped');
+  await write(page, 'SELECT x FROM kept');
+  await expect(page.locator('tbody')).toHaveText('7');
+});
+
+test('a query that wants too much memory ends with an error', async ({ page }) => {
+  await write(page, 'SELECT * FROM tickets a CROSS JOIN tickets b');
+  await expect(page.getByRole('alert')).toContainText('512 MB', { timeout: 20_000 });
+  await write(page, 'SELECT 1 + 1');
+  await expect(page.locator('tbody')).toHaveText('2');
+});
+
 test('a run can be replayed step by step', async ({ page }) => {
   await write(page, 'SELECT city FROM stations LIMIT 2');
   await expect(page.locator('tbody tr')).toHaveCount(2);
