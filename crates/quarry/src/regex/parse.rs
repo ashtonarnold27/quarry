@@ -129,30 +129,36 @@ fn every(test: impl Fn(char) -> bool) -> Ranges {
     ranges
 }
 
-/// The letters, digits and the underscore, which words consist of.
-pub fn word() -> &'static Ranges {
-    static WORD: OnceLock<Ranges> = OnceLock::new();
-    WORD.get_or_init(|| every(|c| c.is_alphanumeric() || c == '_'))
+type Test = fn(char) -> bool;
+
+/// The classes that have a name, and which characters they hold.
+const CLASSES: [(&str, Test); 13] = [
+    ("word", |c| c.is_alphanumeric() || c == '_'),
+    ("alpha", char::is_alphabetic),
+    ("upper", char::is_uppercase),
+    ("lower", char::is_lowercase),
+    ("alnum", char::is_alphanumeric),
+    ("space", char::is_whitespace),
+    ("blank", |c| matches!(c, ' ' | '\t')),
+    ("digit", |c| c.is_ascii_digit()),
+    ("xdigit", |c| c.is_ascii_hexdigit()),
+    ("punct", |c| c.is_ascii_punctuation()),
+    ("cntrl", char::is_control),
+    ("graph", |c| !c.is_whitespace() && !c.is_control()),
+    ("print", |c| c == ' ' || !c.is_whitespace() && !c.is_control()),
+];
+
+/// The characters of a class. To ask all of Unicode takes milliseconds, so it
+/// is done once.
+fn class(name: &str) -> Option<&'static Ranges> {
+    static RANGES: [OnceLock<Ranges>; CLASSES.len()] = [const { OnceLock::new() }; CLASSES.len()];
+    let at = CLASSES.iter().position(|(known, _)| *known == name)?;
+    Some(RANGES[at].get_or_init(|| every(CLASSES[at].1)))
 }
 
-fn class(name: &str) -> Option<Ranges> {
-    let ascii = |test: fn(&char) -> bool| Some(every(|c| test(&c)));
-    match name {
-        "alpha" => Some(every(char::is_alphabetic)),
-        "upper" => Some(every(char::is_uppercase)),
-        "lower" => Some(every(char::is_lowercase)),
-        "alnum" => Some(every(char::is_alphanumeric)),
-        "word" => Some(word().clone()),
-        "space" => Some(every(char::is_whitespace)),
-        "blank" => Some(vec![(9, 9), (32, 32)]),
-        "digit" => ascii(char::is_ascii_digit),
-        "xdigit" => ascii(char::is_ascii_hexdigit),
-        "punct" => ascii(char::is_ascii_punctuation),
-        "cntrl" => Some(every(char::is_control)),
-        "graph" => Some(every(|c| !c.is_whitespace() && !c.is_control())),
-        "print" => Some(every(|c| c == ' ' || !c.is_whitespace() && !c.is_control())),
-        _ => None,
-    }
+/// The letters, digits and the underscore, which words consist of.
+pub fn word() -> &'static Ranges {
+    class("word").expect("it has that name")
 }
 
 /// Every letter with its form in the other case.
@@ -383,11 +389,11 @@ impl Parser<'_> {
             'u' => Escape::Char(self.hexadecimal(4, 4)?),
             'U' => Escape::Char(self.hexadecimal(8, 8)?),
             '0' => Escape::Char('\0'),
-            'd' => Escape::Set(named("digit")),
-            's' => Escape::Set(named("space")),
+            'd' => Escape::Set(named("digit").clone()),
+            's' => Escape::Set(named("space").clone()),
             'w' => Escape::Set(word().clone()),
-            'D' => Escape::Set(negate(&named("digit"))),
-            'S' => Escape::Set(negate(&named("space"))),
+            'D' => Escape::Set(negate(named("digit"))),
+            'S' => Escape::Set(negate(named("space"))),
             'W' => Escape::Set(negate(word())),
             'A' => Escape::Assert(Assert::Start { line: false }),
             'Z' => Escape::Assert(Assert::End { line: false }),

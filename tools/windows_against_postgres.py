@@ -128,6 +128,7 @@ def main():
             if different <= 8:
                 print(sql, rows, "PostgreSQL:", answers[0], "Quarry:", answers[1], sep="\n  ")
     print(f"{different} of {args.count} answers differ, and {errors} are errors.")
+    raise SystemExit(bool(different))
 
 
 main()

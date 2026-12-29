@@ -49,6 +49,38 @@ jobs:
       - name: Time the same work in SQLite
         run: cargo run --release -q -p compare --example bench | tee -a "$GITHUB_STEP_SUMMARY"
 
+  postgres:
+    name: PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: --locale=C.UTF-8
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    env:
+      SEED: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -m venv "$RUNNER_TEMP/python" && "$RUNNER_TEMP/python/bin/pip" install -q 'psycopg[binary]==3.3.*'
+      - run: cargo build --release -q --bin quarry
+      - name: Ask PostgreSQL and Quarry the same things
+        shell: bash
+        run: |
+          ./target/release/quarry serve "$RUNNER_TEMP/empty.quarry" &
+          for _ in {1..50}; do psql -h 127.0.0.1 -p 5433 -U postgres -c 'SELECT 1' && break; sleep 0.2; done
+          python="$RUNNER_TEMP/python/bin/python"
+          $python tools/against_postgres.py --seed "$SEED" --patterns & patterns=$!
+          $python tools/against_postgres.py --seed "$SEED"
+          $python tools/merge_against_postgres.py --seed "$SEED"
+          $python tools/copy_against_postgres.py --seed "$SEED"
+          $python tools/windows_against_postgres.py --seed "$SEED"
+          wait $patterns
+
   playground:
     name: Playground
     runs-on: ubuntu-latest

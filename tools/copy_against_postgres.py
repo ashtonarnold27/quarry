@@ -140,6 +140,7 @@ def main():
             for server in servers:
                 server.execute("DELETE FROM things")
     print(f"{different} of {args.count} rounds differ. PostgreSQL refused the data of {refused}.")
+    raise SystemExit(bool(different))
 
 
 main()

@@ -66,6 +66,8 @@ With `--patterns` it sends random regular expressions with random texts instead,
 
 [`tools/copy_against_postgres.py`](../tools/copy_against_postgres.py) sends random data through `COPY`, with random delimiters, quotation marks and escapes, cut into pieces anywhere. Two thirds of it is broken. Both accept the same data, keep the same rows and write the same bytes back, in the binary format too, in all of 30,000 rounds.
 
+GitHub runs all four tools for each change, with new random numbers each time. Setting that up paid off at once, although no answer differed: the patterns took a minute longer than in PostgreSQL. Quarry looked through all of Unicode for each `[[:alpha:]]` and `\s` in a new pattern. Now it does that once, and the random patterns run seven times faster.
+
 The first run showed what was not there yet, such as `DY` in a pattern, and that `max` of 0.50 and 0.5 keeps the later one.
 
 ## TPC-H
@@ -94,7 +96,7 @@ The tests use [`postgres`](https://crates.io/crates/postgres), an ordinary drive
 
 - Property tests hold a B+tree against `BTreeMap` through random changes.
 - Scripts in [`crates/quarry/tests/sql`](../crates/quarry/tests/sql) hold statements with their expected output. `QUARRY_BLESS=1 cargo test -p quarry --test sql` rewrites them.
-- Random queries with words dropped, swapped or replaced must end with a result or an error, never with a panic. A run over 80,000 seeds tried two million of them.
+- Random queries with words dropped, swapped or replaced must end with a result or an error, never with a panic. A run over 170,000 seeds tried four million of them.
 - Database files with changed bytes, pages in each other's place and pages that point to the wrong ones, all with their checksums made right again, must be answered with an error or a result, never with a panic or an endless loop. So a file from a stranger is safe to open. A run tried 117,000 of them.
 - A greedy query of each kind must end with an error when memory is limited.
 - Playwright drives the playground in Chromium, Firefox and WebKit, and on two phones with touch: every example, the replay, the four transaction stories, power cuts, stopping an endless query, saving and opening a file, dropping CSV files on the page, and a phone's width.
