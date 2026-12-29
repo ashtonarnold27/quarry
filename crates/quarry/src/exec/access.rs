@@ -6,10 +6,11 @@ use super::{Ctx, Operator};
 use crate::catalog::{Index, Table};
 use crate::codec::{
     Raw, check_columns, decode_columns, decode_key, encode_key, key_rowid, prefix_end, rowid_key,
+    skip_key,
 };
 use crate::error::{Result, err};
 use crate::plan::Scalar;
-use crate::plan::physical::KeyRange;
+use crate::plan::physical::{Access, KeyRange};
 use crate::sql::ast::BinaryOp;
 use crate::storage::btree::{BTree, Cursor};
 use crate::value::{Row, Value};
@@ -49,6 +50,47 @@ impl Test {
     }
 }
 
+/// Finds entries of an index that are like the one before.
+struct Repeats {
+    /// How many columns of the key count.
+    columns: usize,
+    /// The bytes of these columns in the last new entry.
+    last: Option<Vec<u8>>,
+    /// Repeats since then.
+    count: u32,
+}
+
+impl Repeats {
+    /// After so many repeats it is worth going down the tree for the next value.
+    /// The way down costs about as much, so this never wastes more than half.
+    const PATIENCE: u32 = 16;
+
+    fn of(access: &Access) -> Option<Self> {
+        let index = access.index.as_ref().filter(|_| access.once)?;
+        let used = |c: &usize| access.columns.iter().any(|(ordinal, _)| ordinal == c);
+        let columns = index.columns.iter().rposition(used).map_or(0, |at| at + 1);
+        Some(Self { columns, last: None, count: 0 })
+    }
+
+    /// Whether `key` repeats the last one. Encoded values say where they end,
+    /// so a key that starts with the same bytes starts with the same values.
+    fn saw(&mut self, table: &Table, index: &Index, key: &[u8]) -> Result<bool> {
+        if self.last.as_ref().is_some_and(|last| key.starts_with(last)) {
+            self.count += 1;
+            return Ok(true);
+        }
+        let mut end = 0;
+        for &ordinal in &index.columns[..self.columns] {
+            skip_key(key, &mut end, table.columns[ordinal].ty)?;
+        }
+        let last = self.last.get_or_insert_default();
+        last.clear();
+        last.extend_from_slice(&key[..end]);
+        self.count = 0;
+        Ok(false)
+    }
+}
+
 /// Reads the rows of a table that lie in some ranges of a tree.
 pub struct Reader {
     pub table: Arc<Table>,
@@ -62,13 +104,14 @@ pub struct Reader {
     /// Conditions on columns that are looked at before the row is made, in the
     /// order of the table.
     pub tests: Vec<(usize, Test)>,
+    repeats: Option<Repeats>,
     /// Bounds that are still to be read, the next one last.
     open: Vec<Bounds>,
     current: Option<(Cursor, Bounds)>,
 }
 
 impl Reader {
-    pub fn new(access: &crate::plan::physical::Access, ranges: Option<Vec<KeyRange>>) -> Self {
+    pub fn new(access: &Access, ranges: Option<Vec<KeyRange>>) -> Self {
         Self {
             table: access.table.clone(),
             index: access.index.clone(),
@@ -78,6 +121,7 @@ impl Reader {
             wanted: access.columns.iter().map(|(ordinal, _)| *ordinal).collect(),
             with_rowid: access.rowid.is_some(),
             tests: Vec::new(),
+            repeats: Repeats::of(access),
             open: Vec::new(),
             current: None,
         }
@@ -91,6 +135,9 @@ impl Reader {
     pub fn start(&mut self, ctx: &Ctx, row: &[Value]) -> Result<()> {
         self.current = None;
         self.open.clear();
+        if let Some(repeats) = &mut self.repeats {
+            repeats.last = None;
+        }
         match &self.ranges {
             None => self.open.push((Vec::new(), None)),
             Some(ranges) => {
@@ -140,6 +187,21 @@ impl Reader {
             ctx.step()?;
             let mut found = true;
             let key = entry.key;
+            if let (Some(repeats), Some(index)) = (&mut self.repeats, &self.index)
+                && repeats.saw(&self.table, index, key)?
+            {
+                let last = repeats.last.as_deref().unwrap_or_default();
+                match (repeats.count >= Repeats::PATIENCE, self.reverse) {
+                    (false, false) => cursor.next(ctx.txn)?,
+                    (false, true) => cursor.prev(ctx.txn)?,
+                    (true, true) => cursor.seek_before(ctx.txn, last)?,
+                    (true, false) => match prefix_end(last) {
+                        Some(after) => cursor.seek(ctx.txn, &after)?,
+                        None => self.current = None,
+                    },
+                }
+                continue;
+            }
             match &self.index {
                 None => {
                     let rowid = key_rowid(key)?;

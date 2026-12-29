@@ -303,6 +303,27 @@ pub fn decode_key(bytes: &[u8], at: &mut usize, ty: Type) -> Result<Value> {
     })
 }
 
+/// Passes over a value in a key.
+pub fn skip_key(bytes: &[u8], at: &mut usize, ty: Type) -> Result<()> {
+    if take(bytes, at, 1)?[0] == 0 {
+        return Ok(());
+    }
+    let len = match ty {
+        Type::Integer | Type::Real => 8,
+        Type::Date => 4,
+        Type::Boolean => 1,
+        Type::Text => {
+            // A pair 00 FF is a part of the text, and 00 00 is its end.
+            loop {
+                if take(bytes, at, 1)?[0] == 0 && take(bytes, at, 1)?[0] == 0 {
+                    return Ok(());
+                }
+            }
+        }
+    };
+    take(bytes, at, len).map(drop)
+}
+
 pub fn rowid_key(rowid: i64) -> [u8; 8] {
     ((rowid as u64) ^ (1 << 63)).to_be_bytes()
 }

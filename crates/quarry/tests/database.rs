@@ -302,3 +302,52 @@ fn a_prepared_query_keeps_up_with_changes() {
     assert_eq!(kind(connection.prepare("SELECT 1; SELECT 2")), ErrorKind::Syntax);
     assert_eq!(kind(connection.run_prepared(&mut first, &[])), ErrorKind::Name);
 }
+
+#[test]
+fn an_index_scan_passes_over_repeats() {
+    let mut connection = Database::in_memory().connect();
+    // Few values that come often, and many that come a few times. Texts that
+    // begin alike, one with a zero byte, must stay apart.
+    connection
+        .execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, word TEXT, day INTEGER, many INTEGER);
+             INSERT INTO t SELECT i,
+                    CASE i % 5 WHEN 0 THEN NULL WHEN 1 THEN 'a' WHEN 2 THEN 'ab'
+                               WHEN 3 THEN 'a\u{0}' ELSE '' END,
+                    i % 7, i % 500
+             FROM generate_series(1, 2000) AS s(i);
+             CREATE INDEX word_day ON t (word, day);
+             CREATE INDEX many ON t (many);
+             ANALYZE",
+        )
+        .unwrap();
+    let queries = [
+        ("SELECT DISTINCT word FROM t", 5),
+        ("SELECT DISTINCT word FROM t ORDER BY word DESC", 5),
+        ("SELECT DISTINCT word, day FROM t", 35),
+        ("SELECT DISTINCT day FROM t WHERE word = 'ab' AND day > 2", 4),
+        ("SELECT DISTINCT word FROM t WHERE word IN ('a', 'ab', 'x')", 2),
+        ("SELECT DISTINCT many FROM t WHERE many % 2 = 0", 250),
+        ("SELECT word, min(day), count(DISTINCT day) FROM t GROUP BY word", 5),
+    ];
+    for (sql, count) in queries {
+        let sorted = |connection: &mut Connection| {
+            let mut rows = connection.execute(sql).unwrap().remove(0).rows();
+            rows.sort();
+            rows
+        };
+        connection.planner.index_scans = false;
+        let expected = sorted(&mut connection);
+        assert_eq!(expected.len(), count, "{sql}");
+        connection.planner.index_scans = true;
+        assert_eq!(sorted(&mut connection), expected, "{sql}");
+        let plan = connection.execute(&format!("EXPLAIN {sql}")).unwrap().remove(0).rows();
+        assert!(format!("{plan:?}").contains("without repeats"), "{sql}: {plan:?}");
+        assert_eq!(format!("{plan:?}").contains("backwards"), sql.ends_with("DESC"), "{plan:?}");
+    }
+    // Here every row counts.
+    for sql in ["SELECT word, count(*) FROM t GROUP BY word", "SELECT sum(many) FROM t"] {
+        let plan = connection.execute(&format!("EXPLAIN {sql}")).unwrap().remove(0).rows();
+        assert!(!format!("{plan:?}").contains("without repeats"), "{sql}: {plan:?}");
+    }
+}

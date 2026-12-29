@@ -75,6 +75,9 @@ pub struct Access {
     /// The index has every column, so the table is not touched.
     pub covering: bool,
     pub reverse: bool,
+    /// Whoever reads this does not care how often a row comes, so the scan may
+    /// leave out rows that are like the one before.
+    pub once: bool,
     pub columns: Vec<(usize, ColId)>,
     pub rowid: Option<ColId>,
     pub filter: Vec<Scalar>,
@@ -850,6 +853,7 @@ impl<'a> Planner<'a> {
                 ranges: limited.then_some(ranges),
                 covering,
                 reverse,
+                once: false,
                 columns: relation.columns.to_vec(),
                 rowid: relation.rowid,
                 filter: cheap_first(left),
@@ -1257,7 +1261,8 @@ impl<'a> Planner<'a> {
                 _ => return,
             }
         }
-        let distinct = self.hash_aggregate(&cheapest(&right.plans), &groups, &[]);
+        let inputs: Vec<_> = right.plans.iter().map(|plan| self.without_repeats(plan)).collect();
+        let distinct = self.hash_aggregate(&cheapest(&inputs), &groups, &[]);
         let distinct =
             JoinSet { tables: 0, rows: distinct.rows, plans: vec![distinct], leaf: None };
         self.index_joins(JoinType::Inner, &distinct, left, on, rows, found);
@@ -1433,7 +1438,10 @@ impl<'a> Planner<'a> {
         groups: &[(ColId, Scalar)],
         aggregates: &[(ColId, Aggregate)],
     ) -> Result<Vec<Plan>> {
-        let inputs = self.plans(input)?;
+        let mut inputs = self.plans(input)?;
+        if ignores_repeats(groups, aggregates) {
+            inputs = inputs.iter().map(|plan| self.without_repeats(plan)).collect();
+        }
         let mut plans = Vec::new();
         if let ([], [(_, only)]) = (groups, aggregates) {
             plans.extend(self.first_of_index(&inputs, only, aggregates));
@@ -1466,6 +1474,38 @@ impl<'a> Planner<'a> {
             }
         }
         Ok(prune(plans))
+    }
+
+    /// An index holds equal values next to each other, so a scan of nothing but
+    /// the index can pass over the repeats, or jump to the next value.
+    fn without_repeats(&mut self, plan: &Plan) -> Plan {
+        let Op::Scan(access) = &plan.op else { return plan.clone() };
+        let Some(index) = &access.index else { return plan.clone() };
+        let place = |(ordinal, _): &(usize, ColId)| index.columns.iter().position(|c| c == ordinal);
+        // The row id makes every row different.
+        let places: Option<Vec<usize>> = access.columns.iter().map(place).collect();
+        let (Some(places), None, true) = (places, access.rowid, access.covering) else {
+            return plan.clone();
+        };
+        if access.filter.iter().any(Scalar::is_volatile) {
+            return plan.clone();
+        }
+        let leading = places.iter().map(|at| at + 1).max().unwrap_or(0);
+        let free = access.columns.iter().filter(|(_, id)| !plan.order.fixed.contains(id));
+        // A key column that nobody asked for still tells rows apart.
+        let unknown = (leading - places.len()) as i32;
+        let values = free.map(|(_, id)| self.estimate(|e| e.distinct(*id))).product::<f64>();
+        let rows = (values * 10f64.powi(unknown)).min(plan.rows).max(plan.rows.min(1.0));
+
+        let tree = self.shapes.get(&index.root).copied().unwrap_or_default();
+        let jump = f64::from(tree.height) * 8.0 * OPERATOR + 16.0 * OPERATOR;
+        let jumping = rows * (jump + ROW) + touched(tree.leaves, rows) * RANDOM_PAGE;
+        let walking = plan.cost - (plan.rows - rows) * ROW * 0.7;
+        let cost = walking.min(jumping).max(plan.startup);
+        let op = Op::Scan(Access { once: true, ..access.clone() });
+        let once = make(op, plan.columns.clone(), rows, plan.startup, cost, plan.order.clone());
+        self.consider(&format!("Read {}", access.alias), &once);
+        once
     }
 
     fn hash_aggregate(
@@ -1660,6 +1700,18 @@ fn flatten<'l>(plan: &'l Logical, leaves: &mut Vec<&'l Logical>, conditions: &mu
 
 fn make(op: Op, columns: Vec<ColId>, rows: f64, startup: f64, cost: f64, order: Order) -> Plan {
     Arc::new(Physical { op, columns, rows, startup, cost, order })
+}
+
+/// Whether an aggregation gives the same for rows that come more than once.
+fn ignores_repeats(groups: &[(ColId, Scalar)], aggregates: &[(ColId, Aggregate)]) -> bool {
+    use AggregateFunction::{BoolAnd, BoolOr, Max, Min};
+    groups.iter().all(|(_, expr)| !expr.is_volatile())
+        && aggregates.iter().all(|(_, a)| {
+            let (Some(arg), filter) = (&a.arg, &a.filter) else { return false };
+            (a.distinct || matches!(a.function, Min | Max | BoolAnd | BoolOr))
+                && !arg.is_volatile()
+                && !filter.as_ref().is_some_and(Scalar::is_volatile)
+        })
 }
 
 fn ids<T>(list: &[(ColId, T)]) -> Vec<ColId> {
@@ -1901,6 +1953,9 @@ impl Access {
         }
         if self.reverse {
             text.push_str(" backwards");
+        }
+        if self.once {
+            text.push_str(", without repeats");
         }
         if let Some(ranges) = &self.ranges {
             let key = match &self.index {

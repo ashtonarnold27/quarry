@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use compare::{compare, prepared_rows, quarry_rows, sqlite, sqlite_rows};
 use quarry::Database;
 
-const QUERIES: [(&str, &str); 14] = [
+const QUERIES: [(&str, &str); 15] = [
     ("Look up one row by key", "SELECT * FROM tickets WHERE id = 31415"),
     ("Look up 13 rows by index", "SELECT id, price FROM tickets WHERE passenger = 900"),
     ("Filter 40,000 rows", "SELECT count(*) FROM tickets WHERE price > 100 AND class = 'sleeper'"),
@@ -41,6 +41,7 @@ const QUERIES: [(&str, &str); 14] = [
         "SELECT count(*) FROM passengers p WHERE NOT EXISTS (SELECT 1 FROM tickets t WHERE t.passenger = p.id AND t.class = 'suite')",
     ),
     ("Count distinct", "SELECT count(DISTINCT passenger) FROM tickets"),
+    ("Distinct values, often repeated", "SELECT DISTINCT leg FROM trips"),
     (
         "Window over 8,000 rows",
         "SELECT day, sum(delay) OVER (PARTITION BY train ORDER BY day) FROM trips",
