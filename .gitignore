@@ -7,3 +7,9 @@ playwright-report
 *.quarry
 *.quarry-wal
 .DS_Store
+
+/web/node_modules
+/web/dist
+/web/src/engine/pkg
+/web/test-results
+/web/playwright-report

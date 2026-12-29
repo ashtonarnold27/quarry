@@ -111,6 +111,8 @@ impl CrashLab {
         let transfers = number(connection, "SELECT count(*) FROM transfers")?;
         let total = number(connection, "SELECT sum(balance) FROM accounts")?;
         let lost = (self.reported - transfers).max(0);
+        // Commits that reached the disk, although nobody was told.
+        let unreported = (transfers - self.reported).max(0);
         self.reported = transfers;
         Ok(object! {
             commits: recovery.commits,
@@ -119,6 +121,7 @@ impl CrashLab {
             bytes: found,
             transfers: transfers as f64,
             lost: lost as f64,
+            unreported: unreported as f64,
             total: total as f64,
             damage: check,
         })
