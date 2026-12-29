@@ -1,0 +1,704 @@
+//! Databases, connections and transactions.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use crate::catalog::{self, Catalog, Table};
+use crate::change::{Changes, Updated, check_table};
+use crate::error::{Result, err, fail};
+use crate::exec::RunOptions;
+use crate::exec::build::{Execution, Measured};
+use crate::exec::eval::Env;
+use crate::explain::Report;
+use crate::plan::bind::{Binder, BoundQuery};
+use crate::plan::physical::{PlannerOptions, plan};
+use crate::plan::stats::TableStats;
+use crate::plan::{ColId, Scalar};
+use crate::schema;
+use crate::sql::ast::*;
+use crate::sql::parse;
+use crate::storage::btree::BTree;
+use crate::storage::file::{DiskFile, MemoryFile, Storage};
+use crate::storage::pager::{Pager, PagerOptions};
+use crate::storage::txn::Txn;
+use crate::storage::wal::Recovery;
+use crate::util::Rng;
+use crate::value::{Row, Type, Value};
+
+type Newest = Option<(u32, Arc<Catalog>)>;
+
+/// An open database. Clones share it, and each thread can have its own
+/// [`Connection`].
+#[derive(Clone)]
+pub struct Database {
+    pager: Arc<Pager>,
+    /// The newest committed catalog and its version, so that each transaction
+    /// does not have to read it again.
+    catalog: Arc<Mutex<Newest>>,
+    recovery: Recovery,
+}
+
+impl Database {
+    pub fn in_memory() -> Self {
+        let files = (MemoryFile::default(), MemoryFile::default());
+        Self::open_on(Box::new(files.0), Box::new(files.1), PagerOptions::default())
+            .expect("nothing can go wrong in memory")
+    }
+
+    /// Opens a file, or creates it. The log lies next to it.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let database = DiskFile::open(path)?;
+        let wal = DiskFile::open(Path::new(&wal))?;
+        Self::open_on(Box::new(database), Box::new(wal), PagerOptions::default())
+    }
+
+    pub fn open_on(
+        database: Box<dyn Storage>,
+        wal: Box<dyn Storage>,
+        options: PagerOptions,
+    ) -> Result<Self> {
+        let (pager, recovery) = Pager::open(database, wal, options)?;
+        let database =
+            Self { pager: Arc::new(pager), catalog: Arc::new(Mutex::new(None)), recovery };
+        // Reads the header, so that a wrong file is refused at once.
+        Session::begin(&database)?;
+        Ok(database)
+    }
+
+    pub fn connect(&self) -> Connection {
+        Connection {
+            database: self.clone(),
+            session: None,
+            planner: PlannerOptions::default(),
+            max_steps: u64::MAX,
+            seed: 0,
+        }
+    }
+
+    pub fn pager(&self) -> &Arc<Pager> {
+        &self.pager
+    }
+
+    /// What was found in the log when the database was opened.
+    pub fn recovery(&self) -> Recovery {
+        self.recovery
+    }
+
+    /// The database as it is now, to look around in it.
+    pub fn snapshot(&self) -> Result<(Txn, Arc<Catalog>)> {
+        let session = Session::begin(self)?;
+        Ok((session.txn, session.catalog))
+    }
+
+    /// Checks every tree, every index and that each page has one owner. Gives
+    /// the number of rows.
+    pub fn check(&self) -> Result<u64> {
+        let (txn, catalog) = self.snapshot()?;
+        let mut owner = vec![false; txn.meta.page_count as usize];
+        let mut own = |page: u32| -> Result<()> {
+            match owner.get_mut(page as usize) {
+                Some(owned) if !*owned => *owned = true,
+                Some(_) => fail!(Corrupt, "page {page} is used twice"),
+                None => fail!(Corrupt, "page {page} is past the end"),
+            }
+            Ok(())
+        };
+        own(0)?;
+        let mut rows = 0;
+        let mut trees = Vec::new();
+        if txn.meta.catalog != 0 {
+            trees.push(BTree { root: txn.meta.catalog });
+        }
+        for table in catalog.tables.values() {
+            rows += check_table(&txn, table)?;
+            trees.push(table.tree());
+            trees.extend(table.indexes.iter().map(|i| i.tree()));
+        }
+        for tree in trees {
+            for (page, _) in tree.pages(&txn)? {
+                own(page)?;
+            }
+        }
+        let mut free = txn.meta.free_list;
+        while free != 0 {
+            own(free)?;
+            free = txn.read(free)?.link();
+        }
+        if txn.meta.page_count > 1
+            && let Some(lost) = owner.iter().position(|owned| !owned)
+        {
+            fail!(Corrupt, "page {lost} belongs to nothing");
+        }
+        Ok(rows)
+    }
+}
+
+/// A transaction with the catalog that it sees.
+struct Session {
+    txn: Txn,
+    catalog: Arc<Catalog>,
+    /// Named savepoints, with the catalog at that time.
+    savepoints: Vec<(String, Arc<Catalog>)>,
+}
+
+impl Session {
+    fn begin(database: &Database) -> Result<Self> {
+        let txn = Txn::begin(&database.pager)?;
+        let version = txn.meta.schema_version;
+        let mut newest = database.catalog.lock().expect("no panic while locked");
+        let catalog = match &*newest {
+            Some((known, catalog)) if *known == version => catalog.clone(),
+            _ => {
+                let catalog = Arc::new(Catalog::load(&txn)?);
+                *newest = Some((version, catalog.clone()));
+                catalog
+            }
+        };
+        Ok(Self { txn, catalog, savepoints: Vec::new() })
+    }
+
+    fn commit(self, database: &Database) -> Result<()> {
+        let (version, catalog) = (self.txn.meta.schema_version, self.catalog);
+        let wrote = self.txn.is_writing();
+        self.txn.commit()?;
+        if wrote {
+            *database.catalog.lock().expect("no panic while locked") = Some((version, catalog));
+        }
+        Ok(())
+    }
+
+    /// Runs a change that either happens completely or not at all.
+    fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.txn.begin_write()?;
+        self.txn.savepoint()?;
+        let catalog = self.catalog.clone();
+        let result = f(self);
+        if result.is_ok() {
+            self.txn.release();
+        } else {
+            self.txn.rollback_to_savepoint();
+            self.catalog = catalog;
+        }
+        result
+    }
+}
+
+/// A column of a result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Field {
+    pub name: String,
+    /// None if every value is `NULL`.
+    pub ty: Option<Type>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Rows {
+        fields: Vec<Field>,
+        rows: Vec<Row>,
+    },
+    /// Rows added, changed or removed.
+    Changed(u64),
+    /// What a statement without a result did.
+    Done(String),
+}
+
+impl Outcome {
+    pub fn rows(self) -> Vec<Row> {
+        match self {
+            Self::Rows { rows, .. } => rows,
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// How to run one statement.
+#[derive(Clone, Copy, Default)]
+pub struct Watch<'a> {
+    pub clock: Option<&'a dyn Fn() -> f64>,
+    /// How many events to record for a replay.
+    pub trace: usize,
+}
+
+/// Runs statements, one transaction at a time.
+pub struct Connection {
+    database: Database,
+    /// The open transaction, if `BEGIN` started one.
+    session: Option<Session>,
+    pub planner: PlannerOptions,
+    /// Rows that a query may look at before it is stopped.
+    pub max_steps: u64,
+    seed: u64,
+}
+
+/// For expressions outside of queries.
+struct RowEnv(RefCell<Rng>);
+
+impl Env for RowEnv {
+    fn outer(&self, _: usize) -> Value {
+        unreachable!("there is no outer query")
+    }
+
+    fn subplan(&self, _: usize, _: &[Value]) -> Result<Value> {
+        unreachable!("subqueries were refused")
+    }
+
+    fn random(&self) -> f64 {
+        (self.0.borrow_mut().next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+impl Connection {
+    pub fn database(&self) -> &Database {
+        &self.database
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Whether this connection holds the permit to write.
+    pub fn is_writing(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.txn.is_writing())
+    }
+
+    /// The commit that an open transaction sees, once it has started to read.
+    pub fn snapshot_of(&self) -> Option<u64> {
+        self.session.as_ref().map(|s| s.txn.snapshot())
+    }
+
+    /// Runs one or more statements. Stops at the first error.
+    pub fn execute(&mut self, sql: &str) -> Result<Vec<Outcome>> {
+        self.execute_with(sql, &[])
+    }
+
+    /// Runs statements with values for `$1`, `$2` and so on.
+    pub fn execute_with(&mut self, sql: &str, params: &[Value]) -> Result<Vec<Outcome>> {
+        let mut outcomes = Vec::new();
+        for (statement, _) in parse(sql)? {
+            outcomes.push(self.run(&statement, params, Watch::default())?.0);
+        }
+        Ok(outcomes)
+    }
+
+    /// Runs statements and gives the rows of the last one.
+    pub fn query(&mut self, sql: &str) -> Result<Vec<Row>> {
+        Ok(self.execute(sql)?.pop().map_or_else(Vec::new, Outcome::rows))
+    }
+
+    /// Runs one statement. If it has a plan, tells how it went.
+    pub fn run(
+        &mut self,
+        statement: &Statement,
+        params: &[Value],
+        watch: Watch,
+    ) -> Result<(Outcome, Option<Report>)> {
+        self.seed = self.seed.wrapping_add(1);
+        if let Some(message) = self.control(statement)? {
+            return Ok((Outcome::Done(message), None));
+        }
+        // Outside of BEGIN and COMMIT every statement is its own transaction.
+        let alone = self.session.is_none();
+        let mut session = match self.session.take() {
+            Some(session) => session,
+            None => Session::begin(&self.database)?,
+        };
+        let runner = Runner {
+            params,
+            watch,
+            planner: self.planner,
+            max_steps: self.max_steps,
+            seed: self.seed,
+        };
+        let result = runner.run(&mut session, statement);
+        if alone {
+            if result.is_ok() {
+                session.commit(&self.database)?;
+            }
+        } else {
+            self.session = Some(session);
+        }
+        result
+    }
+
+    /// Statements about transactions.
+    fn control(&mut self, statement: &Statement) -> Result<Option<String>> {
+        let none =
+            || err!(Transaction, "there is no open transaction").hint("start one with BEGIN");
+        Ok(Some(match statement {
+            Statement::Begin { immediate } => {
+                if self.session.is_some() {
+                    fail!(Transaction, "a transaction is open already");
+                }
+                let mut session = Session::begin(&self.database)?;
+                if *immediate {
+                    session.txn.begin_write()?;
+                }
+                self.session = Some(session);
+                "Began a transaction".into()
+            }
+            Statement::Commit => {
+                let session = self.session.take().ok_or_else(none)?;
+                session.commit(&self.database)?;
+                "Committed".into()
+            }
+            Statement::Rollback { to: None } => {
+                self.session.take().ok_or_else(none)?;
+                "Rolled back".into()
+            }
+            Statement::Savepoint(name) => {
+                let session = self.session.as_mut().ok_or_else(none)?;
+                session.txn.begin_write()?;
+                session.txn.savepoint()?;
+                session.savepoints.push((name.name.clone(), session.catalog.clone()));
+                format!("Set savepoint {name}")
+            }
+            Statement::Rollback { to: Some(name) } | Statement::Release(name) => {
+                let session = self.session.as_mut().ok_or_else(none)?;
+                let at = session.savepoints.iter().rposition(|(n, _)| *n == name.name);
+                let at = at.ok_or_else(|| {
+                    err!(Transaction, "there is no savepoint {name}").at(name.span)
+                })?;
+                let newer = session.savepoints.split_off(at);
+                if matches!(statement, Statement::Release(_)) {
+                    newer.iter().for_each(|_| session.txn.release());
+                    return Ok(Some(format!("Released savepoint {name}")));
+                }
+                newer.iter().for_each(|_| session.txn.rollback_to_savepoint());
+                let (name, catalog) = newer.into_iter().next().expect("it was found");
+                // The savepoint stays, to be used again.
+                session.catalog = catalog.clone();
+                session.txn.savepoint()?;
+                let done = format!("Rolled back to {name}");
+                session.savepoints.push((name, catalog));
+                done
+            }
+            Statement::Checkpoint => {
+                if self.session.is_some() {
+                    fail!(Transaction, "CHECKPOINT cannot run inside a transaction");
+                }
+                match self.database.pager.checkpoint()? {
+                    Some(pages) => format!("Moved {pages} pages into the database file"),
+                    None => fail!(Busy, "another transaction still reads an older snapshot"),
+                }
+            }
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// Everything about how to run one statement.
+struct Runner<'a> {
+    params: &'a [Value],
+    watch: Watch<'a>,
+    planner: PlannerOptions,
+    max_steps: u64,
+    seed: u64,
+}
+
+impl Runner<'_> {
+    fn run(
+        &self,
+        session: &mut Session,
+        statement: &Statement,
+    ) -> Result<(Outcome, Option<Report>)> {
+        match statement {
+            Statement::Query(query) => {
+                let mut binder = Binder::new(&session.catalog, self.params);
+                let bound = binder.query(query)?;
+                let (rows, fields, report) = self.query(&session.txn, bound, binder)?;
+                Ok((Outcome::Rows { fields, rows }, Some(report)))
+            }
+            Statement::Explain { analyze, statement } => self.explain(session, *analyze, statement),
+            Statement::Insert(insert) => session.atomically(|s| self.insert(s, insert)),
+            Statement::Update(update) => session.atomically(|s| self.update(s, update)),
+            Statement::Delete(delete) => session.atomically(|s| self.delete(s, delete)),
+            Statement::Analyze(name) => session.atomically(|s| {
+                let names = match name {
+                    Some(name) => vec![s.catalog.table(name)?.name.clone()],
+                    None => s.catalog.tables.keys().cloned().collect(),
+                };
+                let catalog = Arc::make_mut(&mut s.catalog);
+                for name in &names {
+                    let table = catalog.table_mut(&Ident::new(name))?;
+                    let stats = TableStats::collect(&s.txn, table)?;
+                    catalog::save_stats(&mut s.txn, name, &stats)?;
+                    table.stats = Some(Arc::new(stats));
+                }
+                let s = if names.len() == 1 { "" } else { "s" };
+                Ok((Outcome::Done(format!("Analyzed {} table{s}", names.len())), None))
+            }),
+            _ => session.atomically(|s| {
+                let (catalog, done) = schema::change(&mut s.txn, &s.catalog, statement)?;
+                s.catalog = Arc::new(catalog);
+                Ok((Outcome::Done(done), None))
+            }),
+        }
+    }
+
+    fn query(
+        &self,
+        txn: &Txn,
+        bound: BoundQuery,
+        binder: Binder,
+    ) -> Result<(Vec<Row>, Vec<Field>, Report)> {
+        let outputs: Vec<ColId> = bound.outputs.iter().map(|(_, id)| *id).collect();
+        let columns = binder.columns;
+        let fields = bound
+            .outputs
+            .iter()
+            .map(|(name, id)| Field { name: name.clone(), ty: columns.get(*id).ty })
+            .collect();
+        let plan = plan(bound.plan, &outputs, columns, txn, self.planner)?;
+        let options = RunOptions {
+            clock: self.watch.clock,
+            trace: self.watch.trace,
+            max_steps: self.max_steps,
+            seed: self.seed,
+        };
+        let mut execution = Execution::new(&plan, &outputs, txn, options);
+        let mut rows = Vec::new();
+        while let Some(row) = execution.next_row()? {
+            rows.push(row);
+        }
+        let measured: Measured = execution.finish();
+        let measured = self.watch.clock.is_some().then_some(measured);
+        Ok((rows, fields, Report { plan, measured }))
+    }
+
+    fn explain(
+        &self,
+        session: &mut Session,
+        analyze: bool,
+        statement: &Statement,
+    ) -> Result<(Outcome, Option<Report>)> {
+        let catalog = session.catalog.clone();
+        let report = if analyze {
+            // Measuring needs a clock. Without one, count but do not time.
+            const STILL: fn() -> f64 = || 0.0;
+            let clock = self.watch.clock.unwrap_or(&STILL);
+            let runner = Runner { watch: Watch { clock: Some(clock), ..self.watch }, ..*self };
+            runner.run(session, statement)?.1
+        } else {
+            let mut binder = Binder::new(&catalog, self.params);
+            let bound = match statement {
+                Statement::Query(query) => Some(binder.query(query)?),
+                Statement::Insert(insert) => {
+                    let table = catalog.table(&insert.table)?;
+                    let targets = insert_targets(table, &insert.columns)?;
+                    Some(binder.insert_source(table, &targets, &insert.source)?)
+                }
+                Statement::Update(u) => {
+                    let table = catalog.table(&u.table)?;
+                    Some(binder.target(table, u.alias.as_ref(), u.filter.as_ref(), &u.set)?.0)
+                }
+                Statement::Delete(d) => {
+                    let table = catalog.table(&d.table)?;
+                    Some(binder.target(table, d.alias.as_ref(), d.filter.as_ref(), &[])?.0)
+                }
+                _ => None,
+            };
+            match bound {
+                Some(bound) => {
+                    let outputs: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
+                    let columns = binder.columns;
+                    let plan = plan(bound.plan, &outputs, columns, &session.txn, self.planner)?;
+                    Some(Report { plan, measured: None })
+                }
+                None => None,
+            }
+        };
+        let Some(report) = report else {
+            fail!(Unsupported, "this statement has no plan to explain");
+        };
+        let rows = report.lines().into_iter().map(|line| vec![Value::text(line)]).collect();
+        let fields = vec![Field { name: "plan".into(), ty: Some(Type::Text) }];
+        Ok((Outcome::Rows { fields, rows }, Some(report)))
+    }
+
+    fn env(&self) -> RowEnv {
+        RowEnv(RefCell::new(Rng::new(!self.seed)))
+    }
+
+    fn insert(&self, session: &mut Session, insert: &Insert) -> Result<(Outcome, Option<Report>)> {
+        let catalog = session.catalog.clone();
+        let table = catalog.table(&insert.table)?.clone();
+        let targets = insert_targets(&table, &insert.columns)?;
+        let mut binder = Binder::new(&catalog, self.params);
+        let returning = binder.returning(&table, None, &insert.returning)?;
+        let conflict = match &insert.on_conflict {
+            Some(conflict) => Some(bind_conflict(&mut binder, &table, conflict)?),
+            None => None,
+        };
+        let bound = binder.insert_source(&table, &targets, &insert.source)?;
+        // Read everything before writing anything: the source may be the table
+        // itself.
+        let (sources, _, report) = self.query(&session.txn, bound, binder)?;
+        let env = self.env();
+        let mut changes = Changes::new(&mut session.txn, catalog.clone(), &env);
+        let mut changed = Vec::new();
+        for source in sources {
+            let mut row: Row = table.columns.iter().map(|c| c.default.clone()).collect();
+            for (&target, value) in targets.iter().zip(source) {
+                row[target] = value;
+            }
+            if let Some((columns, set, filter)) = &conflict
+                && let Some((rowid, old)) = changes.find_clash(&table, &row, columns.as_deref())?
+            {
+                let both = [&old[..], &row].concat();
+                if set.is_empty() || !is_true(filter.as_ref(), &both, &env)? {
+                    continue;
+                }
+                let mut new = old.clone();
+                for (column, expr) in set {
+                    new[*column] = expr.eval(&both, &env)?;
+                }
+                let mut update = [Updated { rowid, old, new }];
+                changes.update(&table, &mut update)?;
+                let [update] = update;
+                changed.push(update.new);
+                continue;
+            }
+            changes.insert(&table, &mut row)?;
+            changed.push(row);
+        }
+        changes.finish()?;
+        Ok((self.outcome(&table, returning, &changed, &env)?, Some(report)))
+    }
+
+    fn update(&self, session: &mut Session, update: &Update) -> Result<(Outcome, Option<Report>)> {
+        let catalog = session.catalog.clone();
+        let table = catalog.table(&update.table)?.clone();
+        let mut binder = Binder::new(&catalog, self.params);
+        let alias = update.alias.as_ref();
+        let returning = binder.returning(&table, alias, &update.returning)?;
+        let (bound, targets) = binder.target(&table, alias, update.filter.as_ref(), &update.set)?;
+        let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+        let width = table.columns.len();
+        let mut changed = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let values = row.split_off(1 + width);
+            let old = row.split_off(1);
+            let mut new = old.clone();
+            targets.iter().zip(values).for_each(|(&column, value)| new[column] = value);
+            changed.push(Updated { rowid: rowid_of(&row)?, old, new });
+        }
+        let env = self.env();
+        let mut changes = Changes::new(&mut session.txn, catalog, &env);
+        changes.update(&table, &mut changed)?;
+        changes.finish()?;
+        let rows: Vec<_> = changed.into_iter().map(|change| change.new).collect();
+        Ok((self.outcome(&table, returning, &rows, &env)?, Some(report)))
+    }
+
+    fn delete(&self, session: &mut Session, delete: &Delete) -> Result<(Outcome, Option<Report>)> {
+        let catalog = session.catalog.clone();
+        let table = catalog.table(&delete.table)?.clone();
+        let mut binder = Binder::new(&catalog, self.params);
+        let alias = delete.alias.as_ref();
+        let returning = binder.returning(&table, alias, &delete.returning)?;
+        let (bound, _) = binder.target(&table, alias, delete.filter.as_ref(), &[])?;
+        let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+        let env = self.env();
+        let mut changes = Changes::new(&mut session.txn, catalog, &env);
+        let mut removed = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let old = row.split_off(1);
+            changes.delete(&table, rowid_of(&row)?, old.clone())?;
+            removed.push(old);
+        }
+        changes.finish()?;
+        Ok((self.outcome(&table, returning, &removed, &env)?, Some(report)))
+    }
+
+    fn outcome(
+        &self,
+        table: &Table,
+        returning: Vec<(String, Scalar)>,
+        rows: &[Row],
+        env: &dyn Env,
+    ) -> Result<Outcome> {
+        if returning.is_empty() {
+            return Ok(Outcome::Changed(rows.len() as u64));
+        }
+        let mut results: Vec<Row> = Vec::with_capacity(rows.len());
+        for row in rows {
+            results.push(returning.iter().map(|(_, e)| e.eval(row, env)).collect::<Result<_>>()?);
+        }
+        let fields = returning.into_iter().enumerate().map(|(i, (name, expr))| {
+            let ty = match expr {
+                Scalar::Slot(slot) => Some(table.columns[slot].ty),
+                _ => results.iter().find_map(|row| row[i].type_of()),
+            };
+            Field { name, ty }
+        });
+        Ok(Outcome::Rows { fields: fields.collect(), rows: results })
+    }
+}
+
+fn is_true(filter: Option<&Scalar>, row: &[Value], env: &dyn Env) -> Result<bool> {
+    filter.map_or(Ok(true), |filter| filter.is_true(row, env))
+}
+
+fn rowid_of(row: &[Value]) -> Result<i64> {
+    match row[0] {
+        Value::Integer(id) => Ok(id),
+        _ => Err(err!(Corrupt, "a row has no id")),
+    }
+}
+
+fn insert_targets(table: &Table, columns: &[Ident]) -> Result<Vec<usize>> {
+    if columns.is_empty() {
+        return Ok((0..table.columns.len()).collect());
+    }
+    let mut targets = Vec::new();
+    for name in columns {
+        let column = table.column(name)?;
+        if targets.contains(&column) {
+            return Err(err!(Name, "column {name} is named twice").at(name.span));
+        }
+        targets.push(column);
+    }
+    Ok(targets)
+}
+
+/// The key that may clash, the new values and the condition of `DO UPDATE`.
+type BoundConflict = (Option<Vec<usize>>, Vec<(usize, Scalar)>, Option<Scalar>);
+
+fn bind_conflict(
+    binder: &mut Binder,
+    table: &Arc<Table>,
+    conflict: &OnConflict,
+) -> Result<BoundConflict> {
+    let columns = if conflict.columns.is_empty() {
+        None
+    } else {
+        let columns = insert_targets(table, &conflict.columns)?;
+        let same =
+            |key: &[usize]| key.len() == columns.len() && key.iter().all(|c| columns.contains(c));
+        if !same(&table.primary_key) && !table.indexes.iter().any(|i| i.unique && same(&i.columns))
+        {
+            let shown = table.column_names(&columns);
+            return Err(err!(Constraint, "{}.{shown} is not a unique key", table.name)
+                .at(conflict.columns[0].span));
+        }
+        Some(columns)
+    };
+    let mut exprs = Vec::new();
+    let mut targets = Vec::new();
+    for (name, expr) in &conflict.set {
+        let column = table.column(name)?;
+        targets.push(column);
+        exprs.push((expr, Some(table.columns[column].ty)));
+    }
+    if let Some(filter) = &conflict.filter {
+        exprs.push((filter, Some(Type::Boolean)));
+    }
+    let mut bound = binder.row_exprs(table, Some("excluded"), &exprs, "ON CONFLICT")?;
+    let filter = if conflict.filter.is_some() { bound.pop() } else { None };
+    Ok((columns, targets.into_iter().zip(bound).collect(), filter))
+}

@@ -1,0 +1,437 @@
+//! `CREATE`, `ALTER` and `DROP`.
+
+use std::sync::Arc;
+
+use crate::catalog::{self, Catalog, Index, Table, View};
+use crate::change::{bind_checks, build_index, parent_columns};
+use crate::codec::key_rowid;
+use crate::error::{Result, err, fail};
+use crate::exec::eval::NoEnv;
+use crate::plan::bind::Binder;
+use crate::sql::ast::*;
+use crate::storage::btree::BTree;
+use crate::storage::txn::Txn;
+use crate::value::Value;
+
+/// Runs a statement that changes the catalog. Gives the new catalog and what
+/// was done.
+pub fn change(
+    txn: &mut Txn,
+    catalog: &Catalog,
+    statement: &Statement,
+) -> Result<(Catalog, String)> {
+    let mut catalog = catalog.clone();
+    if txn.meta.catalog == 0 {
+        txn.meta.catalog = BTree::create(txn)?.root;
+    }
+    let done = match statement {
+        Statement::CreateTable(definition) => create_table(txn, &mut catalog, definition)?,
+        Statement::CreateIndex(definition) => create_index(txn, &mut catalog, definition)?,
+        Statement::CreateView(definition) => {
+            catalog.check_free(&definition.name)?;
+            let bound = Binder::new(&catalog, &[]).query(&definition.query)?;
+            if !definition.columns.is_empty() && definition.columns.len() != bound.outputs.len() {
+                let count = bound.outputs.len();
+                return Err(err!(Name, "the view has {count} columns; name all or none of them")
+                    .at(definition.name.span));
+            }
+            let view = View::from_definition(definition);
+            catalog::save_view(txn, &view)?;
+            let done = format!("Created view {}", view.name);
+            catalog.views.insert(view.name.clone(), Arc::new(view));
+            done
+        }
+        Statement::Drop { kind, name, if_exists } => {
+            drop_object(txn, &mut catalog, *kind, name, *if_exists)?
+        }
+        Statement::AlterTable { table, change } => alter(txn, &mut catalog, table, change)?,
+        other => unreachable!("{other} does not change the catalog"),
+    };
+    Ok((catalog, done))
+}
+
+fn create_table(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateTable) -> Result<String> {
+    let name = &definition.name;
+    if definition.if_not_exists && catalog.tables.contains_key(&name.name) {
+        return Ok(format!("Table {name} exists already"));
+    }
+    catalog.check_free(name)?;
+    if name.name.starts_with("quarry_") {
+        return Err(err!(Name, "names that begin with quarry_ are reserved").at(name.span));
+    }
+    let mut definition = definition.clone();
+    definition.if_not_exists = false;
+    let mut table = Table::from_definition(&definition, 0)?;
+    table.root = BTree::create(txn)?.root;
+
+    for key in table.unique_keys()? {
+        let ending = if key == table.primary_key {
+            "pkey".into()
+        } else {
+            format!(
+                "{}_key",
+                key.iter().map(|&i| &*table.columns[i].name).collect::<Vec<_>>().join("_")
+            )
+        };
+        let base = format!("{}_{ending}", table.name);
+        let taken = |name: &str| {
+            catalog.index(name).is_some()
+                || catalog.tables.contains_key(name)
+                || table.indexes.iter().any(|i| i.name == name)
+        };
+        let mut index_name = base.clone();
+        let mut number = 1;
+        while taken(&index_name) {
+            number += 1;
+            index_name = format!("{base}{number}");
+        }
+        let index = Index {
+            name: index_name,
+            table: table.name.clone(),
+            root: BTree::create(txn)?.root,
+            columns: key,
+            unique: true,
+            automatic: true,
+        };
+        table.indexes.push(Arc::new(index));
+    }
+    let table = Arc::new(table);
+    bind_checks(catalog, &table)?;
+    catalog.tables.insert(table.name.clone(), table.clone());
+    check_foreign_keys(catalog, &table)?;
+    catalog::save_table(txn, &table)?;
+    for index in &table.indexes {
+        catalog::save_index(txn, &table, index)?;
+    }
+    Ok(format!("Created table {}", table.name))
+}
+
+/// Each foreign key must point at columns that are unique, and of the same
+/// types.
+fn check_foreign_keys(catalog: &Catalog, table: &Table) -> Result<()> {
+    for key in &table.foreign_keys {
+        let Some(parent) = catalog.tables.get(&key.parent) else {
+            return Err(catalog.table(&Ident::new(&key.parent)).expect_err("it is missing"));
+        };
+        let columns = parent_columns(parent, key)?;
+        let shown = parent.column_names(&columns);
+        let same = |other: &[usize]| {
+            other.len() == columns.len() && other.iter().all(|c| columns.contains(c))
+        };
+        let unique = same(&parent.primary_key)
+            || parent.indexes.iter().any(|i| i.unique && same(&i.columns));
+        if columns.is_empty() || !unique {
+            let what = if shown.is_empty() {
+                "no primary key".into()
+            } else {
+                format!("no unique key on ({shown})")
+            };
+            fail!(Constraint, "a foreign key cannot refer to {}, which has {what}", parent.name);
+        }
+        if columns.len() != key.columns.len() {
+            fail!(Constraint, "the foreign key to {} needs {} columns", parent.name, columns.len());
+        }
+        for (&own, &other) in key.columns.iter().zip(&columns) {
+            let (own, other) = (&table.columns[own], &parent.columns[other]);
+            if own.ty != other.ty {
+                fail!(
+                    Type,
+                    "{}.{} is {} but refers to {}.{}, which is {}",
+                    table.name,
+                    own.name,
+                    own.ty,
+                    parent.name,
+                    other.name,
+                    other.ty
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_index(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateIndex) -> Result<String> {
+    let name = &definition.name;
+    if definition.if_not_exists && catalog.index(&name.name).is_some() {
+        return Ok(format!("Index {name} exists already"));
+    }
+    catalog.check_free(name)?;
+    let table = catalog.table_mut(&definition.table)?;
+    let mut columns = Vec::new();
+    for column in &definition.columns {
+        let ordinal = table.column(column)?;
+        if columns.contains(&ordinal) {
+            return Err(err!(Name, "column {column} is named twice").at(column.span));
+        }
+        columns.push(ordinal);
+    }
+    let index = Index {
+        name: name.name.clone(),
+        table: table.name.clone(),
+        root: BTree::create(txn)?.root,
+        columns,
+        unique: definition.unique,
+        automatic: false,
+    };
+    build_index(txn, table, &index)?;
+    catalog::save_index(txn, table, &index)?;
+    table.indexes.push(Arc::new(index));
+    Ok(format!("Created index {}", name.name))
+}
+
+fn drop_object(
+    txn: &mut Txn,
+    catalog: &mut Catalog,
+    kind: ObjectKind,
+    name: &Ident,
+    if_exists: bool,
+) -> Result<String> {
+    let key = &name.name;
+    let exists = match kind {
+        ObjectKind::Table => catalog.tables.contains_key(key),
+        ObjectKind::Index => catalog.index(key).is_some(),
+        ObjectKind::View => catalog.views.contains_key(key),
+    };
+    if !exists {
+        if if_exists {
+            return Ok(format!("There was no {} {name}", kind.name()));
+        }
+        return Err(err!(Name, "there is no {} {name}", kind.name()).at(name.span));
+    }
+    match kind {
+        ObjectKind::Table => {
+            let users = catalog.children(key);
+            if let Some((child, _)) = users.iter().find(|(child, _)| child.name != *key) {
+                let error = err!(Constraint, "{} has a foreign key to {name}", child.name);
+                return Err(error.at(name.span).hint(format!("drop {} first", child.name)));
+            }
+            let table = catalog.tables.remove(key).expect("it exists");
+            for index in &table.indexes {
+                index.tree().destroy(txn)?;
+                catalog::remove(txn, "index", &index.name)?;
+            }
+            table.tree().destroy(txn)?;
+            catalog::remove(txn, "stats", key)?;
+        }
+        ObjectKind::Index => {
+            let index = catalog.index(key).expect("it exists").clone();
+            if index.automatic {
+                let error = err!(Constraint, "a constraint of {} needs index {name}", index.table);
+                return Err(error.at(name.span));
+            }
+            index.tree().destroy(txn)?;
+            let table = catalog.table_mut(&Ident::new(&index.table))?;
+            table.indexes.retain(|i| i.name != index.name);
+        }
+        ObjectKind::View => drop(catalog.views.remove(key)),
+    }
+    catalog::remove(txn, kind.name(), key)?;
+    Ok(format!("Dropped {} {name}", kind.name()))
+}
+
+fn alter(
+    txn: &mut Txn,
+    catalog: &mut Catalog,
+    name: &Ident,
+    change: &TableChange,
+) -> Result<String> {
+    let table = catalog.table(name)?.clone();
+    match change {
+        TableChange::AddColumn(column) => add_column(txn, catalog, &table, column),
+        TableChange::RenameTo(new) => {
+            catalog.check_free(new)?;
+            rename(txn, catalog, |definition| {
+                if definition.name == *name {
+                    definition.name = Ident::new(&new.name);
+                }
+                each_reference(definition, |references| {
+                    if references.table == *name {
+                        references.table = Ident::new(&new.name);
+                    }
+                });
+            })?;
+            Ok(format!("Renamed table {name} to {new}"))
+        }
+        TableChange::RenameColumn { from, to } => {
+            table.column(from)?;
+            if table.columns.iter().any(|c| c.name == to.name) {
+                return Err(err!(Name, "{name} already has a column {to}").at(to.span));
+            }
+            let swap = |ident: &mut Ident| {
+                if ident == from {
+                    *ident = Ident::new(&to.name);
+                }
+            };
+            rename(txn, catalog, |definition| {
+                let own = definition.name == *name;
+                if own {
+                    for column in &mut definition.columns {
+                        swap(&mut column.name);
+                        column.check.iter_mut().for_each(|e| rename_in(e, &swap));
+                    }
+                    for constraint in &mut definition.constraints {
+                        match constraint {
+                            TableConstraint::PrimaryKey(names)
+                            | TableConstraint::Unique(names)
+                            | TableConstraint::ForeignKey { columns: names, .. } => {
+                                names.iter_mut().for_each(swap);
+                            }
+                            TableConstraint::Check(expr) => rename_in(expr, &swap),
+                        }
+                    }
+                }
+                each_reference(definition, |references| {
+                    if references.table == *name {
+                        references.columns.iter_mut().for_each(swap);
+                    }
+                });
+            })?;
+            Ok(format!("Renamed column {from} to {to}"))
+        }
+    }
+}
+
+fn add_column(
+    txn: &mut Txn,
+    catalog: &mut Catalog,
+    table: &Arc<Table>,
+    column: &ColumnDef,
+) -> Result<String> {
+    let name = &column.name;
+    if column.primary_key || column.unique {
+        let error = err!(Unsupported, "a new column cannot be unique from the start");
+        return Err(error.at(name.span).hint("add the column, then CREATE UNIQUE INDEX"));
+    }
+    let mut definition = table.definition.clone();
+    definition.columns.push(column.clone());
+    // Old rows are not rewritten. They are read with the default value.
+    let mut new = Table::from_definition(&definition, table.root)?;
+    new.indexes.clone_from(&table.indexes);
+    let default = &new.columns[new.columns.len() - 1].default;
+    let is_empty = {
+        let mut cursor = table.tree().cursor();
+        cursor.first(txn)?;
+        cursor.entry().is_none()
+    };
+    if column.not_null && default.is_null() && !is_empty {
+        let error = err!(Constraint, "{name} cannot be NULL, but existing rows have no value");
+        return Err(error.at(name.span).hint("give the column a DEFAULT"));
+    }
+    if column.references.is_some() && !default.is_null() && !is_empty {
+        let error = err!(Unsupported, "a new foreign key must start as NULL in existing rows");
+        return Err(error.at(name.span));
+    }
+    let new = Arc::new(new);
+    if column.check.is_some() {
+        let checks = bind_checks(catalog, &new)?;
+        let mut cursor = new.tree().cursor();
+        cursor.first(txn)?;
+        while let Some(entry) = cursor.entry() {
+            let row = new.decode_row(key_rowid(entry.key)?, &entry.value(txn)?)?;
+            for (check, text) in &checks {
+                if check.eval(&row, &NoEnv)? == Value::Boolean(false) {
+                    fail!(Constraint, "existing rows do not satisfy CHECK ({text})");
+                }
+            }
+            cursor.next(txn)?;
+        }
+    }
+    // The old statistics do not know the column.
+    catalog::remove(txn, "stats", &table.name)?;
+    catalog::save_table(txn, &new)?;
+    catalog.tables.insert(new.name.clone(), new.clone());
+    check_foreign_keys(catalog, &new)?;
+    Ok(format!("Added column {name} to {}", table.name))
+}
+
+fn each_reference(definition: &mut CreateTable, mut f: impl FnMut(&mut References)) {
+    definition.columns.iter_mut().filter_map(|c| c.references.as_mut()).for_each(&mut f);
+    for constraint in &mut definition.constraints {
+        if let TableConstraint::ForeignKey { references, .. } = constraint {
+            f(references);
+        }
+    }
+}
+
+fn rename_in(expr: &mut Expr, swap: &dyn Fn(&mut Ident)) {
+    let inside = |expr: &mut Expr| rename_in(expr, swap);
+    match &mut expr.kind {
+        ExprKind::Column { name, .. } => swap(name),
+        ExprKind::Literal(_) | ExprKind::Param(_) | ExprKind::Exists(_) | ExprKind::Subquery(_) => {
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::IsNull { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::InQuery { expr, .. } => inside(expr),
+        ExprKind::Binary { left, right, .. } => {
+            inside(left);
+            inside(right);
+        }
+        ExprKind::Like { expr, pattern, .. } => {
+            inside(expr);
+            inside(pattern);
+        }
+        ExprKind::Between { expr, low, high, .. } => {
+            inside(expr);
+            inside(low);
+            inside(high);
+        }
+        ExprKind::InList { expr, list, .. } => {
+            inside(expr);
+            list.iter_mut().for_each(&inside);
+        }
+        ExprKind::Case { operand, branches, otherwise } => {
+            operand.iter_mut().chain(otherwise).for_each(|e| inside(e));
+            for (when, then) in branches {
+                inside(when);
+                inside(then);
+            }
+        }
+        ExprKind::Call(call) => call.args.iter_mut().for_each(&inside),
+    }
+}
+
+/// Rewrites every table definition, and the catalog with them.
+fn rename(
+    txn: &mut Txn,
+    catalog: &mut Catalog,
+    mut change: impl FnMut(&mut CreateTable),
+) -> Result<()> {
+    let works =
+        |catalog: &Catalog, view: &View| Binder::new(catalog, &[]).query(&view.query).map(drop);
+    let working: Vec<_> =
+        catalog.views.values().filter(|v| works(catalog, v).is_ok()).cloned().collect();
+    let old = std::mem::take(&mut catalog.tables);
+    for table in old.values() {
+        let mut definition = table.definition.clone();
+        change(&mut definition);
+        if definition == table.definition {
+            catalog.tables.insert(table.name.clone(), table.clone());
+            continue;
+        }
+        let mut new = Table::from_definition(&definition, table.root)?;
+        new.stats.clone_from(&table.stats);
+        if new.name != table.name {
+            catalog::remove(txn, "table", &table.name)?;
+            catalog::remove(txn, "stats", &table.name)?;
+            if let Some(stats) = &table.stats {
+                catalog::save_stats(txn, &new.name, stats)?;
+            }
+        }
+        catalog::save_table(txn, &new)?;
+        for index in &table.indexes {
+            let index = Index { table: new.name.clone(), ..(**index).clone() };
+            catalog::save_index(txn, &new, &index)?;
+            new.indexes.push(Arc::new(index));
+        }
+        catalog.tables.insert(new.name.clone(), Arc::new(new));
+    }
+    for view in working {
+        if let Err(error) = works(catalog, &view) {
+            let name = &view.name;
+            return Err(err!(Name, "view {name} would stop working: {}", error.message())
+                .hint(format!("drop view {name} first, and create it again after")));
+        }
+    }
+    Ok(())
+}

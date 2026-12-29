@@ -93,9 +93,13 @@ impl Error {
         Self(Box::new(Details { kind, message: message.into(), span: None, hint: None }))
     }
 
+    /// Says where in the text the mistake is, unless that is known already. An
+    /// empty span at the start means that nobody knows.
     #[must_use]
     pub fn at(mut self, span: Span) -> Self {
-        self.0.span.get_or_insert(span);
+        if span.end > 0 {
+            self.0.span.get_or_insert(span);
+        }
         self
     }
 
