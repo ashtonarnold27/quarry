@@ -81,7 +81,7 @@ enum CteKind {
 }
 
 pub struct Binder<'a> {
-    catalog: &'a Catalog,
+    pub catalog: &'a Catalog,
     params: &'a [Value],
     /// The plan will run again with other parameters, so their values must not
     /// become a part of it. `NULL` may, because it changes types.

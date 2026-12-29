@@ -370,20 +370,30 @@ impl Connection {
     /// and kept until the schema, the statistics or the types of the values
     /// change. It cannot take advantage of the values themselves.
     pub fn run_prepared(&mut self, prepared: &mut Prepared, params: &[Value]) -> Result<Outcome> {
-        let Statement::Query(query) = &prepared.statement else {
-            return Ok(self.run(&prepared.statement, params, Watch::default())?.0);
-        };
-        let known = &mut prepared.known;
+        let Prepared { statement, known } = prepared;
+        let statement = &*statement;
+        if !matches!(statement, Statement::Query(_) | Statement::Update(_) | Statement::Delete(_)) {
+            return Ok(self.run(statement, params, Watch::default())?.0);
+        }
         self.in_session(params, Watch::default(), |runner, session| {
-            let fits = known.as_ref().is_some_and(|k| k.fits(session, runner));
-            if !fits {
-                *known = Some(Known::new(query, session, runner));
-            }
-            let Some(plan) = known.as_ref().and_then(|k| k.plan.as_ref()) else {
-                return Ok(runner.run(session, &Statement::Query(query.clone()))?.0);
+            let done = match statement {
+                Statement::Update(update) => session.atomically(|s| {
+                    let plan = Known::plan(known, statement, s, runner);
+                    runner.update(s, update, plan)
+                }),
+                Statement::Delete(delete) => session.atomically(|s| {
+                    let plan = Known::plan(known, statement, s, runner);
+                    runner.delete(s, delete, plan)
+                }),
+                _ => match Known::plan(known, statement, session, runner) {
+                    Some(plan) => {
+                        let (rows, _) = runner.execute(&session.txn, plan)?;
+                        return Ok(Outcome::Rows { fields: plan.fields.clone(), rows });
+                    }
+                    None => runner.run(session, statement),
+                },
             };
-            let (rows, _) = runner.execute(&session.txn, plan)?;
-            Ok(Outcome::Rows { fields: plan.fields.clone(), rows })
+            Ok(done?.0)
         })
     }
 
@@ -518,17 +528,31 @@ struct Planned {
     plan: QueryPlan,
     outputs: Vec<ColId>,
     fields: Vec<Field>,
+    /// The columns that get the last values of each row, in an `UPDATE`.
+    targets: Vec<usize>,
 }
 
 impl Known {
-    fn new(query: &Query, session: &Session, runner: &Runner) -> Self {
+    fn new(statement: &Statement, session: &Session, runner: &Runner) -> Self {
         let mut binder = Binder::new(&session.catalog, runner.params);
         binder.reusable = true;
         // If this fails, planning with the values succeeds or explains why not.
-        let bound = binder.query(query).ok();
-        let plan = bound.and_then(|bound| runner.plan(&session.txn, bound, binder).ok());
+        let plan = runner.plan_statement(&session.txn, statement, binder).ok();
         let types = runner.params.iter().map(Value::type_of).collect();
         Self { catalog: session.catalog.clone(), planner: runner.planner, types, plan }
+    }
+
+    /// The plan that is known, if it still fits, or else a new one.
+    fn plan<'k>(
+        known: &'k mut Option<Self>,
+        statement: &Statement,
+        session: &Session,
+        runner: &Runner,
+    ) -> Option<&'k Planned> {
+        if !known.as_ref().is_some_and(|k| k.fits(session, runner)) {
+            *known = Some(Self::new(statement, session, runner));
+        }
+        known.as_ref().and_then(|k| k.plan.as_ref())
     }
 
     fn fits(&self, session: &Session, runner: &Runner) -> bool {
@@ -564,8 +588,8 @@ impl Runner<'_> {
             }
             Statement::Explain { analyze, statement } => self.explain(session, *analyze, statement),
             Statement::Insert(insert) => session.atomically(|s| self.insert(s, insert)),
-            Statement::Update(update) => session.atomically(|s| self.update(s, update)),
-            Statement::Delete(delete) => session.atomically(|s| self.delete(s, delete)),
+            Statement::Update(update) => session.atomically(|s| self.update(s, update, None)),
+            Statement::Delete(delete) => session.atomically(|s| self.delete(s, delete, None)),
             Statement::Analyze(name) => session.atomically(|s| {
                 let names = match name {
                     Some(name) => vec![s.catalog.table(name)?.name.clone()],
@@ -603,6 +627,22 @@ impl Runner<'_> {
         }
     }
 
+    fn plan_statement(
+        &self,
+        txn: &Txn,
+        statement: &Statement,
+        mut binder: Binder,
+    ) -> Result<Planned> {
+        let catalog = binder.catalog;
+        let (bound, targets) = match statement {
+            Statement::Query(query) => (binder.query(query)?, Vec::new()),
+            Statement::Update(update) => binder.change(catalog.table(&update.table)?, update)?,
+            Statement::Delete(delete) => binder.removal(catalog.table(&delete.table)?, delete)?,
+            _ => fail!(Unsupported, "this statement has no plan"),
+        };
+        Ok(Planned { targets, ..self.plan(txn, bound, binder)? })
+    }
+
     fn plan(&self, txn: &Txn, bound: BoundQuery, binder: Binder) -> Result<Planned> {
         let outputs: Vec<ColId> = bound.outputs.iter().map(|(_, id)| *id).collect();
         let columns = binder.columns;
@@ -612,7 +652,7 @@ impl Runner<'_> {
             .map(|(name, id)| Field { name: name.clone(), ty: columns.get(*id).ty })
             .collect();
         let plan = plan(bound.plan, &outputs, columns, txn, self.planner)?;
-        Ok(Planned { plan, outputs, fields })
+        Ok(Planned { plan, outputs, fields, targets: Vec::new() })
     }
 
     fn execute(&self, txn: &Txn, planned: &Planned) -> Result<(Vec<Row>, Option<Measured>)> {
@@ -670,14 +710,8 @@ impl Runner<'_> {
                     let targets = insert_targets(table, &insert.columns)?;
                     Some(binder.insert_source(table, &targets, &insert.source)?)
                 }
-                Statement::Update(u) => {
-                    let table = catalog.table(&u.table)?;
-                    Some(binder.change(table, u)?.0)
-                }
-                Statement::Delete(d) => {
-                    let table = catalog.table(&d.table)?;
-                    Some(binder.removal(table, d)?.0)
-                }
+                Statement::Update(u) => Some(binder.change(catalog.table(&u.table)?, u)?.0),
+                Statement::Delete(d) => Some(binder.removal(catalog.table(&d.table)?, d)?.0),
                 _ => None,
             };
             match bound {
@@ -751,8 +785,8 @@ impl Runner<'_> {
         let catalog = session.catalog.clone();
         let table = catalog.table(&insert.table)?.clone();
         let targets = insert_targets(&table, &insert.columns)?;
+        let returning = self.returning(&catalog, &table, &None, &insert.returning)?;
         let mut binder = Binder::new(&catalog, self.params);
-        let returning = binder.returning(&table, None, &insert.returning)?;
         let conflict = match &insert.on_conflict {
             Some(conflict) => Some(bind_conflict(&mut binder, &table, conflict)?),
             None => None,
@@ -801,14 +835,24 @@ impl Runner<'_> {
         Ok((self.outcome(&table, returning, &changed, &env)?, report))
     }
 
-    fn update(&self, session: &mut Session, update: &Update) -> Result<(Outcome, Option<Report>)> {
+    fn update(
+        &self,
+        session: &mut Session,
+        update: &Update,
+        known: Option<&Planned>,
+    ) -> Result<(Outcome, Option<Report>)> {
         let catalog = session.catalog.clone();
         let table = catalog.table(&update.table)?.clone();
-        let mut binder = Binder::new(&catalog, self.params);
-        let alias = update.alias.as_ref();
-        let returning = binder.returning(&table, alias, &update.returning)?;
-        let (bound, targets) = binder.change(&table, update)?;
-        let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+        let returning = self.returning(&catalog, &table, &update.alias, &update.returning)?;
+        let (rows, targets, report) = match known {
+            Some(plan) => (self.execute(&session.txn, plan)?.0, plan.targets.clone(), None),
+            None => {
+                let mut binder = Binder::new(&catalog, self.params);
+                let (bound, targets) = binder.change(&table, update)?;
+                let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+                (rows, targets, Some(report))
+            }
+        };
         let width = table.columns.len();
         let mut changed = Vec::with_capacity(rows.len());
         for mut row in once_each(rows, update.from.is_some()) {
@@ -823,17 +867,27 @@ impl Runner<'_> {
         changes.update(&table, &mut changed)?;
         changes.finish()?;
         let rows: Vec<_> = changed.into_iter().map(|change| change.new).collect();
-        Ok((self.outcome(&table, returning, &rows, &env)?, Some(report)))
+        Ok((self.outcome(&table, returning, &rows, &env)?, report))
     }
 
-    fn delete(&self, session: &mut Session, delete: &Delete) -> Result<(Outcome, Option<Report>)> {
+    fn delete(
+        &self,
+        session: &mut Session,
+        delete: &Delete,
+        known: Option<&Planned>,
+    ) -> Result<(Outcome, Option<Report>)> {
         let catalog = session.catalog.clone();
         let table = catalog.table(&delete.table)?.clone();
-        let mut binder = Binder::new(&catalog, self.params);
-        let alias = delete.alias.as_ref();
-        let returning = binder.returning(&table, alias, &delete.returning)?;
-        let (bound, _) = binder.removal(&table, delete)?;
-        let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+        let returning = self.returning(&catalog, &table, &delete.alias, &delete.returning)?;
+        let (rows, report) = match known {
+            Some(plan) => (self.execute(&session.txn, plan)?.0, None),
+            None => {
+                let mut binder = Binder::new(&catalog, self.params);
+                let (bound, _) = binder.removal(&table, delete)?;
+                let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+                (rows, Some(report))
+            }
+        };
         let env = self.env();
         let mut changes = Changes::new(&mut session.txn, catalog, &env);
         let mut removed = Vec::with_capacity(rows.len());
@@ -843,7 +897,20 @@ impl Runner<'_> {
             removed.push(old);
         }
         changes.finish()?;
-        Ok((self.outcome(&table, returning, &removed, &env)?, Some(report)))
+        Ok((self.outcome(&table, returning, &removed, &env)?, report))
+    }
+
+    fn returning(
+        &self,
+        catalog: &Catalog,
+        table: &Arc<Table>,
+        alias: &Option<Ident>,
+        items: &[SelectItem],
+    ) -> Result<Vec<(String, Scalar)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        Binder::new(catalog, self.params).returning(table, alias.as_ref(), items)
     }
 
     fn outcome(

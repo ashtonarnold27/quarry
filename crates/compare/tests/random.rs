@@ -12,6 +12,7 @@ use compare::{
     compare, plain, quarry_rows, show, sqlite, sqlite_rows, sqlite_rows_soon, with_params,
 };
 use quarry::plan::physical::PlannerOptions;
+use quarry::util::Rng;
 use quarry::{Database, ErrorKind, Value};
 
 fn setting(name: &str, default: u64) -> u64 {
@@ -158,6 +159,7 @@ fn queries_agree_with_sqlite_under_every_planner() {
 fn changes_agree_with_sqlite() {
     search(|seed| {
         let mut generator = Generator::new(seed + 1_000_000);
+        let mut rng = Rng::new(seed);
         let database = Database::in_memory();
         let mut connection = database.connect();
         let theirs = sqlite();
@@ -168,7 +170,19 @@ fn changes_agree_with_sqlite() {
         for _ in 0..40 {
             let statement = generator.change();
             let expected = theirs.execute_batch(&statement);
-            let got = connection.execute(&statement);
+            let got = if rng.below(2) == 0 {
+                connection.execute(&statement).map(drop)
+            } else {
+                // With a plan that was made for other values.
+                let (text, values) = with_params(&statement);
+                let others: Vec<_> = values.iter().map(another).collect();
+                connection.prepare(&text).and_then(|mut prepared| {
+                    connection.execute("BEGIN")?;
+                    let _ = connection.run_prepared(&mut prepared, &others);
+                    connection.execute("ROLLBACK")?;
+                    connection.run_prepared(&mut prepared, &values).map(drop)
+                })
+            };
             if expected.is_ok() != got.is_ok() {
                 return Err(format!("{statement}\nQuarry: {got:?}\nSQLite: {expected:?}"));
             }
