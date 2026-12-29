@@ -350,6 +350,7 @@ function Details({ node, onClose }: { node: PlanNode; onClose(): void }) {
             <dd>
               {count(stats.rows)}
               {stats.loops > 1 && ` in ${plural(stats.loops, 'run')}`}
+              {stats.cut > 0 && stats.cut === stats.loops && ', then nobody wanted more'}
             </dd>
             <dt>Time, with inputs</dt>
             <dd>{time(stats.time)}</dd>

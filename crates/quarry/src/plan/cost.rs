@@ -6,6 +6,7 @@
 use super::stats::ColumnStats;
 use super::{ColId, Columns, Scalar};
 use crate::exec::eval::like_prefix;
+use crate::exec::func::Function;
 use crate::sql::ast::BinaryOp;
 use crate::value::Value;
 
@@ -28,6 +29,8 @@ const RANGE_GUESS: f64 = 1.0 / 3.0;
 const MATCH_GUESS: f64 = 0.1;
 /// Distinct values in a column that nobody has analyzed.
 const DISTINCT_GUESS: f64 = 200.0;
+/// The most distinct values that a computation is thought to have.
+const COMPUTED_GUESS: f64 = 50.0;
 
 pub fn sort_cost(rows: f64) -> f64 {
     rows * rows.max(2.0).log2() * COMPARE
@@ -66,6 +69,75 @@ impl Estimator<'_> {
             }
             _ => DISTINCT_GUESS.min(rows),
         }
+    }
+
+    /// The number of different values of an expression. Something computed from
+    /// a column has no more values than the column, and often far fewer.
+    fn distinct_of(&self, expr: &Scalar) -> f64 {
+        match expr {
+            Scalar::Const(_) | Scalar::Param(..) => 1.0,
+            Scalar::Column(id) => self.distinct(*id),
+            Scalar::Cast(inner, _) | Scalar::Negate(inner) => self.distinct_of(inner),
+            Scalar::IsNull(_) => 2.0,
+            Scalar::Not(_) | Scalar::Like { .. } | Scalar::InList { .. } => 3.0,
+            Scalar::Binary { op, .. } if op.is_comparison() => 3.0,
+            Scalar::Case { branches, otherwise } => {
+                let results = branches.iter().map(|(_, result)| self.distinct_of(result));
+                results.sum::<f64>() + self.distinct_of(otherwise)
+            }
+            Scalar::Call(Function::Month, _) => 12.0,
+            Scalar::Call(Function::Quarter, _) => 4.0,
+            Scalar::Call(Function::Weekday, _) => 7.0,
+            Scalar::Call(Function::Day, _) => 31.0,
+            _ => {
+                let columns = expr.columns().into_iter().map(|id| self.distinct(id));
+                columns.product::<f64>().min(COMPUTED_GUESS)
+            }
+        }
+    }
+
+    /// The number of groups, if there are enough rows for that many.
+    pub fn groups(&self, groups: &[(ColId, Scalar)]) -> f64 {
+        let Some((_, Scalar::Column(set))) = groups.last() else {
+            return groups.iter().map(|(_, expr)| self.distinct_of(expr)).product();
+        };
+        // With GROUPING SETS an expression counts only in some of the sets, and
+        // the others have a NULL in its place.
+        let sets = |expr: &Scalar| match expr {
+            Scalar::Case { branches, .. } => match &branches[..] {
+                [(Scalar::InList { expr, list }, _)] if **expr == Scalar::Column(*set) => {
+                    Some(list.clone())
+                }
+                [(Scalar::Binary { op: BinaryOp::Eq, left, right }, _)]
+                    if **left == Scalar::Column(*set) =>
+                {
+                    Some(vec![(**right).clone()])
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let sets: Vec<_> = groups.iter().map(|(_, expr)| sets(expr)).collect();
+        let mut all: Vec<&Scalar> = Vec::new();
+        for number in sets.iter().flatten().flatten() {
+            if !all.contains(&number) {
+                all.push(number);
+            }
+        }
+        if all.is_empty() {
+            return groups.iter().map(|(_, expr)| self.distinct_of(expr)).product();
+        }
+        let count = |number: Option<&Scalar>| -> f64 {
+            let members = groups[..groups.len() - 1].iter().zip(&sets);
+            let values = members.map(|((_, expr), sets)| match (sets, number) {
+                (None, _) => self.distinct_of(expr),
+                (Some(sets), Some(number)) if sets.contains(number) => self.distinct_of(expr),
+                _ => 1.0,
+            });
+            values.product()
+        };
+        // At most one set can have none of these expressions.
+        all.into_iter().map(|number| count(Some(number))).sum::<f64>() + count(None)
     }
 
     /// The share of rows for which all conditions are true.

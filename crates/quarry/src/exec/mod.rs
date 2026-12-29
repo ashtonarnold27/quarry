@@ -49,6 +49,9 @@ pub struct OpStats {
     pub rows: u64,
     /// How often it was started.
     pub loops: u64,
+    /// How many of those it was stopped in before its last row, for example by
+    /// a `LIMIT`.
+    pub cut_short: u64,
     /// Milliseconds, its inputs included.
     pub time: f64,
     pub page_hits: u64,
@@ -290,6 +293,7 @@ struct Probe {
     id: usize,
     inner: BoxedOperator,
     started: bool,
+    ended: bool,
 }
 
 impl Probe {
@@ -309,7 +313,13 @@ impl Probe {
         {
             let stats = &mut ctx.stats.borrow_mut()[self.id];
             stats.time += time;
-            stats.loops += u64::from(!std::mem::replace(&mut self.started, true));
+            if !std::mem::replace(&mut self.started, true) {
+                stats.loops += 1;
+                stats.cut_short += 1;
+            }
+            if matches!(result, Ok(None)) && !std::mem::replace(&mut self.ended, true) {
+                stats.cut_short -= 1;
+            }
             stats.rows += u64::from(matches!(result, Ok(Some(_))));
         }
         if ctx.options.trace > 0 {
@@ -339,6 +349,7 @@ impl Operator for Probe {
 
     fn reset(&mut self) {
         self.started = false;
+        self.ended = false;
         self.inner.reset();
     }
 }

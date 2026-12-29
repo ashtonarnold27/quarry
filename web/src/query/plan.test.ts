@@ -13,7 +13,7 @@ function node(id: number, children: PlanNode[] = [], stats: Partial<Stats> = {})
     rows: 10,
     cost: 1,
     columns: [],
-    stats: { rows: 10, loops: 1, time: 0, hits: 0, misses: 0, ...stats },
+    stats: { rows: 10, loops: 1, cut: 0, time: 0, hits: 0, misses: 0, ...stats },
     children,
   };
 }
@@ -39,6 +39,8 @@ describe('measurements', () => {
     expect(misjudged(node(0, [], { rows: 1000 }))).toBe(100);
     expect(misjudged(node(0, [], { rows: 0 }))).toBe(10);
     expect(misjudged(node(0, [], { rows: 0, loops: 0 }))).toBe(1);
+    expect(misjudged(node(0, [], { rows: 1, cut: 1 }))).toBe(1);
+    expect(misjudged(node(0, [], { rows: 100, cut: 1 }))).toBe(10);
   });
 
   it('replays events up to a point', () => {

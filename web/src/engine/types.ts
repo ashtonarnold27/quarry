@@ -12,6 +12,8 @@ export interface SqlError {
 export interface Stats {
   rows: number;
   loops: number;
+  /** Loops that ended before the last row, because nobody wanted more. */
+  cut: number;
   /** Milliseconds, inputs included. */
   time: number;
   hits: number;
@@ -99,6 +101,8 @@ export interface Index {
   columns: string;
   unique: boolean;
   automatic: boolean;
+  /** The condition of an index that holds only some rows. */
+  filter: string | null;
 }
 
 export interface Table {
@@ -206,6 +210,10 @@ export interface Recovery {
   damage: string | null;
 }
 
+/** The table that a CSV file turned into, by its name in SQL. */
+export type Loaded =
+  { table: string; columns: number; rows: number; error?: undefined } | { error: SqlError };
+
 /** Everything that the worker can do. */
 export interface Calls {
   sample(name: string): null;
@@ -215,6 +223,8 @@ export interface Calls {
   backup(): [Uint8Array, Uint8Array];
   recover(file: Uint8Array, log: Uint8Array): null;
   run(session: number, sql: string, trace: number, off: number): Run;
+  /** Makes a table of a CSV file. */
+  load(file: string, bytes: Uint8Array): Loaded;
   schema(): Schema;
   tree(root: number): Tree;
   page(root: number, id: number): Page;

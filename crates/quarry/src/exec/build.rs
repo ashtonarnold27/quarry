@@ -310,7 +310,11 @@ impl Builder<'_> {
             }),
             Op::Working { id, .. } => Box::new(Working { id: *id, rows: None, at: 0 }),
         };
-        if self.measure { Box::new(Probe { id, inner, started: false }) } else { inner }
+        if self.measure {
+            Box::new(Probe { id, inner, started: false, ended: false })
+        } else {
+            inner
+        }
     }
 
     fn arranged(&mut self, (plan, columns): &(Plan, Vec<ColId>), number: &mut usize) -> Arranged {

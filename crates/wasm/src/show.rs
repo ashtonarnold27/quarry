@@ -43,6 +43,7 @@ fn node(plan: &PlanNode) -> Json {
         object! {
             rows: s.rows,
             loops: s.loops,
+            cut: s.cut_short,
             time: s.time,
             hits: s.page_hits,
             misses: s.page_misses,

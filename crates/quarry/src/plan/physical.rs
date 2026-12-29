@@ -1616,14 +1616,7 @@ impl<'a> Planner<'a> {
     }
 
     fn group_count(&self, input: &Plan, groups: &[(ColId, Scalar)]) -> f64 {
-        let count = groups.iter().fold(1.0, |product: f64, (_, expr)| {
-            let distinct = match expr {
-                Scalar::Column(id) => self.estimate(|e| e.distinct(*id)),
-                _ => 50.0,
-            };
-            (product * distinct).min(input.rows)
-        });
-        count.max(1.0)
+        self.estimate(|e| e.groups(groups)).min(input.rows).max(1.0)
     }
 
     /// The smallest value is the first one in an index, so `min(x)` needs to

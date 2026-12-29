@@ -54,12 +54,13 @@ export function ownTime(node: PlanNode): number {
 }
 
 /** How far the estimate was off, as a factor of 1 or more. Estimates are per
- * loop, and so is the number that they are held against. */
+ * loop, and so is the number that they are held against. An operator that was
+ * stopped early proves only that there were at least so many rows. */
 export function misjudged(node: PlanNode): number {
   if (!node.stats || node.stats.loops === 0) return 1;
   const real = Math.max(node.stats.rows / node.stats.loops, 1);
   const guess = Math.max(node.rows, 1);
-  return Math.max(real / guess, guess / real);
+  return Math.max(real / guess, node.stats.cut > 0 ? 1 : guess / real);
 }
 
 export type Family = 'read' | 'combine' | 'shape' | 'plain';
