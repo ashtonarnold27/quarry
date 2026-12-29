@@ -45,17 +45,18 @@ ORDER BY very_late DESC;`,
   },
   {
     title: 'Lisbon to Stockholm',
-    about: 'A recursive query walks the network and keeps the fastest routes.',
+    about:
+      'A recursive query walks the network, and an array remembers the way so that no city comes twice.',
     sql: `WITH RECURSIVE route(at, path, minutes, rides) AS (
-  SELECT id, city, 0, 0 FROM stations WHERE city = 'Lisbon'
+  SELECT id, ARRAY[city], 0, 0 FROM stations WHERE city = 'Lisbon'
   UNION ALL
-  SELECT s.id, r.path || ' – ' || s.city, r.minutes + l.minutes, r.rides + 1
+  SELECT s.id, r.path || s.city, r.minutes + l.minutes, r.rides + 1
   FROM route r
   JOIN legs l ON l.origin = r.at
   JOIN stations s ON s.id = l.destination
-  WHERE r.rides < 10 AND r.path NOT LIKE '%' || s.city || '%'
+  WHERE r.rides < 10 AND s.city <> ALL (r.path)
 )
-SELECT r.minutes / 60 AS hours, r.rides, r.path
+SELECT r.minutes / 60 AS hours, r.rides, array_to_string(r.path, ' – ') AS path
 FROM route r
 JOIN stations s ON s.id = r.at
 WHERE s.city = 'Stockholm'

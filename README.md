@@ -4,7 +4,7 @@ A SQL database engine written from scratch in Rust, and a browser playground tha
 
 ![A query with three joins, its result, and the plan that ran](docs/images/query.png)
 
-Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 726 KB of compressed WebAssembly. There is no server to run, but [there can be one](#from-other-languages).
+Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 750 KB of compressed WebAssembly. There is no server to run, but [there can be one](#from-other-languages).
 
 ## What you can see in the playground
 

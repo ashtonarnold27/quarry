@@ -19,7 +19,7 @@ const dialect = SQLDialect.define({
     'add all alter analyze and as asc begin between by cascade case check checkpoint column commit conflict constraint create cross cube current default delete desc distinct do drop else end escape except exists explain extract filter first following foreign from full group grouping having if ilike immediate in index inner insert intersect into is join key last lateral left like limit natural not nothing null nulls offset on or order outer over partition preceding primary range recursive references release rename restrict returning right rollback rollup row rows savepoint select set sets table then to transaction unbounded union unique update using vacuum values view when where with excluded true false after always any generated groups indexes matched merge new old others stored suggest ties trigger truncate window within',
   types: 'integer int real numeric text varchar boolean date timestamp interval',
   builtin:
-    'count sum avg min max string_agg percentile_cont rank dense_rank row_number lag lead first_value last_value abs round length upper lower substr trim replace coalesce nullif generate_series',
+    'count sum avg min max string_agg array_agg array_to_string unnest cardinality percentile_cont rank dense_rank row_number lag lead first_value last_value abs round length upper lower substr trim replace coalesce nullif generate_series',
   doubleQuotedStrings: false,
 });
 
