@@ -61,6 +61,7 @@ impl Scalar {
         match self {
             Self::Const(value) => Ok(value.clone()),
             Self::Slot(slot) => Ok(row[*slot].clone()),
+            Self::Param(index, _) => unreachable!("parameter ${} was not filled in", index + 1),
             Self::Outer(slot) => Ok(env.outer(*slot)),
             Self::Column(id) => unreachable!("column {id} was not resolved"),
             Self::Subquery(_) => unreachable!("the subquery has no plan"),

@@ -235,8 +235,12 @@ pub fn column_and_value(condition: &Scalar) -> Option<(ColId, BinaryOp, &Scalar)
         return None;
     }
     match (&**left, &**right) {
-        (Scalar::Column(id), value @ Scalar::Const(_)) => Some((*id, *op, value)),
-        (value @ Scalar::Const(_), Scalar::Column(id)) => Some((*id, op.flipped(), value)),
+        (Scalar::Column(id), value @ (Scalar::Const(_) | Scalar::Param(..))) => {
+            Some((*id, *op, value))
+        }
+        (value @ (Scalar::Const(_) | Scalar::Param(..)), Scalar::Column(id)) => {
+            Some((*id, op.flipped(), value))
+        }
         _ => None,
     }
 }

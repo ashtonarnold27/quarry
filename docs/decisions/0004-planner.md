@@ -16,4 +16,6 @@
 
 **Where it goes wrong.** Conditions are taken to be independent. "City is Vienna and country is Austria" is therefore thought to be rarer than it is. The playground marks operators whose guess was far off, because that is where bad plans come from.
 
+**Prepared queries.** For a lookup of one row, planning takes ten times as long as running. A prepared query keeps its plan, in which `$1` stays open. The plan then cannot use the value: it does not know whether `class = $1` asks for a common class or a rare one, and takes the average. PostgreSQL plans the first five runs with their values and then compares. Quarry keeps the simpler rule, because a program can always leave the value in the text. The plan is dropped when the schema, the statistics or the types of the values change, and never made where the value shapes it, as in `LIMIT $1`.
+
 **Cost.** The number of sets doubles with each table. Beyond eight tables the planner adds one table at a time instead of joining any two sets, and beyond twelve it builds the order greedily.

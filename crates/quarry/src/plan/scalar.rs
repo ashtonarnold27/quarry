@@ -8,6 +8,9 @@ use crate::value::{Type, Value};
 #[derive(Clone, Debug)]
 pub enum Scalar {
     Const(Value),
+    /// A value that is known only when the statement runs, in a plan that is
+    /// kept for several runs. The executor replaces it by a constant.
+    Param(usize, Type),
     Column(ColId),
     /// A position in the row. The executor replaces every `Column` by one of
     /// these, or by `Outer`.
@@ -67,6 +70,7 @@ impl PartialEq for Scalar {
         match (self, other) {
             // The type matters too: 1 and 1.0 divide differently.
             (Self::Const(a), Self::Const(b)) => a.type_of() == b.type_of() && a == b,
+            (Self::Param(a, _), Self::Param(b, _)) => a == b,
             (Self::Column(a), Self::Column(b)) => a == b,
             (Self::Slot(a), Self::Slot(b)) | (Self::Outer(a), Self::Outer(b)) => a == b,
             (
@@ -124,6 +128,7 @@ impl Scalar {
     pub fn ty(&self, columns: &Columns) -> Option<Type> {
         match self {
             Self::Const(value) => value.type_of(),
+            Self::Param(_, ty) => Some(*ty),
             Self::Column(id) => columns.get(*id).ty,
             Self::Slot(_) | Self::Outer(_) | Self::SubPlan(_) => None,
             Self::Binary { op, left, right } => match op {
@@ -161,6 +166,7 @@ impl Scalar {
     fn parts(&self) -> Vec<&Self> {
         match self {
             Self::Const(_)
+            | Self::Param(..)
             | Self::Column(_)
             | Self::Slot(_)
             | Self::Outer(_)
@@ -186,6 +192,7 @@ impl Scalar {
     pub fn visit_mut(&mut self, f: &mut dyn FnMut(&mut Self)) {
         match self {
             Self::Const(_)
+            | Self::Param(..)
             | Self::Column(_)
             | Self::Slot(_)
             | Self::Outer(_)
@@ -322,6 +329,7 @@ impl Scalar {
         const OPERAND: u8 = 5;
         let (own, text) = match self {
             Self::Const(value) => (TIGHT, value.to_sql()),
+            Self::Param(index, _) => (TIGHT, format!("${}", index + 1)),
             Self::Column(id) => (TIGHT, columns.label(*id)),
             Self::Slot(slot) => (TIGHT, format!("#{slot}")),
             Self::Outer(slot) => (TIGHT, format!("outer #{slot}")),

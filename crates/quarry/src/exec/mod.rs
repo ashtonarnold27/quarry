@@ -76,11 +76,20 @@ pub struct RunOptions<'a> {
     /// Bytes that all operators together may hold.
     pub max_memory: u64,
     pub seed: u64,
+    /// Values for the parameters of a plan that was made without them.
+    pub params: &'a [Value],
 }
 
 impl Default for RunOptions<'_> {
     fn default() -> Self {
-        Self { clock: None, trace: 0, max_steps: u64::MAX, max_memory: u64::MAX, seed: 0 }
+        Self {
+            clock: None,
+            trace: 0,
+            params: &[],
+            max_steps: u64::MAX,
+            max_memory: u64::MAX,
+            seed: 0,
+        }
     }
 }
 

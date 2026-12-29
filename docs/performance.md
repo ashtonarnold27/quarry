@@ -4,23 +4,26 @@ The same SQL on the same data in Quarry and in SQLite, both in memory. The datab
 
 | Work | Quarry | SQLite | Quarry is |
 | --- | ---: | ---: | ---: |
-| Load 51,000 rows and build 8 indexes | 228.9 ms | 69.0 ms | 3.3× slower |
-| Look up one row by key | 9 µs | 2 µs | 4.0× slower |
-| Look up 13 rows by index | 12 µs | 4 µs | 3.3× slower |
-| Filter 40,000 rows | 2.4 ms | 1.8 ms | 1.4× slower |
-| Group 40,000 rows | 6.6 ms | 7.8 ms | 1.2× faster |
-| Best 10 of 40,000 | 3.4 ms | 1.6 ms | 2.2× slower |
-| Sort 40,000 rows | 17.0 ms | 13.5 ms | 1.3× slower |
+| Load 51,000 rows and build 8 indexes | 232.5 ms | 69.2 ms | 3.4× slower |
+| Look up one row by key | 8.6 µs | 2.2 µs | 4.0× slower |
+| Look up 13 rows by index | 12 µs | 3.7 µs | 3.3× slower |
+| Filter 40,000 rows | 2.5 ms | 2.4 ms | 1.0× slower |
+| Group 40,000 rows | 10.2 ms | 8.3 ms | 1.2× slower |
+| Best 10 of 40,000 | 3.4 ms | 1.5 ms | 2.3× slower |
+| Sort 40,000 rows | 16.6 ms | 13.4 ms | 1.2× slower |
 | Join four tables, a few rows | 134 µs | 22 µs | 6.1× slower |
-| Join five tables and group | 5.9 ms | 3.8 ms | 1.6× slower |
-| Join without an index | 513 µs | 206 µs | 2.5× slower |
-| Correlated subquery | 1.9 ms | 1495.5 ms | 802.9× faster |
-| NOT EXISTS | 9.4 ms | 4.8 ms | 2.0× slower |
-| Count distinct | 2.3 ms | 398 µs | 5.7× slower |
-| Window over 8,000 rows | 2.9 ms | 5.8 ms | 2.0× faster |
-| Recursive: all cities from Lisbon | 60 µs | 21 µs | 2.9× slower |
-| Change 7,000 rows | 8.9 ms | 2.6 ms | 3.4× slower |
-| Commit one row to disk | 173 µs | 43 µs | 4.0× slower |
+| Join five tables and group | 5.9 ms | 3.7 ms | 1.6× slower |
+| Join without an index | 516 µs | 206 µs | 2.5× slower |
+| Correlated subquery | 1.9 ms | 1481.6 ms | 781.3× faster |
+| NOT EXISTS | 9.5 ms | 4.8 ms | 2.0× slower |
+| Count distinct | 3.2 ms | 588 µs | 5.4× slower |
+| Window over 8,000 rows | 4.8 ms | 8.7 ms | 1.8× faster |
+| Recursive: all cities from Lisbon | 82 µs | 31 µs | 2.7× slower |
+| Look up one row by key, prepared | 1.3 µs | 0.7 µs | 1.9× slower |
+| Look up 13 rows by index, prepared | 6.3 µs | 3.0 µs | 2.1× slower |
+| Join four tables, a few rows, prepared | 54 µs | 22 µs | 2.5× slower |
+| Change 7,000 rows | 13.3 ms | 3.1 ms | 4.3× slower |
+| Commit one row to disk | 191 µs | 69 µs | 2.8× slower |
 
 Repeat it with `cargo run --release -p compare --example bench`.
 
@@ -41,9 +44,11 @@ Each step came from a profile, and was measured with this benchmark.
 | Check simple conditions on the bytes of a record, before making the row | Filters: 4.5 ms to 2.4 ms |
 | Overwrite a cell in place if the new one is not longer, instead of tidying the page | Updates: 18.6 ms to 8.9 ms |
 | Let operators that keep no row share one list | Groups and top 10: about 15% to 20% less |
+| Keep the plan of a prepared query | One row by key: 8.6 µs to 0.8 µs |
 | Compare with the last value before asking the hash table | Count distinct: 3.1 ms to 2.3 ms |
 
 ## What would help most
 
 1. Passing rows on in batches.
-2. Remembering plans, so the same query is not planned again.
+2. Planning small queries with less memory traffic: nearly half of that time goes to the allocator.
+3. Finding the plan of a query by its text, for programs that do not prepare.

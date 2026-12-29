@@ -29,6 +29,6 @@ pub mod storage;
 pub mod util;
 pub mod value;
 
-pub use db::{Connection, Database, Field, Outcome};
+pub use db::{Connection, Database, Field, Outcome, Prepared};
 pub use error::{Error, ErrorKind, Result};
 pub use value::{Row, Type, Value};

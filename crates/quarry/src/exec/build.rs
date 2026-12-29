@@ -39,6 +39,7 @@ impl<'a> Execution<'a> {
     pub fn new(plan: &QueryPlan, outputs: &[ColId], txn: &'a Txn, options: RunOptions<'a>) -> Self {
         let mut builder = Builder {
             plan,
+            given: options.params,
             params: Vec::new(),
             states: Vec::new(),
             first: Vec::new(),
@@ -84,6 +85,7 @@ fn positions(wanted: &[ColId], layout: &[ColId]) -> Vec<usize> {
 
 struct Builder<'p> {
     plan: &'p QueryPlan,
+    given: &'p [Value],
     /// The outer columns that the subquery being built depends on.
     params: Vec<ColId>,
     /// One for each place where a subquery is used.
@@ -324,6 +326,7 @@ impl Builder<'_> {
         let mut expr = expr.clone();
         expr.visit_mut(&mut |part| match part {
             Scalar::Column(id) => *part = self.place(*id, layout),
+            Scalar::Param(index, _) => *part = Scalar::Const(self.given[*index].clone()),
             Scalar::Subquery(subquery) => {
                 let index = subquery.index.expect("every subquery was planned");
                 *part = Scalar::SubPlan(self.subplan(index, layout));

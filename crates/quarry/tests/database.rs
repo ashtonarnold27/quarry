@@ -12,8 +12,8 @@ fn number(connection: &mut Connection, sql: &str) -> i64 {
     }
 }
 
-fn kind<T: std::fmt::Debug>(result: Result<T>) -> ErrorKind {
-    result.unwrap_err().kind()
+fn kind<T>(result: Result<T>) -> ErrorKind {
+    result.err().expect("it fails").kind()
 }
 
 fn bank() -> Database {
@@ -266,4 +266,39 @@ fn tables_can_fall_into_groups() {
             format!("SELECT count(*) FROM {} WHERE {}", tables.join(", "), links.join(" AND "));
         assert_eq!(number(&mut connection, &sql), 1 << pairs);
     }
+}
+
+#[test]
+fn a_prepared_query_keeps_up_with_changes() {
+    let database = bank();
+    let mut connection = database.connect();
+    let mut ask = connection.prepare("SELECT balance FROM accounts WHERE id = $1").unwrap();
+    let mut change = connection.prepare("UPDATE accounts SET balance = $2 WHERE id = $1").unwrap();
+    let mut balance = |connection: &mut Connection, id: Value| {
+        let rows = connection.run_prepared(&mut ask, &[id]).unwrap().rows();
+        rows.first().map(|row| row[0].clone())
+    };
+    assert_eq!(balance(&mut connection, 1.into()), Some(100.into()));
+    connection.run_prepared(&mut change, &[1.into(), 7.into()]).unwrap();
+    assert_eq!(balance(&mut connection, 1.into()), Some(7.into()));
+    assert_eq!(balance(&mut connection, 2.into()), Some(100.into()));
+    // Other types, and a NULL that equals nothing.
+    assert_eq!(balance(&mut connection, 2.0.into()), Some(100.into()));
+    assert_eq!(balance(&mut connection, Value::Null), None);
+    // A new table under the old name.
+    connection
+        .execute(
+            "DROP TABLE accounts; CREATE TABLE accounts (balance TEXT, id INTEGER);
+             INSERT INTO accounts VALUES ('much', 1)",
+        )
+        .unwrap();
+    assert_eq!(balance(&mut connection, 1.into()), Some("much".into()));
+    // The values themselves may be needed for the plan.
+    let mut first = connection.prepare("SELECT $1 LIMIT $2").unwrap();
+    for (limit, rows) in [(1, 1), (0, 0), (1, 1)] {
+        let outcome = connection.run_prepared(&mut first, &["x".into(), limit.into()]).unwrap();
+        assert_eq!(outcome.rows().len(), rows);
+    }
+    assert_eq!(kind(connection.prepare("SELECT 1; SELECT 2")), ErrorKind::Syntax);
+    assert_eq!(kind(connection.run_prepared(&mut first, &[])), ErrorKind::Name);
 }

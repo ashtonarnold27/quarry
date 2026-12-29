@@ -33,7 +33,11 @@ pub fn sqlite_rows_soon(
 
 /// Runs a query. Gives the rows in their order.
 pub fn sqlite_rows(sqlite: &Sqlite, sql: &str) -> rusqlite::Result<Vec<Vec<Value>>> {
-    let mut statement = sqlite.prepare(sql)?;
+    prepared_rows(&mut sqlite.prepare(sql)?)
+}
+
+/// Runs a query that SQLite has read and planned already.
+pub fn prepared_rows(statement: &mut rusqlite::Statement) -> rusqlite::Result<Vec<Vec<Value>>> {
     let width = statement.column_count();
     let mut rows = statement.query([])?;
     let mut found = Vec::new();
@@ -121,4 +125,33 @@ pub fn quarry_rows(
     sql: &str,
 ) -> Result<Vec<Vec<Value>>, Error> {
     connection.query(sql).map(plain)
+}
+
+/// Replaces plain numbers and texts after a comparison by parameters.
+pub fn with_params(sql: &str) -> (String, Vec<Value>) {
+    let (mut text, mut values) = (String::new(), Vec::new());
+    let mut rest = sql;
+    while let Some(at) = ["= ", "< ", "> "].iter().filter_map(|op| rest.find(op)).min() {
+        let (before, after) = rest.split_at(at + 2);
+        text.push_str(before);
+        let quoted = after.strip_prefix('\'').and_then(|t| t.find('\'').map(|end| &t[..end]));
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let ends = after[digits..].starts_with([' ', ')']) || after.len() == digits;
+        let (value, length) = match quoted {
+            // Two quotes in a row stand for one inside the text.
+            Some(t) if !after[t.len() + 2..].starts_with('\'') => (Value::text(t), t.len() + 2),
+            None if digits > 0 && ends => match after[..digits].parse() {
+                Ok(number) => (Value::Integer(number), digits),
+                Err(_) => (Value::Null, 0),
+            },
+            _ => (Value::Null, 0),
+        };
+        if length > 0 {
+            values.push(value);
+            text.push_str(&format!("${}", values.len()));
+        }
+        rest = &after[length..];
+    }
+    text.push_str(rest);
+    (text, values)
 }

@@ -81,6 +81,9 @@ enum CteKind {
 pub struct Binder<'a> {
     catalog: &'a Catalog,
     params: &'a [Value],
+    /// The plan will run again with other parameters, so their values must not
+    /// become a part of it. `NULL` may, because it changes types.
+    pub reusable: bool,
     pub columns: Columns,
     ctes: Vec<CteBinding>,
     views: Vec<String>,
@@ -103,6 +106,7 @@ impl<'a> Binder<'a> {
         Self {
             catalog,
             params,
+            reusable: false,
             columns: Columns::default(),
             ctes: Vec::new(),
             views: Vec::new(),
@@ -146,7 +150,10 @@ impl<'a> Binder<'a> {
 
     fn row_count(&mut self, expr: Option<&Expr>) -> Result<Option<u64>> {
         let Some(expr) = expr else { return Ok(None) };
-        let value = bind_constant(expr, self.params)?.eval(&[], &NoEnv)?;
+        // The number of rows shapes the plan, so a reusable one cannot take it
+        // from a parameter.
+        let params = if self.reusable { &[] } else { self.params };
+        let value = bind_constant(expr, params)?.eval(&[], &NoEnv)?;
         match value {
             Value::Null => Ok(None),
             Value::Integer(n) if n >= 0 => Ok(Some(n as u64)),
@@ -1146,7 +1153,10 @@ impl<'a> Binder<'a> {
         Ok(match &expr.kind {
             ExprKind::Literal(value) => Scalar::Const(value.clone()),
             ExprKind::Param(index) => match self.params.get(*index) {
-                Some(value) => Scalar::Const(value.clone()),
+                Some(value) => match value.type_of().filter(|_| self.reusable) {
+                    Some(ty) => Scalar::Param(*index, ty),
+                    None => Scalar::Const(value.clone()),
+                },
                 None => fail!(Name, "parameter ${} has no value", index + 1),
             },
             ExprKind::Column { table, name } => {

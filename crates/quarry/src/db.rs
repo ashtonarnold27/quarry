@@ -12,7 +12,7 @@ use crate::exec::build::{Execution, Measured};
 use crate::exec::eval::Env;
 use crate::explain::Report;
 use crate::plan::bind::{Binder, BoundQuery};
-use crate::plan::physical::{PlannerOptions, plan};
+use crate::plan::physical::{PlannerOptions, QueryPlan, plan};
 use crate::plan::stats::TableStats;
 use crate::plan::{ColId, Scalar};
 use crate::schema;
@@ -300,10 +300,51 @@ impl Connection {
         params: &[Value],
         watch: Watch,
     ) -> Result<(Outcome, Option<Report>)> {
-        self.seed = self.seed.wrapping_add(1);
         if let Some(message) = self.control(statement)? {
             return Ok((Outcome::Done(message), None));
         }
+        self.in_session(params, watch, |runner, session| runner.run(session, statement))
+    }
+
+    /// Reads a statement to run it many times, with other values for `$1`,
+    /// `$2` and so on.
+    pub fn prepare(&self, sql: &str) -> Result<Prepared> {
+        let mut statements = parse(sql)?;
+        match (statements.pop(), statements.is_empty()) {
+            (Some((statement, _)), true) => Ok(Prepared { statement, known: None }),
+            _ => fail!(Syntax, "only a single statement can be prepared"),
+        }
+    }
+
+    /// Runs a prepared statement. The plan of a query is made at its first run
+    /// and kept until the schema, the statistics or the types of the values
+    /// change. It cannot take advantage of the values themselves.
+    pub fn run_prepared(&mut self, prepared: &mut Prepared, params: &[Value]) -> Result<Outcome> {
+        let Statement::Query(query) = &prepared.statement else {
+            return Ok(self.run(&prepared.statement, params, Watch::default())?.0);
+        };
+        let known = &mut prepared.known;
+        self.in_session(params, Watch::default(), |runner, session| {
+            let fits = known.as_ref().is_some_and(|k| k.fits(session, runner));
+            if !fits {
+                *known = Some(Known::new(query, session, runner));
+            }
+            let Some(plan) = known.as_ref().and_then(|k| k.plan.as_ref()) else {
+                return Ok(runner.run(session, &Statement::Query(query.clone()))?.0);
+            };
+            let (rows, _) = runner.execute(&session.txn, plan)?;
+            Ok(Outcome::Rows { fields: plan.fields.clone(), rows })
+        })
+    }
+
+    /// Runs something in the open transaction, or in one of its own.
+    fn in_session<T>(
+        &mut self,
+        params: &[Value],
+        watch: Watch,
+        mut run: impl FnMut(&Runner, &mut Session) -> Result<T>,
+    ) -> Result<T> {
+        self.seed = self.seed.wrapping_add(1);
         let runner = Runner {
             params,
             watch,
@@ -313,12 +354,12 @@ impl Connection {
             seed: self.seed,
         };
         if let Some(session) = &mut self.session {
-            return runner.run(session, statement);
+            return run(&runner, session);
         }
         // Outside of BEGIN and COMMIT every statement is its own transaction.
         loop {
             let mut session = Session::begin(&self.database)?;
-            match runner.run(&mut session, statement) {
+            match run(&runner, &mut session) {
                 Ok(result) => {
                     session.commit(&self.database)?;
                     return Ok(result);
@@ -401,6 +442,47 @@ impl Connection {
     }
 }
 
+/// A statement that was read once. See [`Connection::prepare`].
+pub struct Prepared {
+    statement: Statement,
+    known: Option<Known>,
+}
+
+/// What an earlier run of a prepared query found out.
+struct Known {
+    // As long as this one is alive, no other catalog can have its address.
+    catalog: Arc<Catalog>,
+    planner: PlannerOptions,
+    types: Vec<Option<Type>>,
+    /// None if the query needs the values to be planned, as in `LIMIT $1`.
+    plan: Option<Planned>,
+}
+
+/// A query that is ready to run.
+struct Planned {
+    plan: QueryPlan,
+    outputs: Vec<ColId>,
+    fields: Vec<Field>,
+}
+
+impl Known {
+    fn new(query: &Query, session: &Session, runner: &Runner) -> Self {
+        let mut binder = Binder::new(&session.catalog, runner.params);
+        binder.reusable = true;
+        // If this fails, planning with the values succeeds or explains why not.
+        let bound = binder.query(query).ok();
+        let plan = bound.and_then(|bound| runner.plan(&session.txn, bound, binder).ok());
+        let types = runner.params.iter().map(Value::type_of).collect();
+        Self { catalog: session.catalog.clone(), planner: runner.planner, types, plan }
+    }
+
+    fn fits(&self, session: &Session, runner: &Runner) -> bool {
+        Arc::ptr_eq(&self.catalog, &session.catalog)
+            && self.planner == runner.planner
+            && self.types.iter().copied().eq(runner.params.iter().map(Value::type_of))
+    }
+}
+
 /// Everything about how to run one statement.
 struct Runner<'a> {
     params: &'a [Value],
@@ -451,12 +533,7 @@ impl Runner<'_> {
         }
     }
 
-    fn query(
-        &self,
-        txn: &Txn,
-        bound: BoundQuery,
-        binder: Binder,
-    ) -> Result<(Vec<Row>, Vec<Field>, Report)> {
+    fn plan(&self, txn: &Txn, bound: BoundQuery, binder: Binder) -> Result<Planned> {
         let outputs: Vec<ColId> = bound.outputs.iter().map(|(_, id)| *id).collect();
         let columns = binder.columns;
         let fields = bound
@@ -464,25 +541,40 @@ impl Runner<'_> {
             .iter()
             .map(|(name, id)| Field { name: name.clone(), ty: columns.get(*id).ty })
             .collect();
-        let start = self.watch.clock.map(|clock| clock());
         let plan = plan(bound.plan, &outputs, columns, txn, self.planner)?;
-        let planning = self.watch.clock.zip(start).map(|(clock, start)| clock() - start);
+        Ok(Planned { plan, outputs, fields })
+    }
+
+    fn execute(&self, txn: &Txn, planned: &Planned) -> Result<(Vec<Row>, Option<Measured>)> {
         let options = RunOptions {
             clock: self.watch.clock,
             trace: self.watch.trace,
             max_steps: self.max_steps,
             max_memory: self.max_memory,
             seed: self.seed,
+            params: self.params,
         };
-        let mut execution = Execution::new(&plan, &outputs, txn, options);
+        let mut execution = Execution::new(&planned.plan, &planned.outputs, txn, options);
         let mut rows = Vec::new();
         while let Some(row) = execution.next_row()? {
             execution.hold(&row)?;
             rows.push(row);
         }
-        let measured: Measured = execution.finish();
-        let measured = self.watch.clock.is_some().then_some(measured);
-        Ok((rows, fields, Report { plan, measured, planning }))
+        let measured = execution.finish();
+        Ok((rows, self.watch.clock.is_some().then_some(measured)))
+    }
+
+    fn query(
+        &self,
+        txn: &Txn,
+        bound: BoundQuery,
+        binder: Binder,
+    ) -> Result<(Vec<Row>, Vec<Field>, Report)> {
+        let start = self.watch.clock.map(|clock| clock());
+        let planned = self.plan(txn, bound, binder)?;
+        let planning = self.watch.clock.zip(start).map(|(clock, start)| clock() - start);
+        let (rows, measured) = self.execute(txn, &planned)?;
+        Ok((rows, planned.fields, Report { plan: planned.plan, measured, planning }))
     }
 
     fn explain(

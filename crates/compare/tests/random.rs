@@ -8,9 +8,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use compare::generate::{Generator, TABLES};
-use compare::{compare, plain, quarry_rows, show, sqlite, sqlite_rows, sqlite_rows_soon};
+use compare::{
+    compare, plain, quarry_rows, show, sqlite, sqlite_rows, sqlite_rows_soon, with_params,
+};
 use quarry::plan::physical::PlannerOptions;
-use quarry::{Database, ErrorKind};
+use quarry::{Database, ErrorKind, Value};
 
 fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |n| n.parse().expect("it is a number"))
@@ -46,6 +48,13 @@ fn search(test: impl Fn(u64) -> Result<(), String> + Sync) {
 }
 
 /// The planner with one ability less each time, and with none.
+fn another(value: &Value) -> Value {
+    match value {
+        Value::Integer(i) => Value::Integer(i + 1),
+        _ => Value::text("zz"),
+    }
+}
+
 fn planners() -> Vec<(&'static str, PlannerOptions)> {
     let with = |name, change: fn(&mut PlannerOptions)| {
         let mut options = PlannerOptions::default();
@@ -115,6 +124,19 @@ fn queries_agree_with_sqlite_under_every_planner() {
                     },
                 };
                 failed.push((name, problem));
+            }
+            // The same once more, with a plan that was made for other values.
+            let (text, values) = with_params(sql);
+            connection.planner = PlannerOptions::default();
+            let others: Vec<_> = values.iter().map(another).collect();
+            let rows = connection.prepare(&text).and_then(|mut prepared| {
+                let _ = connection.run_prepared(&mut prepared, &others);
+                connection.run_prepared(&mut prepared, &values)
+            });
+            match rows.map(|outcome| compare(&plain(outcome.rows()), &expected, &query.sorted_by)) {
+                Ok(Ok(())) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                problem => failed.push(("a prepared plan", format!("{problem:?} {values:?}"))),
             }
             if let Some((_, problem)) = failed.first() {
                 let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();

@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use compare::{compare, quarry_rows, sqlite, sqlite_rows};
+use compare::{compare, prepared_rows, quarry_rows, sqlite, sqlite_rows};
 use quarry::Database;
 
 const QUERIES: [(&str, &str); 14] = [
@@ -66,6 +66,7 @@ fn measure(mut run: impl FnMut()) -> Duration {
 
 fn row(name: &str, ours: Duration, theirs: Duration) {
     let show = |time: Duration| match time.as_secs_f64() * 1e6 {
+        us if us < 9.95 => format!("{us:.1} µs"),
         us if us < 1000.0 => format!("{us:.0} µs"),
         us => format!("{:.1} ms", us / 1000.0),
     };
@@ -111,6 +112,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             name,
             measure(|| drop(connection.query(sql).expect("it ran before"))),
             measure(|| drop(sqlite_rows(&theirs, sql).expect("it ran before"))),
+        );
+    }
+    // The same as above, but read and planned only once.
+    for (name, sql) in [QUERIES[0], QUERIES[1], QUERIES[6]] {
+        let (mut ours, mut known) = (connection.prepare(sql)?, theirs.prepare(sql)?);
+        row(
+            &format!("{name}, prepared"),
+            measure(|| drop(connection.run_prepared(&mut ours, &[]).expect("it ran before"))),
+            measure(|| drop(prepared_rows(&mut known).expect("it ran before"))),
         );
     }
     let change = "UPDATE tickets SET price = price + 1 WHERE passenger < 100";

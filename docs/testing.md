@@ -6,6 +6,8 @@ A database that is wrong once in a million is useless, so most of the tests look
 
 [`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows and set operations. Each query runs in SQLite once and in Quarry under twelve planner settings: with everything on, with one ability switched off at a time, and with most of them off. All answers must be equal.
 
+Each query also runs as a prepared one, with a plan that was made for other values.
+
 The settings matter more than they seem to. A wrong rewrite rule usually shows up as two of Quarry's own plans that disagree, which says at once where to look.
 
 Random inserts, updates and deletes are compared in the same way, including which ones must fail and what is left after they did. Then `Database::check` walks every tree and compares each index with its table.

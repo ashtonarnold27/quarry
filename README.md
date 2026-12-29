@@ -4,7 +4,7 @@ A SQL database engine written from scratch in Rust, and a browser playground tha
 
 ![A query with three joins, its result, and the plan that ran](docs/images/query.png)
 
-Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 446 KB of compressed WebAssembly. There is no server.
+Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 451 KB of compressed WebAssembly. There is no server.
 
 ## What you can see in the playground
 
@@ -56,6 +56,10 @@ connection.execute(
 )?;
 let rows = connection.query("SELECT name FROM pets ORDER BY id")?;
 assert_eq!(rows[1][0], Value::from("Moss"));
+
+// Planned once, then run as often as you like.
+let mut by_id = connection.prepare("SELECT name FROM pets WHERE id = $1")?;
+let rows = connection.run_prepared(&mut by_id, &[Value::from(1)])?.rows();
 ```
 
 ## Find your way around
