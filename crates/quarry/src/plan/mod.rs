@@ -18,6 +18,7 @@ pub mod rules;
 pub mod scalar;
 pub mod stats;
 
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -54,6 +55,8 @@ pub struct ColumnInfo {
 pub struct Columns {
     list: Vec<ColumnInfo>,
     instances: u32,
+    /// Types that something without a type would have to have.
+    wanted: RefCell<Vec<(ColId, Type)>>,
 }
 
 impl Columns {
@@ -81,6 +84,21 @@ impl Columns {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Notes that a type is wanted where this expression stands. That is how
+    /// parameters without a value get one.
+    pub fn want(&self, expr: &Scalar, ty: Type) {
+        if let Scalar::Column(id) = expr
+            && self.get(*id).ty.is_none()
+        {
+            self.wanted.borrow_mut().push((*id, ty));
+        }
+    }
+
+    /// The first type that was wanted of a column.
+    pub fn wanted(&self, id: ColId) -> Option<Type> {
+        self.wanted.borrow().iter().find(|(other, _)| *other == id).map(|(_, ty)| *ty)
     }
 
     /// The name to show, with its table if the query uses several.

@@ -19,6 +19,7 @@ mod change;
 pub mod codec;
 pub mod date;
 pub mod db;
+mod describe;
 pub mod error;
 pub mod exec;
 pub mod explain;
@@ -31,5 +32,6 @@ mod vacuum;
 pub mod value;
 
 pub use db::{Connection, Database, Field, Outcome, Prepared};
+pub use describe::Description;
 pub use error::{Error, ErrorKind, Result};
 pub use value::{Row, Type, Value};

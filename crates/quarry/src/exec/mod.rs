@@ -18,6 +18,7 @@ mod window;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Result, fail};
 use crate::storage::page::PageId;
@@ -79,6 +80,8 @@ pub struct RunOptions<'a> {
     pub trace: usize,
     /// Rows to look at before giving up. It stops queries that run away.
     pub max_steps: u64,
+    /// Set from outside to stop the query.
+    pub interrupt: Option<&'a AtomicBool>,
     /// Bytes that all operators together may hold.
     pub max_memory: u64,
     pub seed: u64,
@@ -93,6 +96,7 @@ impl Default for RunOptions<'_> {
             trace: 0,
             params: &[],
             max_steps: u64::MAX,
+            interrupt: None,
             max_memory: u64::MAX,
             seed: 0,
         }
@@ -168,6 +172,11 @@ impl<'a> Ctx<'a> {
     fn step(&self) -> Result<()> {
         let steps = self.steps.get() + 1;
         self.steps.set(steps);
+        if steps.is_multiple_of(1024)
+            && self.options.interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            fail!(Interrupted, "the query was stopped");
+        }
         if steps > self.options.max_steps {
             fail!(Interrupted, "the query looked at {} rows without an end", steps - 1);
         }

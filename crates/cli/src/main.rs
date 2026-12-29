@@ -1,6 +1,7 @@
 //! `quarry [file] [sql …]`: a shell for Quarry databases.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -8,12 +9,18 @@ use std::time::Instant;
 use quarry::db::Watch;
 use quarry::sql::parse;
 use quarry::{Connection, Database, Outcome, Type, Value};
+use quarry_server::Server;
 
 const HELP: &str = "\
 Usage: quarry [FILE] [SQL ...]
+       quarry serve FILE [ADDRESS]
 
 Without a file the database lives in memory. Without SQL, statements are read
 from the terminal; each ends with a semicolon.
+
+With serve, programs that speak the PostgreSQL protocol can use the database,
+at 127.0.0.1:5433 unless you say otherwise. There are no passwords, so only
+addresses of this machine are allowed. FILE can be :memory:.
 
 .tables                list tables and views
 .schema [NAME]         show how they were created
@@ -34,13 +41,15 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    let database = match args.next() {
-        Some(path) if path != ":memory:" => Database::open(&path).unwrap_or_else(|error| {
-            eprintln!("{path}: {}", error.render(""));
-            std::process::exit(1)
-        }),
-        _ => Database::in_memory(),
-    };
+    if args.peek().is_some_and(|arg| arg == "serve") {
+        args.next();
+        let Some(path) = args.next() else {
+            eprintln!("say which file to serve, or :memory:");
+            return ExitCode::FAILURE;
+        };
+        return serve(open(Some(path)), args.next().as_deref().unwrap_or("127.0.0.1:5433"));
+    }
+    let database = open(args.next());
     let mut shell = Shell { connection: database.connect(), timer: false };
     let mut given = args.peekable();
     if given.peek().is_some() {
@@ -50,6 +59,39 @@ fn main() -> ExitCode {
     let interactive = std::io::stdin().is_terminal();
     let ok = shell.read(interactive);
     if ok || interactive { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn open(path: Option<String>) -> Database {
+    match path {
+        Some(path) if path != ":memory:" => Database::open(&path).unwrap_or_else(|error| {
+            eprintln!("{path}: {}", error.render(""));
+            std::process::exit(1)
+        }),
+        _ => Database::in_memory(),
+    }
+}
+
+fn serve(database: Database, address: &str) -> ExitCode {
+    let listening = address.to_socket_addrs().and_then(|found| {
+        let found: Vec<_> = found.collect();
+        if !found.iter().all(|address| address.ip().is_loopback()) {
+            let message = "only addresses of this machine are allowed, as there are no passwords";
+            return Err(std::io::Error::other(message));
+        }
+        Server::new(database).listen(&found)
+    });
+    match listening {
+        Ok((address, serve)) => {
+            let (host, port) = (address.ip(), address.port());
+            println!("Listening. Connect with: psql -h {host} -p {port}");
+            serve();
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{address}: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 impl Shell {

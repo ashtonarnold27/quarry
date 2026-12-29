@@ -86,6 +86,9 @@ pub struct Binder<'a> {
     /// The plan will run again with other parameters, so their values must not
     /// become a part of it. `NULL` may, because it changes types.
     pub reusable: bool,
+    /// Instead of values, parameters have a column each, to find out what type
+    /// they need. Such a plan cannot run.
+    pub open: Option<Vec<ColId>>,
     pub columns: Columns,
     ctes: Vec<CteBinding>,
     views: Vec<String>,
@@ -129,6 +132,7 @@ impl<'a> Binder<'a> {
             catalog,
             params,
             reusable: false,
+            open: None,
             columns: Columns::default(),
             ctes: Vec::new(),
             views: Vec::new(),
@@ -172,6 +176,11 @@ impl<'a> Binder<'a> {
 
     fn row_count(&mut self, expr: Option<&Expr>) -> Result<Option<u64>> {
         let Some(expr) = expr else { return Ok(None) };
+        if self.open.is_some() {
+            let count = self.expr(expr, &Scope::default(), &mut Calls::none("LIMIT"))?;
+            self.columns.want(&count, Type::Integer);
+            return Ok(None);
+        }
         // The number of rows shapes the plan, so a reusable one cannot take it
         // from a parameter.
         let params = if self.reusable { &[] } else { self.params };
@@ -1232,6 +1241,7 @@ impl<'a> Binder<'a> {
 
     fn condition(&mut self, expr: &Expr, scope: &Scope, calls: &mut Calls) -> Result<Scalar> {
         let scalar = self.expr(expr, scope, calls)?;
+        self.columns.want(&scalar, Type::Boolean);
         match scalar.ty(&self.columns) {
             None | Some(Type::Boolean) => Ok(scalar),
             Some(ty) => {
@@ -1294,6 +1304,13 @@ impl<'a> Binder<'a> {
         let not = |scalar: Scalar, negated| if negated { scalar.negated() } else { scalar };
         Ok(match &expr.kind {
             ExprKind::Literal(value) => Scalar::Const(value.clone()),
+            ExprKind::Param(index) if self.open.is_some() => {
+                let columns = self.open.get_or_insert_default();
+                while columns.len() <= *index {
+                    columns.push(self.columns.add(format!("${}", columns.len() + 1), None));
+                }
+                Scalar::Column(columns[*index])
+            }
             ExprKind::Param(index) => match self.params.get(*index) {
                 Some(value) => match value.type_of().filter(|_| self.reusable) {
                     Some(ty) => Scalar::Param(*index, ty),
@@ -1344,6 +1361,7 @@ impl<'a> Binder<'a> {
                 let expr = self.boxed(expr, scope, calls)?;
                 let pattern = self.boxed(pattern, scope, calls)?;
                 for side in [&expr, &pattern] {
+                    self.columns.want(side, Type::Text);
                     if let Some(ty) = side.ty(&self.columns).filter(|ty| *ty != Type::Text) {
                         fail!(Type, "LIKE compares texts, not {ty}");
                     }
@@ -1411,6 +1429,7 @@ impl<'a> Binder<'a> {
             }
             ExprKind::Cast { expr, ty } => {
                 let scalar = self.expr(expr, scope, calls)?;
+                self.columns.want(&scalar, *ty);
                 match scalar.ty(&self.columns) {
                     Some(from) if from == *ty => scalar,
                     Some(from) if !crate::exec::eval::can_cast(from, *ty) => {
@@ -2081,7 +2100,10 @@ fn unify(a: Option<Type>, b: Option<Type>) -> Result<Option<Type>> {
 /// Converts an expression to a type, if that needs no guessing.
 pub fn coerce(expr: Scalar, to: Type, columns: &Columns) -> Result<Scalar> {
     match (expr.ty(columns), &expr) {
-        (None, _) => Ok(expr),
+        (None, _) => {
+            columns.want(&expr, to);
+            Ok(expr)
+        }
         (Some(from), _) if from == to => Ok(expr),
         (Some(Type::Integer), Scalar::Const(Value::Integer(i))) if to == Type::Real => {
             Ok(Scalar::Const(Value::Real(*i as f64)))

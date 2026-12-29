@@ -1,0 +1,212 @@
+//! Talks to the server with a PostgreSQL driver that knows nothing of Quarry.
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::{Days, NaiveDate};
+use postgres::error::SqlState;
+use postgres::fallible_iterator::FallibleIterator;
+use postgres::{Client, NoTls, SimpleQueryMessage};
+use quarry::Database;
+use quarry_server::Server;
+
+fn serve() -> SocketAddr {
+    let (address, serve) =
+        Server::new(Database::in_memory()).listen(&[([127, 0, 0, 1], 0).into()]).unwrap();
+    thread::spawn(serve);
+    address
+}
+
+fn connect(address: SocketAddr) -> Client {
+    let port = address.port();
+    Client::connect(&format!("host=127.0.0.1 port={port} user=test"), NoTls).unwrap()
+}
+
+#[test]
+fn values_of_every_type_go_in_and_come_out() {
+    let mut client = connect(serve());
+    client
+        .batch_execute(
+            "CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT, size REAL, new BOOLEAN, made DATE)",
+        )
+        .unwrap();
+    let insert = client.prepare("INSERT INTO things VALUES ($1, $2, $3, $4, $5)").unwrap();
+    let day = |i: i64| NaiveDate::from_ymd_opt(1999, 12, 30).unwrap() + Days::new(i as u64);
+    for i in 0..10_i64 {
+        let name = (i != 3).then(|| format!("thing {i}"));
+        let size = i as f64 / 2.0;
+        let changed = client.execute(&insert, &[&i, &name, &size, &(i % 2 == 0), &day(i)]).unwrap();
+        assert_eq!(changed, 1);
+    }
+    let rows = client
+        .query(
+            "SELECT id, name, size, new, made FROM things WHERE size >= $1 AND id < $2 ORDER BY id",
+            &[&1.0, &5_i64],
+        )
+        .unwrap();
+    let rows: Vec<(i64, Option<String>, f64, bool, NaiveDate)> =
+        rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))).collect();
+    assert_eq!(
+        rows,
+        [
+            (2, Some("thing 2".into()), 1.0, true, day(2)),
+            (3, None, 1.5, false, day(3)),
+            (4, Some("thing 4".into()), 2.0, true, day(4))
+        ]
+    );
+}
+
+#[test]
+fn errors_have_the_codes_of_postgresql_and_the_connection_survives() {
+    let mut client = connect(serve());
+    client
+        .batch_execute(
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER NOT NULL CHECK (n > 0));
+             CREATE TABLE b (a INTEGER REFERENCES a);
+             INSERT INTO a VALUES (1, 1)",
+        )
+        .unwrap();
+    for (sql, code) in [
+        ("SELEC 1", SqlState::SYNTAX_ERROR),
+        ("SELECT * FROM nowhere", SqlState::UNDEFINED_TABLE),
+        ("SELECT x FROM a", SqlState::UNDEFINED_COLUMN),
+        ("SELECT nothing(1)", SqlState::UNDEFINED_FUNCTION),
+        ("INSERT INTO a VALUES (1, 2)", SqlState::UNIQUE_VIOLATION),
+        ("INSERT INTO a VALUES (2, NULL)", SqlState::NOT_NULL_VIOLATION),
+        ("INSERT INTO a VALUES (2, -5)", SqlState::CHECK_VIOLATION),
+        ("INSERT INTO b VALUES (9)", SqlState::FOREIGN_KEY_VIOLATION),
+        ("SELECT 1 / 0", SqlState::DIVISION_BY_ZERO),
+        ("COMMIT", SqlState::INVALID_TRANSACTION_STATE),
+    ] {
+        let extended = client.query(sql, &[]).unwrap_err();
+        assert_eq!(extended.code(), Some(&code), "{sql}: {extended:?}");
+        let simple = client.simple_query(sql).unwrap_err();
+        assert_eq!(simple.code(), Some(&code), "{sql}: {simple:?}");
+    }
+    assert_eq!(client.query_one("SELECT count(*) FROM a", &[]).unwrap().get::<_, i64>(0), 1);
+}
+
+#[test]
+fn several_statements_in_one_message_happen_together_or_not_at_all() {
+    let mut client = connect(serve());
+    client.batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+    client.batch_execute("INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)").unwrap_err();
+    let answers = client
+        .simple_query("SELECT count(*) AS n FROM t; INSERT INTO t VALUES (1), (2); SELECT id FROM t ORDER BY id")
+        .unwrap();
+    let shown: Vec<String> = answers
+        .iter()
+        .filter_map(|answer| match answer {
+            SimpleQueryMessage::Row(row) => row.get(0).map(String::from),
+            SimpleQueryMessage::CommandComplete(count) => Some(format!("({count})")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, ["0", "(1)", "(2)", "1", "2", "(2)"]);
+}
+
+#[test]
+fn transactions_of_two_clients_do_not_see_each_other() {
+    let address = serve();
+    let (mut one, mut two) = (connect(address), connect(address));
+    one.batch_execute("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)").unwrap();
+    let sum = |client: &mut Client| {
+        client.query_one("SELECT sum(n) FROM t", &[]).unwrap().get::<_, i64>(0)
+    };
+    let mut change = one.transaction().unwrap();
+    change.execute("UPDATE t SET n = n + $1", &[&10_i64]).unwrap();
+    assert_eq!(sum(&mut two), 1);
+    // The second one waits for the first.
+    let waiting = thread::spawn(move || {
+        two.execute("UPDATE t SET n = n * 2", &[]).unwrap();
+        two
+    });
+    thread::sleep(Duration::from_millis(50));
+    change.commit().unwrap();
+    assert_eq!(sum(&mut waiting.join().unwrap()), 22);
+    // One that is dropped changes nothing.
+    one.transaction().unwrap().execute("DELETE FROM t", &[]).unwrap();
+    assert_eq!(sum(&mut one), 22);
+}
+
+#[test]
+fn rows_can_be_fetched_a_few_at_a_time() {
+    let mut client = connect(serve());
+    let mut transaction = client.transaction().unwrap();
+    let portal = transaction.bind("SELECT * FROM generate_series(1, 7)", &[]).unwrap();
+    let mut sizes = Vec::new();
+    loop {
+        let rows = transaction.query_portal(&portal, 3).unwrap();
+        sizes.push(rows.len());
+        if rows.len() < 3 {
+            break;
+        }
+    }
+    assert_eq!(sizes, [3, 3, 1]);
+    drop(transaction);
+    let rows = client.query_raw("SELECT * FROM generate_series(1, 50000)", None::<i64>);
+    assert_eq!(rows.unwrap().count().unwrap(), 50_000);
+}
+
+#[test]
+fn a_long_query_can_be_stopped() {
+    let mut client = connect(serve());
+    let token = client.cancel_token();
+    let stop = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        token.cancel_query(NoTls).unwrap();
+    });
+    let start = Instant::now();
+    let endless = "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b WHERE a + b = 7";
+    let error = client.query(endless, &[]).unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED), "{error:?}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+    stop.join().unwrap();
+    assert_eq!(client.query_one("SELECT 5", &[]).unwrap().get::<_, i64>(0), 5);
+}
+
+#[test]
+fn questions_about_postgresql_itself_get_an_answer() {
+    let mut client = connect(serve());
+    client.batch_execute("CREATE TABLE t (id INTEGER); CREATE VIEW v AS SELECT id FROM t").unwrap();
+    client.batch_execute("SET search_path TO nowhere").unwrap();
+    client.execute("SET extra_float_digits = 3", &[]).unwrap();
+    let version: String = client.query_one("SELECT version()", &[]).unwrap().get(0);
+    assert!(version.starts_with("PostgreSQL 16.0, played by Quarry"));
+    // What psql sends for \d, but for its last lines.
+    let list = r#"SELECT n.nspname as "Schema", c.relname as "Name"
+        FROM pg_catalog.pg_class c
+        WHERE c.relkind IN ('r','p','v','m','S','f','')"#;
+    let names: Vec<String> =
+        client.query(list, &[]).unwrap().iter().map(|row| row.get("Name")).collect();
+    assert_eq!(names, ["t", "v"]);
+}
+
+/// Whatever comes in, the server goes on for the others.
+#[test]
+fn nonsense_ends_only_its_own_connection() {
+    let address = serve();
+    let mut client = connect(address);
+    let hello = b"\0\0\0\x11\0\x03\0\0user\0me\0\0";
+    let nonsense: [&[u8]; 6] = [
+        b"GET / HTTP/1.1\r\n\r\n",
+        b"\0\0\0\0",
+        b"\xff\xff\xff\xff\0\x03\0\0",
+        b"Q\0\0\0\x02",
+        b"Q\0\0\0\x06ab",
+        b"B\0\0\0\x0a\0\0\0\0\xff\xffE\0\0\0\x04D\0\0\0\x05x",
+    ];
+    for (i, bytes) in nonsense.iter().enumerate() {
+        let mut stream = TcpStream::connect(address).unwrap();
+        if i >= 3 {
+            stream.write_all(hello).unwrap();
+        }
+        stream.write_all(bytes).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        // The server may close it with some of it unread.
+        let _ = stream.read_to_end(&mut Vec::new());
+    }
+    assert_eq!(client.query_one("SELECT 5", &[]).unwrap().get::<_, i64>(0), 5);
+}

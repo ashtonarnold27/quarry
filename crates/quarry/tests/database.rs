@@ -448,3 +448,47 @@ fn a_vacuum_is_a_part_of_its_transaction() {
     assert_eq!(number(&mut reader, "SELECT count(*) FROM accounts"), 11);
     database.check().unwrap();
 }
+
+#[test]
+fn a_statement_tells_what_its_parameters_are() {
+    use quarry::Type::*;
+    let mut connection = Database::in_memory().connect();
+    connection
+        .execute(
+            "CREATE TABLE pets (id INTEGER PRIMARY KEY, name TEXT, born DATE, weight REAL, wild BOOLEAN)",
+        )
+        .unwrap();
+    let describe = |sql: &str| {
+        let description = connection.describe(&connection.prepare(sql).unwrap()).unwrap();
+        let fields = description
+            .fields
+            .map(|fields| fields.into_iter().map(|f| (f.name, f.ty)).collect::<Vec<_>>());
+        (description.params, fields)
+    };
+    let field = |name: &str, ty| (name.to_string(), ty);
+    assert_eq!(
+        describe("SELECT name, $3 AS x FROM pets WHERE id = $1 AND born > $2 AND wild LIMIT $4"),
+        (
+            vec![Some(Integer), Some(Date), None, Some(Integer)],
+            Some(vec![field("name", Some(Text)), field("x", None)])
+        )
+    );
+    assert_eq!(
+        describe("INSERT INTO pets (weight, name) VALUES ($1, $2), ($3, upper($4)) RETURNING id"),
+        (
+            vec![Some(Real), Some(Text), Some(Real), Some(Text)],
+            Some(vec![field("id", Some(Integer))])
+        )
+    );
+    assert_eq!(
+        describe("UPDATE pets SET weight = weight + $1, wild = $2 WHERE name IN ($3) OR $4"),
+        (vec![Some(Real), Some(Boolean), Some(Text), Some(Boolean)], None)
+    );
+    assert_eq!(
+        describe("SELECT $1::date, name LIKE $2 FROM pets WHERE weight BETWEEN $3 AND 5"),
+        (
+            vec![Some(Date), Some(Text), Some(Real)],
+            Some(vec![field("$1", Some(Date)), field("name LIKE $2", Some(Boolean))])
+        )
+    );
+}

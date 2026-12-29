@@ -156,6 +156,29 @@ impl<'a> Parser<'a> {
         token
     }
 
+    /// What programs written for other databases ask of a transaction. All of
+    /// it is granted already, because every transaction is serializable.
+    fn transaction_modes(&mut self) -> Result<()> {
+        loop {
+            if self.take_words(&["isolation", "level"]) {
+                let known = self.take_word("serializable")
+                    || self.take_words(&["repeatable", "read"])
+                    || self.take_words(&["read", "committed"])
+                    || self.take_words(&["read", "uncommitted"]);
+                if !known {
+                    return Err(self.unexpected("SERIALIZABLE"));
+                }
+            } else if !self.take_words(&["read", "write"])
+                && !self.take_words(&["read", "only"])
+                && !self.take_word("deferrable")
+                && !self.take_words(&["not", "deferrable"])
+            {
+                return Ok(());
+            }
+            self.take_symbol(",");
+        }
+    }
+
     fn unexpected(&self, wanted: &str) -> Error {
         let token = self.peek();
         let found = match &token.kind {
@@ -305,17 +328,24 @@ impl<'a> Parser<'a> {
             "begin" => {
                 self.advance();
                 let immediate = self.take_word("immediate");
-                self.take_word("transaction");
+                let _ = self.take_word("transaction") || self.take_word("work");
+                self.transaction_modes()?;
                 Ok(Statement::Begin { immediate })
             }
-            "commit" => {
+            "start" => {
                 self.advance();
-                self.take_word("transaction");
+                self.expect_word("transaction")?;
+                self.transaction_modes()?;
+                Ok(Statement::Begin { immediate: false })
+            }
+            "commit" | "end" => {
+                self.advance();
+                let _ = self.take_word("transaction") || self.take_word("work");
                 Ok(Statement::Commit)
             }
             "rollback" => {
                 self.advance();
-                self.take_word("transaction");
+                let _ = self.take_word("transaction") || self.take_word("work");
                 let to = if self.take_word("to") {
                     self.take_word("savepoint");
                     Some(self.name("a savepoint name")?)
@@ -1239,7 +1269,7 @@ fn number(token: &Token, sign: &str) -> Result<Value> {
     value.ok_or_else(|| err!(Syntax, "{text} is too big").at(token.span))
 }
 
-const STATEMENTS: [&str; 18] = [
+const STATEMENTS: [&str; 19] = [
     "vacuum",
     "select",
     "insert",
@@ -1251,6 +1281,7 @@ const STATEMENTS: [&str; 18] = [
     "analyze",
     "explain",
     "begin",
+    "start",
     "commit",
     "rollback",
     "savepoint",

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::{self, Catalog, Table};
@@ -80,6 +81,7 @@ impl Database {
             planner: PlannerOptions::default(),
             max_steps: u64::MAX,
             max_memory: u64::MAX,
+            interrupt: Arc::default(),
             seed: 0,
         }
     }
@@ -239,6 +241,8 @@ pub struct Connection {
     pub max_steps: u64,
     /// Bytes that a query may hold in memory, more or less.
     pub max_memory: u64,
+    /// Whoever sets this stops the running statement, from any thread.
+    pub interrupt: Arc<AtomicBool>,
     seed: u64,
 }
 
@@ -271,6 +275,14 @@ impl Connection {
     /// Whether this connection holds the permit to write.
     pub fn is_writing(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.txn.is_writing())
+    }
+
+    /// The tables as the next statement will see them.
+    pub(crate) fn catalog(&self) -> Result<Arc<Catalog>> {
+        match &self.session {
+            Some(session) => Ok(session.catalog.clone()),
+            None => Ok(self.database.snapshot()?.1),
+        }
     }
 
     /// The commit that an open transaction sees, once it has started to read.
@@ -362,6 +374,7 @@ impl Connection {
             planner: self.planner,
             max_steps: self.max_steps,
             max_memory: self.max_memory,
+            interrupt: &self.interrupt,
             seed: self.seed,
         };
         if let Some(session) = &mut self.session {
@@ -459,6 +472,12 @@ pub struct Prepared {
     known: Option<Known>,
 }
 
+impl Prepared {
+    pub fn statement(&self) -> &Statement {
+        &self.statement
+    }
+}
+
 /// What an earlier run of a prepared query found out.
 struct Known {
     // As long as this one is alive, no other catalog can have its address.
@@ -501,6 +520,7 @@ struct Runner<'a> {
     planner: PlannerOptions,
     max_steps: u64,
     max_memory: u64,
+    interrupt: &'a AtomicBool,
     seed: u64,
 }
 
@@ -576,6 +596,7 @@ impl Runner<'_> {
             trace: self.watch.trace,
             max_steps: self.max_steps,
             max_memory: self.max_memory,
+            interrupt: Some(self.interrupt),
             seed: self.seed,
             params: self.params,
         };
@@ -864,7 +885,7 @@ fn constant_rows(plan: &mut Logical) -> Option<Vec<Row>> {
     Some(rows.into_iter().map(|row| row.into_iter().map(value).collect()).collect())
 }
 
-fn insert_targets(table: &Table, columns: &[Ident]) -> Result<Vec<usize>> {
+pub(crate) fn insert_targets(table: &Table, columns: &[Ident]) -> Result<Vec<usize>> {
     if columns.is_empty() {
         return Ok((0..table.columns.len()).collect());
     }
@@ -882,7 +903,7 @@ fn insert_targets(table: &Table, columns: &[Ident]) -> Result<Vec<usize>> {
 /// The key that may clash, the new values and the condition of `DO UPDATE`.
 type BoundConflict = (Option<Vec<usize>>, Vec<(usize, Scalar)>, Option<Scalar>);
 
-fn bind_conflict(
+pub(crate) fn bind_conflict(
     binder: &mut Binder,
     table: &Arc<Table>,
     conflict: &OnConflict,
