@@ -10,7 +10,7 @@ use super::access::{Jumper, Reader, Scan, Test, take_tests};
 use super::aggregate::{HashAggregate, SortedAggregate};
 use super::eval::NoEnv;
 use super::func::Function;
-use super::join::{HashJoin, IndexJoin, Lateral, MergeJoin, NestedLoop};
+use super::join::{HashJoin, IndexJoin, Lateral, MergeJoin, NestedLoop, Probing};
 use super::memory::Held;
 use super::relational::*;
 use super::sieve::Sieve;
@@ -184,7 +184,7 @@ impl Builder<'_> {
                     left: self.build(left, number),
                     right: self.build(right, number),
                     built: None,
-                    probe: None,
+                    probe: Probing::default(),
                     leftover: 0,
                     scratch: Vec::new(),
                 })
@@ -224,7 +224,9 @@ impl Builder<'_> {
                     filter,
                     right_width: both.len() - left.columns.len(),
                     left: self.build(left, number),
-                    current: None,
+                    left_row: Vec::new(),
+                    matched: false,
+                    open: false,
                 })
             }
             Op::NestedLoop { kind, left, right, on } => {

@@ -60,7 +60,7 @@ SQLite has no decimal numbers, times, intervals, regular expressions or `MERGE`,
 
 With `--patterns` it sends random regular expressions with random texts instead, and compares every match and every group. 200,000 patterns with six texts each agree. 1,500 answers from PostgreSQL are kept in [`regex.txt`](../crates/quarry/tests/regex.txt), so every CI run checks them without a server.
 
-[`tools/merge_against_postgres.py`](../tools/merge_against_postgres.py) runs random `MERGE` statements in both and compares the count, the errors and the table that is left. 5,000 of 5,000 agree.
+[`tools/merge_against_postgres.py`](../tools/merge_against_postgres.py) runs random `MERGE` statements in both and compares the count, the errors and the table that is left. 5,000 of 5,000 agree. One thing is left open on purpose: PostgreSQL looks for duplicate keys after each row, so a `MERGE` that deletes a row and inserts its key again works or fails there depending on the order of the rows. Quarry looks once at the end and accepts it.
 
 [`tools/windows_against_postgres.py`](../tools/windows_against_postgres.py) asks for random window frames, percentiles and modes. All of 10,000 answers agree.
 
