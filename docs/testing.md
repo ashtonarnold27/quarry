@@ -22,6 +22,7 @@ Mistakes that this found, all of them in queries that looked too odd to write a 
 
 - A subquery that appeared twice in one expression shared its state, so the second use read the parameters of the first.
 - A condition over three tables was applied twice in some join orders. The answer was right, but the estimate was not.
+- Tables that fell into three or more groups with nothing to link them crashed the planner. It showed up only after about ten thousand seeds.
 - An outer column that a subquery selected kept its identity, so later rules confused the two.
 
 ## Power cuts
@@ -37,4 +38,4 @@ The crash lab in the playground is the same disk with a user interface.
 - Property tests hold a B+tree against `BTreeMap` through random changes.
 - Scripts in [`crates/quarry/tests/sql`](../crates/quarry/tests/sql) hold statements with their expected output. `QUARRY_BLESS=1 cargo test -p quarry --test sql` rewrites them.
 - A greedy query of each kind must end with an error when memory is limited.
-- Playwright drives the playground in Chromium: every example, the replay, the four transaction stories, power cuts, stopping an endless query, saving and opening a file, and a phone's width.
+- Playwright drives the playground in Chromium, Firefox and WebKit, and on two phones with touch: every example, the replay, the four transaction stories, power cuts, stopping an endless query, saving and opening a file, and a phone's width.

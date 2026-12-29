@@ -22,7 +22,7 @@ Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache
 - **Readers never wait.** Pages have versions, so a transaction reads the database as of one commit while another one writes. Every history is serializable. [Why](docs/decisions/0002-page-versions.md)
 - **It rewrites subqueries.** A correlated subquery that would run once per row becomes one join. On the sample database that takes 2 ms instead of the 1.5 s that SQLite needs without a suitable index. [How](docs/decisions/0005-subqueries.md)
 
-It is also slower than SQLite at most other things, typically two to six times. [Measurements, and why](docs/performance.md)
+It is also slower than SQLite at most other things, usually one and a half to six times. [Measurements, and why](docs/performance.md)
 
 ## Run it
 
