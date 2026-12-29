@@ -1,0 +1,1271 @@
+//! A recursive descent parser, with precedence climbing for expressions.
+
+use super::ast::*;
+use super::lexer::{Token, TokenKind, tokenize};
+use crate::date;
+use crate::error::{Error, Result, Span, err};
+use crate::value::{Type, Value};
+
+/// Limits how deep a tree can get, because later stages walk it recursively.
+const MAX_DEPTH: u32 = 100;
+const MAX_CHAIN: u32 = 1000;
+
+/// Words that cannot be a name without quotes.
+const RESERVED: [&str; 62] = [
+    "all",
+    "and",
+    "as",
+    "asc",
+    "between",
+    "by",
+    "case",
+    "cast",
+    "check",
+    "constraint",
+    "create",
+    "cross",
+    "default",
+    "delete",
+    "desc",
+    "distinct",
+    "drop",
+    "else",
+    "end",
+    "except",
+    "exists",
+    "false",
+    "foreign",
+    "from",
+    "full",
+    "group",
+    "having",
+    "ilike",
+    "in",
+    "inner",
+    "insert",
+    "intersect",
+    "into",
+    "is",
+    "join",
+    "left",
+    "like",
+    "limit",
+    "not",
+    "null",
+    "offset",
+    "on",
+    "or",
+    "order",
+    "outer",
+    "primary",
+    "references",
+    "returning",
+    "right",
+    "select",
+    "set",
+    "table",
+    "then",
+    "true",
+    "union",
+    "unique",
+    "update",
+    "using",
+    "values",
+    "when",
+    "where",
+    "with",
+];
+
+pub fn is_reserved(word: &str) -> bool {
+    RESERVED.binary_search(&word).is_ok()
+}
+
+/// Every statement in the text, with the place it came from.
+pub fn parse(sql: &str) -> Result<Vec<(Statement, Span)>> {
+    let mut parser = Parser::new(sql)?;
+    let mut statements = Vec::new();
+    loop {
+        while parser.take_symbol(";") {}
+        if parser.peek().kind == TokenKind::End {
+            return Ok(statements);
+        }
+        let start = parser.peek().span;
+        let statement = parser.statement()?;
+        statements.push((statement, start.to(parser.last)));
+        if parser.peek().kind != TokenKind::End && !parser.is_symbol(";") {
+            return Err(parser.unexpected("the end of the statement"));
+        }
+    }
+}
+
+/// Exactly one statement.
+pub fn parse_one(sql: &str) -> Result<Statement> {
+    let mut statements = parse(sql)?;
+    match statements.len() {
+        1 => Ok(statements.remove(0).0),
+        0 => Err(err!(Syntax, "there is no statement here")),
+        _ => Err(err!(Syntax, "expected one statement, found several").at(statements[1].1)),
+    }
+}
+
+pub fn parse_expr(sql: &str) -> Result<Expr> {
+    let mut parser = Parser::new(sql)?;
+    let expr = parser.expr()?;
+    if parser.peek().kind == TokenKind::End {
+        Ok(expr)
+    } else {
+        Err(parser.unexpected("the end of the expression"))
+    }
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+    /// Where the newest consumed token was.
+    last: Span,
+    depth: u32,
+}
+
+impl Parser {
+    fn new(sql: &str) -> Result<Self> {
+        let mut tokens = tokenize(sql)?;
+        tokens.retain(|t| t.kind != TokenKind::Comment);
+        Ok(Self { tokens, at: 0, last: Span::default(), depth: 0 })
+    }
+
+    // Tokens.
+
+    fn peek(&self) -> &Token {
+        &self.tokens[self.at]
+    }
+
+    fn peek_at(&self, ahead: usize) -> &Token {
+        &self.tokens[(self.at + ahead).min(self.tokens.len() - 1)]
+    }
+
+    fn advance(&mut self) -> Token {
+        let token = self.tokens[self.at].clone();
+        self.last = token.span;
+        if self.at + 1 < self.tokens.len() {
+            self.at += 1;
+        }
+        token
+    }
+
+    fn unexpected(&self, wanted: &str) -> Error {
+        let token = self.peek();
+        let found = match &token.kind {
+            TokenKind::End => "the end".into(),
+            TokenKind::Symbol(symbol) => format!("'{symbol}'"),
+            TokenKind::Text => format!("the text '{}'", token.text),
+            _ => format!("'{}'", token.text),
+        };
+        let error = err!(Syntax, "expected {wanted}, found {found}").at(token.span);
+        let word = token.text.to_lowercase();
+        if token.kind == TokenKind::Word && wanted.contains("name") && is_reserved(&word) {
+            return error
+                .hint(format!("{word} is a keyword; write \"{word}\" to use it as a name"));
+        }
+        error
+    }
+
+    fn word_at(&self, ahead: usize, word: &str) -> bool {
+        let token = self.peek_at(ahead);
+        token.kind == TokenKind::Word && token.text.eq_ignore_ascii_case(word)
+    }
+
+    fn is_word(&self, word: &str) -> bool {
+        self.word_at(0, word)
+    }
+
+    fn take_word(&mut self, word: &str) -> bool {
+        let found = self.is_word(word);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    /// Takes several words, or none of them.
+    fn take_words(&mut self, words: &[&str]) -> bool {
+        let found = words.iter().enumerate().all(|(i, word)| self.word_at(i, word));
+        if found {
+            words.iter().for_each(|_| drop(self.advance()));
+        }
+        found
+    }
+
+    fn expect_word(&mut self, word: &str) -> Result<()> {
+        if self.take_word(word) { Ok(()) } else { Err(self.unexpected(&word.to_uppercase())) }
+    }
+
+    fn is_symbol(&self, symbol: &str) -> bool {
+        matches!(self.peek().kind, TokenKind::Symbol(s) if s == symbol)
+    }
+
+    fn take_symbol(&mut self, symbol: &str) -> bool {
+        let found = self.is_symbol(symbol);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn expect_symbol(&mut self, symbol: &str) -> Result<()> {
+        if self.take_symbol(symbol) { Ok(()) } else { Err(self.unexpected(&format!("'{symbol}'"))) }
+    }
+
+    fn is_name(&self) -> bool {
+        match self.peek().kind {
+            TokenKind::Quoted => true,
+            TokenKind::Word => !is_reserved(&self.peek().text.to_lowercase()),
+            _ => false,
+        }
+    }
+
+    fn name(&mut self, what: &str) -> Result<Ident> {
+        if !self.is_name() {
+            return Err(self.unexpected(what));
+        }
+        let token = self.advance();
+        // Names ignore case unless they are quoted.
+        let quoted = token.kind == TokenKind::Quoted;
+        let name = if quoted { token.text } else { token.text.to_lowercase() };
+        Ok(Ident { name, span: token.span })
+    }
+
+    fn commas<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = vec![item(self)?];
+        while self.take_symbol(",") {
+            items.push(item(self)?);
+        }
+        Ok(items)
+    }
+
+    /// Names in parentheses.
+    fn names(&mut self) -> Result<Vec<Ident>> {
+        self.expect_symbol("(")?;
+        let names = self.commas(|p| p.name("a column name"))?;
+        self.expect_symbol(")")?;
+        Ok(names)
+    }
+
+    fn optional_names(&mut self) -> Result<Vec<Ident>> {
+        if self.is_symbol("(") { self.names() } else { Ok(Vec::new()) }
+    }
+
+    /// Runs a rule that can contain itself.
+    fn nested<T>(&mut self, rule: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            return Err(err!(Syntax, "this is nested too deeply").at(self.peek().span));
+        }
+        self.depth += 1;
+        let result = rule(self);
+        self.depth -= 1;
+        result
+    }
+
+    // Statements.
+
+    fn statement(&mut self) -> Result<Statement> {
+        let token = self.peek().clone();
+        if self.is_symbol("(") {
+            return Ok(Statement::Query(Box::new(self.query()?)));
+        }
+        if token.kind != TokenKind::Word {
+            return Err(self.unexpected("a statement"));
+        }
+        match token.text.to_lowercase().as_str() {
+            "select" | "with" | "values" => Ok(Statement::Query(Box::new(self.query()?))),
+            "insert" => self.insert(),
+            "update" => self.update(),
+            "delete" => self.delete(),
+            "create" => self.create(),
+            "drop" => self.drop_object(),
+            "alter" => self.alter(),
+            "analyze" => {
+                self.advance();
+                let table = if self.is_name() { Some(self.name("a table name")?) } else { None };
+                Ok(Statement::Analyze(table))
+            }
+            "explain" => {
+                self.advance();
+                let analyze = self.take_word("analyze");
+                let statement = Box::new(self.nested(Self::statement)?);
+                Ok(Statement::Explain { analyze, statement })
+            }
+            "begin" => {
+                self.advance();
+                let immediate = self.take_word("immediate");
+                self.take_word("transaction");
+                Ok(Statement::Begin { immediate })
+            }
+            "commit" => {
+                self.advance();
+                self.take_word("transaction");
+                Ok(Statement::Commit)
+            }
+            "rollback" => {
+                self.advance();
+                self.take_word("transaction");
+                let to = if self.take_word("to") {
+                    self.take_word("savepoint");
+                    Some(self.name("a savepoint name")?)
+                } else {
+                    None
+                };
+                Ok(Statement::Rollback { to })
+            }
+            "savepoint" => {
+                self.advance();
+                Ok(Statement::Savepoint(self.name("a savepoint name")?))
+            }
+            "release" => {
+                self.advance();
+                self.take_word("savepoint");
+                Ok(Statement::Release(self.name("a savepoint name")?))
+            }
+            "checkpoint" => {
+                self.advance();
+                Ok(Statement::Checkpoint)
+            }
+            other => {
+                let error = self.unexpected("a statement");
+                Err(match nearest(other, &STATEMENTS) {
+                    Some(word) => error.hint(format!("did you mean {}?", word.to_uppercase())),
+                    None => error,
+                })
+            }
+        }
+    }
+
+    fn insert(&mut self) -> Result<Statement> {
+        self.expect_word("insert")?;
+        self.expect_word("into")?;
+        let table = self.name("a table name")?;
+        let columns = if self.is_symbol("(") && !self.word_at(1, "select") {
+            self.names()?
+        } else {
+            Vec::new()
+        };
+        let source = self.query()?;
+        let on_conflict = if self.take_words(&["on", "conflict"]) {
+            let columns = self.optional_names()?;
+            self.expect_word("do")?;
+            if self.take_word("nothing") {
+                Some(OnConflict { columns, set: Vec::new(), filter: None })
+            } else {
+                self.expect_word("update")?;
+                let set = self.assignments()?;
+                Some(OnConflict { columns, set, filter: self.filter()? })
+            }
+        } else {
+            None
+        };
+        let returning = self.returning()?;
+        Ok(Statement::Insert(Box::new(Insert { table, columns, source, on_conflict, returning })))
+    }
+
+    fn assignments(&mut self) -> Result<Vec<(Ident, Expr)>> {
+        self.expect_word("set")?;
+        self.commas(|p| {
+            let column = p.name("a column name")?;
+            p.expect_symbol("=")?;
+            Ok((column, p.expr()?))
+        })
+    }
+
+    fn filter(&mut self) -> Result<Option<Expr>> {
+        if self.take_word("where") { self.expr().map(Some) } else { Ok(None) }
+    }
+
+    fn returning(&mut self) -> Result<Vec<SelectItem>> {
+        if self.take_word("returning") { self.commas(Self::select_item) } else { Ok(Vec::new()) }
+    }
+
+    fn update(&mut self) -> Result<Statement> {
+        self.expect_word("update")?;
+        let table = self.name("a table name")?;
+        let alias = self.alias()?;
+        let set = self.assignments()?;
+        let filter = self.filter()?;
+        let returning = self.returning()?;
+        Ok(Statement::Update(Box::new(Update { table, alias, set, filter, returning })))
+    }
+
+    fn delete(&mut self) -> Result<Statement> {
+        self.expect_word("delete")?;
+        self.expect_word("from")?;
+        let table = self.name("a table name")?;
+        let alias = self.alias()?;
+        let filter = self.filter()?;
+        let returning = self.returning()?;
+        Ok(Statement::Delete(Box::new(Delete { table, alias, filter, returning })))
+    }
+
+    fn create(&mut self) -> Result<Statement> {
+        self.expect_word("create")?;
+        if self.take_word("table") {
+            return self.create_table();
+        }
+        if self.take_word("view") {
+            let name = self.name("a view name")?;
+            let columns = self.optional_names()?;
+            self.expect_word("as")?;
+            return Ok(Statement::CreateView(CreateView { name, columns, query: self.query()? }));
+        }
+        let unique = self.take_word("unique");
+        if !self.take_word("index") {
+            return Err(self.unexpected(if unique { "INDEX" } else { "TABLE, INDEX or VIEW" }));
+        }
+        let if_not_exists = self.take_words(&["if", "not", "exists"]);
+        let name = self.name("an index name")?;
+        self.expect_word("on")?;
+        let table = self.name("a table name")?;
+        let columns = self.names()?;
+        Ok(Statement::CreateIndex(CreateIndex { name, table, columns, unique, if_not_exists }))
+    }
+
+    fn create_table(&mut self) -> Result<Statement> {
+        let if_not_exists = self.take_words(&["if", "not", "exists"]);
+        let name = self.name("a table name")?;
+        self.expect_symbol("(")?;
+        let (mut columns, mut constraints) = (Vec::new(), Vec::new());
+        loop {
+            if self.take_word("constraint") {
+                self.name("a constraint name")?;
+            }
+            if self.take_words(&["primary", "key"]) {
+                constraints.push(TableConstraint::PrimaryKey(self.names()?));
+            } else if self.is_word("unique") {
+                self.advance();
+                constraints.push(TableConstraint::Unique(self.names()?));
+            } else if self.take_word("check") {
+                constraints.push(TableConstraint::Check(self.parenthesised()?));
+            } else if self.take_words(&["foreign", "key"]) {
+                let columns = self.names()?;
+                let references = self.references()?;
+                constraints.push(TableConstraint::ForeignKey { columns, references });
+            } else {
+                columns.push(self.column_def()?);
+            }
+            if !self.take_symbol(",") {
+                break;
+            }
+        }
+        self.expect_symbol(")")?;
+        Ok(Statement::CreateTable(CreateTable { name, if_not_exists, columns, constraints }))
+    }
+
+    fn parenthesised(&mut self) -> Result<Expr> {
+        self.expect_symbol("(")?;
+        let expr = self.expr()?;
+        self.expect_symbol(")")?;
+        Ok(expr)
+    }
+
+    fn references(&mut self) -> Result<References> {
+        self.expect_word("references")?;
+        let table = self.name("a table name")?;
+        let columns = self.optional_names()?;
+        let mut on_delete = OnDelete::Restrict;
+        if self.take_words(&["on", "delete"]) {
+            on_delete = if self.take_word("cascade") {
+                OnDelete::Cascade
+            } else if self.take_words(&["set", "null"]) {
+                OnDelete::SetNull
+            } else if self.take_word("restrict") || self.take_words(&["no", "action"]) {
+                OnDelete::Restrict
+            } else {
+                return Err(self.unexpected("CASCADE, SET NULL or RESTRICT"));
+            };
+        }
+        Ok(References { table, columns, on_delete })
+    }
+
+    fn column_def(&mut self) -> Result<ColumnDef> {
+        let mut column = ColumnDef {
+            name: self.name("a column name")?,
+            ty: self.data_type()?,
+            primary_key: false,
+            not_null: false,
+            unique: false,
+            default: None,
+            check: None,
+            references: None,
+        };
+        loop {
+            if self.take_words(&["primary", "key"]) {
+                column.primary_key = true;
+            } else if self.take_words(&["not", "null"]) {
+                column.not_null = true;
+            } else if self.take_word("unique") {
+                column.unique = true;
+            } else if self.take_word("default") {
+                column.default = Some(self.primary()?);
+            } else if self.take_word("check") {
+                column.check = Some(self.parenthesised()?);
+            } else if self.is_word("references") {
+                column.references = Some(self.references()?);
+            } else if !self.take_word("null") {
+                return Ok(column);
+            }
+        }
+    }
+
+    fn data_type(&mut self) -> Result<Type> {
+        let token = self.peek().clone();
+        if token.kind != TokenKind::Word {
+            return Err(self.unexpected("a type"));
+        }
+        let ty = match token.text.to_lowercase().as_str() {
+            "integer" | "int" | "bigint" | "smallint" => Type::Integer,
+            "real" | "float" | "double" => Type::Real,
+            "text" | "varchar" | "char" | "string" => Type::Text,
+            "boolean" | "bool" => Type::Boolean,
+            "date" => Type::Date,
+            "numeric" | "decimal" => {
+                return Err(err!(Unsupported, "there are no exact decimal numbers")
+                    .at(token.span)
+                    .hint("use REAL, or INTEGER with the amount in cents"));
+            }
+            "timestamp" | "datetime" | "time" => {
+                return Err(err!(Unsupported, "there is no type for a time of day")
+                    .at(token.span)
+                    .hint("use DATE for days, or INTEGER for seconds"));
+            }
+            _ => {
+                return Err(self
+                    .unexpected("a type")
+                    .hint("the types are INTEGER, REAL, TEXT, BOOLEAN and DATE"));
+            }
+        };
+        self.advance();
+        if token.text.eq_ignore_ascii_case("double") {
+            self.take_word("precision");
+        }
+        if ty == Type::Text && self.is_symbol("(") {
+            return Err(err!(Unsupported, "texts have no maximum length")
+                .at(self.peek().span)
+                .hint("use TEXT with a constraint such as CHECK (length(name) <= 20)"));
+        }
+        Ok(ty)
+    }
+
+    fn drop_object(&mut self) -> Result<Statement> {
+        self.expect_word("drop")?;
+        let kind = if self.take_word("table") {
+            ObjectKind::Table
+        } else if self.take_word("index") {
+            ObjectKind::Index
+        } else if self.take_word("view") {
+            ObjectKind::View
+        } else {
+            return Err(self.unexpected("TABLE, INDEX or VIEW"));
+        };
+        let if_exists = self.take_words(&["if", "exists"]);
+        Ok(Statement::Drop { kind, name: self.name("a name")?, if_exists })
+    }
+
+    fn alter(&mut self) -> Result<Statement> {
+        self.expect_word("alter")?;
+        self.expect_word("table")?;
+        let table = self.name("a table name")?;
+        let change = if self.take_word("add") {
+            self.take_word("column");
+            TableChange::AddColumn(self.column_def()?)
+        } else if self.take_words(&["rename", "to"]) {
+            TableChange::RenameTo(self.name("a table name")?)
+        } else if self.take_word("rename") {
+            self.take_word("column");
+            let from = self.name("a column name")?;
+            self.expect_word("to")?;
+            TableChange::RenameColumn { from, to: self.name("a column name")? }
+        } else {
+            return Err(self.unexpected("ADD or RENAME"));
+        };
+        Ok(Statement::AlterTable { table, change })
+    }
+
+    // Queries.
+
+    fn query(&mut self) -> Result<Query> {
+        self.nested(|p| {
+            let (mut with, mut recursive) = (Vec::new(), false);
+            if p.take_word("with") {
+                recursive = p.take_word("recursive");
+                with = p.commas(|p| {
+                    let name = p.name("a name for this query")?;
+                    let columns = p.optional_names()?;
+                    p.expect_word("as")?;
+                    p.expect_symbol("(")?;
+                    let query = p.query()?;
+                    p.expect_symbol(")")?;
+                    Ok(Cte { name, columns, query })
+                })?;
+            }
+            let body = p.set_expr(1)?;
+            let order_by = p.order_by()?;
+            let (mut limit, mut offset) = (None, None);
+            loop {
+                if limit.is_none() && p.take_word("limit") {
+                    limit = Some(p.expr()?);
+                } else if offset.is_none() && p.take_word("offset") {
+                    offset = Some(p.expr()?);
+                } else {
+                    return Ok(Query { with, recursive, body, order_by, limit, offset });
+                }
+            }
+        })
+    }
+
+    fn order_by(&mut self) -> Result<Vec<OrderItem>> {
+        if !self.take_words(&["order", "by"]) {
+            return Ok(Vec::new());
+        }
+        self.commas(|p| {
+            let expr = p.expr()?;
+            let descending = p.take_word("desc");
+            if !descending {
+                p.take_word("asc");
+            }
+            let nulls_first = if p.take_words(&["nulls", "first"]) {
+                Some(true)
+            } else if p.take_words(&["nulls", "last"]) {
+                Some(false)
+            } else {
+                None
+            };
+            Ok(OrderItem { expr, descending, nulls_first })
+        })
+    }
+
+    /// `INTERSECT` binds tighter than `UNION` and `EXCEPT`.
+    fn set_expr(&mut self, least: u8) -> Result<SetExpr> {
+        let mut left = if self.take_symbol("(") {
+            let query = self.query()?;
+            self.expect_symbol(")")?;
+            SetExpr::Nested(Box::new(query))
+        } else if self.take_word("values") {
+            SetExpr::Values(self.commas(|p| {
+                p.expect_symbol("(")?;
+                let row = p.commas(Self::expr)?;
+                p.expect_symbol(")")?;
+                Ok(row)
+            })?)
+        } else {
+            SetExpr::Select(Box::new(self.select()?))
+        };
+        let mut chain = 0;
+        loop {
+            let (op, binding) = if self.is_word("union") {
+                (SetOp::Union, 1)
+            } else if self.is_word("except") {
+                (SetOp::Except, 1)
+            } else if self.is_word("intersect") {
+                (SetOp::Intersect, 2)
+            } else {
+                return Ok(left);
+            };
+            if binding < least {
+                return Ok(left);
+            }
+            self.advance();
+            chain += 1;
+            if chain > MAX_DEPTH {
+                return Err(err!(Syntax, "too many queries are combined").at(self.last));
+            }
+            let all = self.take_word("all");
+            if !all {
+                self.take_word("distinct");
+            }
+            let right = Box::new(self.set_expr(binding + 1)?);
+            left = SetExpr::Operation { op, all, left: Box::new(left), right };
+        }
+    }
+
+    fn select(&mut self) -> Result<Select> {
+        self.expect_word("select")?;
+        let distinct = self.take_word("distinct");
+        if !distinct {
+            self.take_word("all");
+        }
+        let items = self.commas(Self::select_item)?;
+        let from = if self.take_word("from") { Some(self.from()?) } else { None };
+        let filter = self.filter()?;
+        let group_by =
+            if self.take_words(&["group", "by"]) { self.commas(Self::expr)? } else { Vec::new() };
+        let having = if self.take_word("having") { Some(self.expr()?) } else { None };
+        Ok(Select { distinct, items, from, filter, group_by, having })
+    }
+
+    fn select_item(&mut self) -> Result<SelectItem> {
+        if self.take_symbol("*") {
+            return Ok(SelectItem::Wildcard(self.last));
+        }
+        let is_dot = |t: &Token, s| matches!(t.kind, TokenKind::Symbol(found) if found == s);
+        if self.is_name() && is_dot(self.peek_at(1), ".") && is_dot(self.peek_at(2), "*") {
+            let table = self.name("a table name")?;
+            self.advance();
+            self.advance();
+            return Ok(SelectItem::TableWildcard(table));
+        }
+        let expr = self.expr()?;
+        Ok(SelectItem::Expr { expr, alias: self.alias()? })
+    }
+
+    fn alias(&mut self) -> Result<Option<Ident>> {
+        if self.take_word("as") || self.is_name() {
+            self.name("a name").map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn from(&mut self) -> Result<TableRef> {
+        let mut left = self.joins()?;
+        while self.take_symbol(",") {
+            let right = Box::new(self.joins()?);
+            let on = JoinOn::Nothing;
+            left = TableRef::Join { kind: JoinKind::Inner, left: Box::new(left), right, on };
+        }
+        Ok(left)
+    }
+
+    fn joins(&mut self) -> Result<TableRef> {
+        let mut left = self.table_ref()?;
+        let mut chain = 0;
+        loop {
+            let (kind, cross) = if self.take_words(&["cross", "join"]) {
+                (JoinKind::Inner, true)
+            } else if self.take_word("join") || self.take_words(&["inner", "join"]) {
+                (JoinKind::Inner, false)
+            } else {
+                let kind = [
+                    ("left", JoinKind::Left),
+                    ("right", JoinKind::Right),
+                    ("full", JoinKind::Full),
+                ];
+                let Some((_, kind)) = kind.into_iter().find(|(word, _)| self.is_word(word)) else {
+                    return Ok(left);
+                };
+                self.advance();
+                self.take_word("outer");
+                self.expect_word("join")?;
+                (kind, false)
+            };
+            chain += 1;
+            if chain > MAX_DEPTH {
+                return Err(err!(Syntax, "too many tables are joined").at(self.last));
+            }
+            let right = Box::new(self.table_ref()?);
+            let on = if cross {
+                JoinOn::Nothing
+            } else if self.take_word("using") {
+                JoinOn::Using(self.names()?)
+            } else if self.take_word("on") {
+                JoinOn::Expr(self.expr()?)
+            } else {
+                let error = self.unexpected("ON or USING");
+                return Err(error.hint("use CROSS JOIN to pair every row with every other"));
+            };
+            left = TableRef::Join { kind, left: Box::new(left), right, on };
+        }
+    }
+
+    fn table_ref(&mut self) -> Result<TableRef> {
+        if self.is_symbol("(") {
+            // Either a query or joins in parentheses.
+            let mut ahead = 1;
+            while matches!(self.peek_at(ahead).kind, TokenKind::Symbol("(")) {
+                ahead += 1;
+            }
+            let query = ["select", "with", "values"].iter().any(|w| self.word_at(ahead, w));
+            self.advance();
+            if !query {
+                let inner = self.nested(Self::from)?;
+                self.expect_symbol(")")?;
+                return Ok(inner);
+            }
+            let query = Box::new(self.query()?);
+            self.expect_symbol(")")?;
+            self.take_word("as");
+            let alias = self.name("a name for this subquery")?;
+            return Ok(TableRef::Derived { query, alias, columns: self.optional_names()? });
+        }
+        let name = self.name("a table name")?;
+        if self.take_symbol("(") {
+            let args = if self.is_symbol(")") { Vec::new() } else { self.commas(Self::expr)? };
+            self.expect_symbol(")")?;
+            let alias = self.alias()?;
+            let columns = if alias.is_some() { self.optional_names()? } else { Vec::new() };
+            return Ok(TableRef::Function { name, args, alias, columns });
+        }
+        Ok(TableRef::Table { name, alias: self.alias()? })
+    }
+
+    // Expressions.
+
+    fn expr(&mut self) -> Result<Expr> {
+        self.binding(0)
+    }
+
+    /// Reads an expression whose operators all bind at least as tightly as
+    /// `least`.
+    fn binding(&mut self, least: u8) -> Result<Expr> {
+        self.nested(|p| p.climb(least))
+    }
+
+    fn climb(&mut self, least: u8) -> Result<Expr> {
+        let mut left = self.prefix()?;
+        let mut chain = 0;
+        while let Some(precedence) = self.infix_precedence() {
+            if precedence < least {
+                break;
+            }
+            chain += 1;
+            if chain > MAX_CHAIN {
+                return Err(err!(Syntax, "this expression is too long").at(self.peek().span));
+            }
+            let start = left.span;
+            let kind = self.infix(left, precedence)?;
+            left = Expr { kind, span: start.to(self.last) };
+        }
+        Ok(left)
+    }
+
+    fn prefix(&mut self) -> Result<Expr> {
+        let start = self.peek().span;
+        let kind = if self.take_word("not") {
+            ExprKind::Unary { op: UnaryOp::Not, expr: Box::new(self.binding(NOT)?) }
+        } else if self.take_symbol("-") {
+            // The smallest integer has no positive counterpart, so a literal
+            // must be read together with its sign.
+            let token = self.peek().clone();
+            match token.kind {
+                TokenKind::Integer | TokenKind::Real => {
+                    self.advance();
+                    ExprKind::Literal(number(&token, "-")?)
+                }
+                _ => {
+                    let expr = Box::new(self.binding(NEGATE)?);
+                    ExprKind::Unary { op: UnaryOp::Negate, expr }
+                }
+            }
+        } else if self.take_symbol("+") {
+            return self.binding(NEGATE);
+        } else {
+            return self.primary();
+        };
+        Ok(Expr { kind, span: start.to(self.last) })
+    }
+
+    fn infix_operator(&self) -> Option<BinaryOp> {
+        Some(match &self.peek().kind {
+            TokenKind::Symbol(symbol) => match *symbol {
+                "=" => BinaryOp::Eq,
+                "<>" | "!=" => BinaryOp::NotEq,
+                "<" => BinaryOp::Less,
+                "<=" => BinaryOp::LessEq,
+                ">" => BinaryOp::Greater,
+                ">=" => BinaryOp::GreaterEq,
+                "||" => BinaryOp::Concat,
+                "+" => BinaryOp::Add,
+                "-" => BinaryOp::Subtract,
+                "*" => BinaryOp::Multiply,
+                "/" => BinaryOp::Divide,
+                "%" => BinaryOp::Modulo,
+                _ => return None,
+            },
+            _ if self.is_word("and") => BinaryOp::And,
+            _ if self.is_word("or") => BinaryOp::Or,
+            _ => return None,
+        })
+    }
+
+    fn infix_precedence(&self) -> Option<u8> {
+        if let Some(op) = self.infix_operator() {
+            return Some(op.precedence());
+        }
+        const WORDS: [&str; 5] = ["is", "in", "like", "ilike", "between"];
+        let after_not = usize::from(self.is_word("not"));
+        let found = WORDS.iter().any(|word| self.word_at(after_not, word));
+        found.then_some(COMPARISON)
+    }
+
+    fn infix(&mut self, left: Expr, precedence: u8) -> Result<ExprKind> {
+        let left = Box::new(left);
+        if let Some(op) = self.infix_operator() {
+            self.advance();
+            let right = Box::new(self.binding(precedence + 1)?);
+            return Ok(ExprKind::Binary { op, left, right });
+        }
+        if self.take_word("is") {
+            let negated = self.take_word("not");
+            if self.take_words(&["distinct", "from"]) {
+                let op = if negated { BinaryOp::IsNotDistinct } else { BinaryOp::IsDistinct };
+                let right = Box::new(self.binding(COMPARISON + 1)?);
+                return Ok(ExprKind::Binary { op, left, right });
+            }
+            for truth in [true, false] {
+                if self.take_word(if truth { "true" } else { "false" }) {
+                    let op = if negated { BinaryOp::IsDistinct } else { BinaryOp::IsNotDistinct };
+                    let kind = ExprKind::Literal(Value::Boolean(truth));
+                    let right = Box::new(Expr { kind, span: self.last });
+                    return Ok(ExprKind::Binary { op, left, right });
+                }
+            }
+            if !self.take_word("null") {
+                return Err(self.unexpected("NULL, TRUE, FALSE or DISTINCT FROM"));
+            }
+            return Ok(ExprKind::IsNull { expr: left, negated });
+        }
+        let negated = self.take_word("not");
+        if self.is_word("like") || self.is_word("ilike") {
+            let ignore_case = self.is_word("ilike");
+            self.advance();
+            let pattern = Box::new(self.binding(COMPARISON + 1)?);
+            return Ok(ExprKind::Like { expr: left, pattern, negated, ignore_case });
+        }
+        if self.take_word("between") {
+            let low = Box::new(self.binding(COMPARISON + 1)?);
+            self.expect_word("and")?;
+            let high = Box::new(self.binding(COMPARISON + 1)?);
+            return Ok(ExprKind::Between { expr: left, low, high, negated });
+        }
+        self.expect_word("in")?;
+        self.expect_symbol("(")?;
+        let kind = if self.at_query() {
+            let query = Box::new(self.query()?);
+            ExprKind::InQuery { expr: left, query, negated }
+        } else {
+            let list = self.commas(Self::expr)?;
+            ExprKind::InList { expr: left, list, negated }
+        };
+        self.expect_symbol(")")?;
+        Ok(kind)
+    }
+
+    fn at_query(&self) -> bool {
+        ["select", "with", "values"].iter().any(|word| self.is_word(word))
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        let start = self.peek().span;
+        let kind = self.primary_kind()?;
+        let mut expr = Expr { kind, span: start.to(self.last) };
+        while self.take_symbol("::") {
+            let ty = self.data_type()?;
+            let kind = ExprKind::Cast { expr: Box::new(expr), ty };
+            expr = Expr { kind, span: start.to(self.last) };
+        }
+        Ok(expr)
+    }
+
+    fn primary_kind(&mut self) -> Result<ExprKind> {
+        let token = self.peek().clone();
+        match token.kind {
+            TokenKind::Integer | TokenKind::Real => {
+                self.advance();
+                return Ok(ExprKind::Literal(number(&token, "")?));
+            }
+            TokenKind::Text => {
+                self.advance();
+                return Ok(ExprKind::Literal(Value::text(token.text)));
+            }
+            TokenKind::Param => {
+                self.advance();
+                let index: Option<usize> =
+                    token.text.parse().ok().filter(|n| (1..1000).contains(n));
+                let index = index
+                    .ok_or_else(|| err!(Syntax, "parameters are $1 to $999").at(token.span))?;
+                return Ok(ExprKind::Param(index - 1));
+            }
+            TokenKind::Symbol("(") => {
+                self.advance();
+                let kind = if self.at_query() {
+                    ExprKind::Subquery(Box::new(self.query()?))
+                } else {
+                    self.expr()?.kind
+                };
+                self.expect_symbol(")")?;
+                return Ok(kind);
+            }
+            TokenKind::Word | TokenKind::Quoted => {}
+            _ => return Err(self.unexpected("an expression")),
+        }
+        if self.take_word("null") {
+            return Ok(ExprKind::Literal(Value::Null));
+        }
+        if self.take_word("true") {
+            return Ok(ExprKind::Literal(Value::Boolean(true)));
+        }
+        if self.take_word("false") {
+            return Ok(ExprKind::Literal(Value::Boolean(false)));
+        }
+        if self.is_word("date") && self.peek_at(1).kind == TokenKind::Text {
+            self.advance();
+            let text = self.advance();
+            let day = date::parse(&text.text).ok_or_else(|| {
+                err!(Syntax, "'{}' is not a date", text.text)
+                    .at(text.span)
+                    .hint("dates are written as DATE '2024-02-29'")
+            })?;
+            return Ok(ExprKind::Literal(Value::Date(day)));
+        }
+        if self.take_word("exists") {
+            self.expect_symbol("(")?;
+            let query = Box::new(self.query()?);
+            self.expect_symbol(")")?;
+            return Ok(ExprKind::Exists(query));
+        }
+        if self.take_word("case") {
+            return self.case();
+        }
+        if self.take_word("cast") {
+            self.expect_symbol("(")?;
+            let expr = Box::new(self.expr()?);
+            self.expect_word("as")?;
+            let ty = self.data_type()?;
+            self.expect_symbol(")")?;
+            return Ok(ExprKind::Cast { expr, ty });
+        }
+        let name = self.name("an expression")?;
+        if self.is_symbol("(") {
+            return self.call(name);
+        }
+        if self.take_symbol(".") {
+            let column = self.name("a column name")?;
+            return Ok(ExprKind::Column { table: Some(name), name: column });
+        }
+        Ok(ExprKind::Column { table: None, name })
+    }
+
+    fn case(&mut self) -> Result<ExprKind> {
+        let operand = if self.is_word("when") { None } else { Some(Box::new(self.expr()?)) };
+        let mut branches = Vec::new();
+        while self.take_word("when") {
+            let when = self.expr()?;
+            self.expect_word("then")?;
+            branches.push((when, self.expr()?));
+        }
+        if branches.is_empty() {
+            return Err(self.unexpected("WHEN"));
+        }
+        let otherwise = if self.take_word("else") { Some(Box::new(self.expr()?)) } else { None };
+        self.expect_word("end")?;
+        Ok(ExprKind::Case { operand, branches, otherwise })
+    }
+
+    fn call(&mut self, name: Ident) -> Result<ExprKind> {
+        self.expect_symbol("(")?;
+        let mut call =
+            Call { name, args: Vec::new(), star: false, distinct: false, filter: None, over: None };
+        if call.name.name == "extract" {
+            // EXTRACT(YEAR FROM day) is the standard's way to write year(day).
+            call.name = self.name("YEAR, MONTH or DAY")?;
+            self.expect_word("from")?;
+            call.args.push(self.expr()?);
+        } else if self.take_symbol("*") {
+            call.star = true;
+        } else if !self.is_symbol(")") {
+            call.distinct = self.take_word("distinct");
+            call.args = self.commas(Self::expr)?;
+        }
+        self.expect_symbol(")")?;
+        if self.take_word("filter") {
+            self.expect_symbol("(")?;
+            self.expect_word("where")?;
+            call.filter = Some(self.expr()?);
+            self.expect_symbol(")")?;
+        }
+        if self.take_word("over") {
+            self.expect_symbol("(")?;
+            let partition_by = if self.take_words(&["partition", "by"]) {
+                self.commas(Self::expr)?
+            } else {
+                Vec::new()
+            };
+            let order_by = self.order_by()?;
+            let frame = self.frame()?;
+            self.expect_symbol(")")?;
+            call.over = Some(WindowSpec { partition_by, order_by, frame });
+        }
+        Ok(ExprKind::Call(Box::new(call)))
+    }
+
+    fn frame(&mut self) -> Result<Option<Frame>> {
+        if self.is_word("range") || self.is_word("groups") {
+            return Err(err!(Unsupported, "only ROWS frames are supported").at(self.peek().span));
+        }
+        if !self.take_word("rows") {
+            return Ok(None);
+        }
+        if !self.take_word("between") {
+            let start = self.frame_bound()?;
+            return Ok(Some(Frame { start, end: FrameBound::CurrentRow }));
+        }
+        let start = self.frame_bound()?;
+        self.expect_word("and")?;
+        Ok(Some(Frame { start, end: self.frame_bound()? }))
+    }
+
+    fn frame_bound(&mut self) -> Result<FrameBound> {
+        if self.take_words(&["current", "row"]) {
+            return Ok(FrameBound::CurrentRow);
+        }
+        let count = if self.take_word("unbounded") {
+            None
+        } else if self.peek().kind == TokenKind::Integer {
+            let token = self.advance();
+            let count = token.text.parse().ok();
+            Some(count.ok_or_else(|| err!(Syntax, "this number is too big").at(token.span))?)
+        } else {
+            return Err(self.unexpected("UNBOUNDED, CURRENT ROW or a number of rows"));
+        };
+        let preceding = self.take_word("preceding");
+        if !preceding {
+            self.expect_word("following")?;
+        }
+        Ok(match (count, preceding) {
+            (None, true) => FrameBound::UnboundedPreceding,
+            (None, false) => FrameBound::UnboundedFollowing,
+            (Some(n), true) => FrameBound::Preceding(n),
+            (Some(n), false) => FrameBound::Following(n),
+        })
+    }
+}
+
+fn number(token: &Token, sign: &str) -> Result<Value> {
+    let text = format!("{sign}{}", token.text);
+    let value = if token.kind == TokenKind::Integer {
+        text.parse().ok().map(Value::Integer)
+    } else {
+        text.parse().ok().filter(|r: &f64| r.is_finite()).map(|r| Value::Real(r + 0.0))
+    };
+    value.ok_or_else(|| err!(Syntax, "{text} is too big").at(token.span))
+}
+
+const STATEMENTS: [&str; 17] = [
+    "select",
+    "insert",
+    "update",
+    "delete",
+    "create",
+    "drop",
+    "alter",
+    "analyze",
+    "explain",
+    "begin",
+    "commit",
+    "rollback",
+    "savepoint",
+    "release",
+    "checkpoint",
+    "with",
+    "values",
+];
+
+/// The most similar word, if one is similar enough to be a typing mistake.
+pub fn nearest<'a>(word: &str, choices: &[&'a str]) -> Option<&'a str> {
+    let limit = (word.chars().count() / 3).max(1);
+    let scored = choices.iter().map(|choice| (distance(word, choice), *choice));
+    scored.filter(|(d, _)| *d <= limit).min().map(|(_, choice)| choice)
+}
+
+/// How many letters to add, drop, change or swap to get from one word to the
+/// other.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            rows[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let change = rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+                let mut best = change.min(rows[i - 1][j] + 1).min(rows[i][j - 1] + 1);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    best = best.min(rows[i - 2][j - 2] + 1);
+                }
+                best
+            };
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_words_are_sorted() {
+        assert!(RESERVED.is_sorted());
+    }
+
+    /// Writing a tree as SQL and reading it again must give the same tree.
+    #[test]
+    fn statements_survive_a_round_trip() {
+        for sql in [
+            "select 1",
+            "select -(-1), - x, -(-x), 1 - -1, a - (b - c), (a - b) - c, not (a and b) or c",
+            "select -9223372036854775808, 1.0, 1e300, 'it''s', date '2024-02-29', null, true",
+            "select distinct a.*, * from a, b cross join c left join (d join e using (x, y)) on a.x = d.x",
+            "select (a = b) = c, a between 1 and 2 + 3, (a between 1 and 2) is null, a not in (1, 2)",
+            "select x is distinct from y, x is not true, x::text like 'a%', cast(x as real) not ilike y",
+            "select case when a then b else c end, case x when 1 then 2 end, exists (select 1)",
+            "select count(*), count(distinct x) filter (where y > 1), sum(x) over (partition by a, b order by c desc nulls last rows between 1 preceding and unbounded following)",
+            "select extract(year from d), rank() over (), max(x) over (rows unbounded preceding)",
+            "with recursive t (n) as (values (1) union all select n + 1 from t where n < 5) select * from t",
+            "select 1 union select 2 intersect select 3 except all (select 4 order by 1 limit 2) order by 1 limit 10 offset $1",
+            "select \"Select\", \"weird name\", \"order\" as \"UPPER\" from \"table\" as t",
+            "select * from generate_series(1, 10) as g (n) where n in (select x from (select 1) s (x))",
+            "insert into t (a, b) values (1, 2), (3, default_value) on conflict (a) do update set b = excluded.b where t.b > 1 returning *",
+            "insert into t select * from u on conflict do nothing",
+            "update t as x set a = a + 1, b = null where a > 1 returning a as z",
+            "delete from t where a = 1",
+            "create table if not exists t (a integer primary key, b text not null unique default 'x' check (b <> ''), c real references u (x) on delete cascade, primary key (a, b), unique (c), check (a > 1), foreign key (a) references v on delete set null)",
+            "create unique index if not exists i on t (a, b)",
+            "create view v (a) as select 1",
+            "drop table if exists t",
+            "alter table t add column x integer default 1",
+            "alter table t rename x to y",
+            "alter table t rename to y",
+            "explain analyze select 1",
+            "begin immediate",
+            "rollback to savepoint x",
+        ] {
+            let tree = parse_one(sql).unwrap_or_else(|e| panic!("{}", e.render(sql)));
+            let written = tree.to_string();
+            let again = parse_one(&written).unwrap_or_else(|e| panic!("{}", e.render(&written)));
+            assert_eq!(tree, again, "{sql}\n{written}");
+            assert_eq!(written, again.to_string());
+        }
+    }
+
+    #[test]
+    fn mistakes_are_explained() {
+        let error = |sql: &str| parse(sql).unwrap_err().render(sql);
+        assert_eq!(
+            error("select a\nfrom t wher x = 1"),
+            "Syntax error: expected the end of the statement, found 'x'\n\
+             line 2: from t wher x = 1\n                    ^"
+        );
+        assert!(error("selct 1").ends_with("Hint: did you mean SELECT?"));
+        assert!(error("select a from order").contains("write \"order\" to use it as a name"));
+        assert!(error("create table t (a decimal(10, 2))").contains("cents"));
+        assert!(error("select 1 +").contains("expected an expression, found the end"));
+        assert!(error("select 9223372036854775808").contains("too big"));
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_and_not_a_crash() {
+        let deep = |n| format!("select {}1{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&deep(40)).is_ok());
+        assert!(parse(&deep(100_000)).unwrap_err().message().contains("nested too deeply"));
+        assert!(parse(&format!("select {}1", "not ".repeat(100_000))).is_err());
+        assert!(parse(&format!("select {}", "1+".repeat(5_000))).is_err());
+        assert!(parse(&format!("select {}1", "1+".repeat(900))).is_ok());
+    }
+}
