@@ -312,8 +312,8 @@ impl Display for TableRef {
                 alias.iter().try_for_each(|alias| write!(f, " AS {alias}"))?;
                 columns(f, names)
             }
-            Self::Derived { query, alias, columns: names } => {
-                write!(f, "({query}) AS {alias}")?;
+            Self::Derived { query, lateral, alias, columns: names } => {
+                write!(f, "{}({query}) AS {alias}", if *lateral { "LATERAL " } else { "" })?;
                 columns(f, names)
             }
             Self::Join { kind, left, right, on } => {

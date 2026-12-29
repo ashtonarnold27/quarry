@@ -573,9 +573,73 @@ impl Generator {
         Query { sql, theirs: Some(theirs), sorted_by: Vec::new() }
     }
 
+    /// A lateral join. SQLite has none, but each of these has another form.
+    fn lateral(&mut self) -> Query {
+        let ((left, scope), (right, inner)) = (self.source(0), self.source(0));
+        let alias = |scope: &Scope| scope[0].0.split('.').next().expect("qualified").to_owned();
+        let (a, b) = (alias(&scope), alias(&inner));
+        let table = right.split(' ').next().expect("it begins with a table");
+        let both = [scope.clone(), inner.clone()].concat();
+        let mut condition = self.condition(&both, 1);
+        if self.chance(60) {
+            let column = self.column(Ty::Int, &scope).expect("ids are there");
+            let own = self.pick(&["id", "k", "n"]);
+            condition = format!("{b}.{own} = {column} AND {condition}");
+        }
+        let outside = self.condition(&scope, 1);
+        let kind = self.pick(&["JOIN", "LEFT JOIN"]);
+        let (ours, theirs) = match self.below(3) {
+            0 => {
+                let seen: Scope =
+                    COLUMNS.iter().map(|(name, ty)| (format!("x.{name}"), *ty)).collect();
+                let on = self.condition(&[scope, seen].concat(), 1);
+                let list = format!("{a}.id, x.id, x.s, x.r");
+                let within = condition.replace(&format!("{b}."), "x.");
+                (
+                    format!(
+                        "SELECT {list} FROM {left} {kind} LATERAL (SELECT * FROM {right} WHERE {condition}) AS x ON {on}"
+                    ),
+                    format!("SELECT {list} FROM {left} {kind} {table} AS x ON {within} AND {on}"),
+                )
+            }
+            1 => {
+                let (p, q) =
+                    (self.aggregate(Ty::Int, &inner, 1), self.aggregate(Ty::Text, &inner, 0));
+                let from = format!("FROM {right} WHERE {condition}");
+                (
+                    format!(
+                        "SELECT {a}.id, x.p, x.q FROM {left} {kind} LATERAL (SELECT {p} AS p, {q} AS q {from}) AS x ON x.p IS NOT NULL OR x.p IS NULL"
+                    ),
+                    format!("SELECT {a}.id, (SELECT {p} {from}), (SELECT {q} {from}) FROM {left}"),
+                )
+            }
+            _ => {
+                let by = self.pick(&["k", "n", "r", "s", "d"]);
+                let some = format!(
+                    "FROM {right} WHERE {condition} ORDER BY {b}.{by}{}, {b}.id LIMIT {}",
+                    self.pick(&["", " DESC"]),
+                    1 + self.below(3)
+                );
+                let on = self.pick(&["true", "x.k > 1"]);
+                (
+                    format!(
+                        "SELECT {a}.id, x.id, x.k FROM {left} {kind} LATERAL (SELECT {b}.id, {b}.k {some}) AS x ON {on}"
+                    ),
+                    format!(
+                        "SELECT {a}.id, x.id, x.k FROM {left} {kind} {table} AS x ON {on} AND x.id IN (SELECT {b}.id {some})"
+                    ),
+                )
+            }
+        };
+        let end = format!(" WHERE {outside}");
+        Query { sql: ours + &end, theirs: Some(theirs + &end), sorted_by: Vec::new() }
+    }
+
     pub fn query(&mut self) -> Query {
-        if self.chance(6) {
-            return self.grouping_sets();
+        match self.below(100) {
+            0..6 => return self.grouping_sets(),
+            6..12 => return self.lateral(),
+            _ => {}
         }
         let depth = self.below(3);
         let (mut sql, types) = self.select(depth);

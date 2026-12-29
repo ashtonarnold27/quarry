@@ -215,6 +215,15 @@ pub enum Logical {
         right: Box<Logical>,
         on: Vec<Scalar>,
     },
+    /// Joins each row with those that a subquery gives for it.
+    Lateral {
+        input: Box<Logical>,
+        /// A subquery of the kind [`SubqueryKind::Rows`]. It sees the columns
+        /// of the input as those of an outer query.
+        rows: Scalar,
+        /// Keeps rows for which the subquery gives none.
+        outer: bool,
+    },
     Aggregate {
         input: Box<Logical>,
         groups: Vec<(ColId, Scalar)>,
@@ -268,6 +277,12 @@ pub enum Logical {
 }
 
 impl Logical {
+    pub fn lateral(input: Self, plan: Self, columns: Vec<ColId>, outer: bool) -> Self {
+        let kind = SubqueryKind::Rows(columns);
+        let rows = Subquery { kind, plan, column: None, index: None };
+        Self::Lateral { input: Box::new(input), rows: Scalar::Subquery(Box::new(rows)), outer }
+    }
+
     pub fn filter(self, predicates: Vec<Scalar>) -> Self {
         if predicates.is_empty() {
             return self;
@@ -308,6 +323,9 @@ impl Logical {
                 }
                 columns
             }
+            Self::Lateral { input, rows, .. } => {
+                [input.columns(), rows.lateral_columns().to_vec()].concat()
+            }
             Self::Aggregate { groups, aggregates, .. } => {
                 let groups = groups.iter().map(|(id, _)| *id);
                 groups.chain(aggregates.iter().map(|(id, _)| *id)).collect()
@@ -328,6 +346,7 @@ impl Logical {
             | Self::Working { .. } => Vec::new(),
             Self::Filter { input, .. }
             | Self::Project { input, .. }
+            | Self::Lateral { input, .. }
             | Self::Aggregate { input, .. }
             | Self::Window { input, .. }
             | Self::Sort { input, .. }
@@ -349,6 +368,9 @@ impl Logical {
             | Self::Working { .. } => self,
             Self::Filter { input, predicates } => Self::Filter { input: boxed(input), predicates },
             Self::Project { input, exprs } => Self::Project { input: boxed(input), exprs },
+            Self::Lateral { input, rows, outer } => {
+                Self::Lateral { input: boxed(input), rows, outer }
+            }
             Self::Aggregate { input, groups, aggregates, always } => {
                 Self::Aggregate { input: boxed(input), groups, aggregates, always }
             }
@@ -395,6 +417,7 @@ impl Logical {
             Self::Filter { predicates, .. } => predicates.iter().for_each(f),
             Self::Project { exprs, .. } => exprs.iter().for_each(|(_, e)| f(e)),
             Self::Join { on, .. } => on.iter().for_each(f),
+            Self::Lateral { rows, .. } => f(rows),
             Self::Aggregate { groups, aggregates, .. } => {
                 groups.iter().for_each(|(_, e)| f(e));
                 for (_, aggregate) in aggregates {
@@ -425,6 +448,7 @@ impl Logical {
             Self::Filter { predicates, .. } => predicates.iter_mut().for_each(f),
             Self::Project { exprs, .. } => exprs.iter_mut().for_each(|(_, e)| f(e)),
             Self::Join { on, .. } => on.iter_mut().for_each(f),
+            Self::Lateral { rows, .. } => f(rows),
             Self::Aggregate { groups, aggregates, .. } => {
                 groups.iter_mut().for_each(|(_, e)| f(e));
                 for (_, aggregate) in aggregates {
@@ -462,6 +486,7 @@ impl Logical {
             | Self::Working { .. } => {}
             Self::Filter { input, .. }
             | Self::Project { input, .. }
+            | Self::Lateral { input, .. }
             | Self::Aggregate { input, .. }
             | Self::Window { input, .. }
             | Self::Sort { input, .. }
@@ -542,6 +567,9 @@ impl Logical {
                 ("Cross Join".into(), String::new())
             }
             Self::Join { kind, on, .. } => (format!("{} Join", kind.name()), list(on, " AND ")),
+            Self::Lateral { outer, .. } => {
+                (if *outer { "Lateral Left Join" } else { "Lateral Join" }.into(), String::new())
+            }
             Self::Aggregate { groups, aggregates, .. } => {
                 let mut text = String::new();
                 if !groups.is_empty() {

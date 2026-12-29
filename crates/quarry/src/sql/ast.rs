@@ -310,6 +310,8 @@ pub enum TableRef {
     },
     Derived {
         query: Box<Query>,
+        /// Sees the tables before it in `FROM`.
+        lateral: bool,
         alias: Ident,
         columns: Vec<Ident>,
     },

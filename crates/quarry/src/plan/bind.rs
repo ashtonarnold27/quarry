@@ -666,7 +666,7 @@ impl<'a> Binder<'a> {
                 let source = Source { alias: alias.name.clone(), columns: bound.outputs };
                 Ok((bound.plan, Scope { sources: vec![source], ..Scope::default() }))
             }
-            TableRef::Derived { query, alias, columns } => {
+            TableRef::Derived { query, alias, columns, .. } => {
                 let bound = self.bind_query(query, outer)?;
                 let columns = rename(bound.outputs, columns, alias)?;
                 self.name_columns(&columns, &alias.name);
@@ -720,7 +720,21 @@ impl<'a> Binder<'a> {
         outer: Option<&Scope>,
     ) -> Result<(Logical, Scope<'s>)> {
         let (left, left_scope) = self.table_ref(left, outer)?;
-        let (right, right_scope) = self.table_ref(right, outer)?;
+        let sees =
+            matches!(right, TableRef::Derived { lateral: true, .. } | TableRef::Function { .. });
+        let (right, right_scope) = if sees {
+            let before = Scope { outer, ..left_scope.clone() };
+            self.table_ref(right, Some(&before))?
+        } else {
+            self.table_ref(right, outer)?
+        };
+        let given = left.columns();
+        let lateral = sees && right.free_columns().iter().any(|id| given.contains(id));
+        if lateral && !matches!(kind, JoinKind::Inner | JoinKind::Left) {
+            let alias = &right_scope.sources[0].alias;
+            let error = err!(Unsupported, "{alias} uses rows that this join may leave out");
+            return Err(error.hint("a lateral query needs an INNER or LEFT JOIN"));
+        }
         let mut scope = both(&left_scope, &right_scope)?;
 
         let mut merged = Vec::new();
@@ -766,6 +780,11 @@ impl<'a> Binder<'a> {
                 on
             }
         };
+        if lateral {
+            let columns = right.columns();
+            let outer = kind == JoinKind::Left;
+            return Ok((Logical::lateral(left, right.filter(on), columns, outer), scope));
+        }
         let (kind, left, right) = match kind {
             JoinKind::Inner => (JoinType::Inner, left, right),
             JoinKind::Left => (JoinType::Left, left, right),

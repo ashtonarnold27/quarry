@@ -124,7 +124,10 @@ pub fn optimize(
             &mut subquery.plan,
             Logical::Values { columns: Vec::new(), rows: Vec::new() },
         );
-        let needed: Vec<_> = subquery.column.into_iter().collect();
+        let needed: Vec<_> = match &subquery.kind {
+            SubqueryKind::Rows(columns) => columns.clone(),
+            _ => subquery.column.into_iter().collect(),
+        };
         subquery.plan = optimize(inner, &needed, columns, options, None);
     });
     plan
@@ -476,8 +479,37 @@ fn decorrelate(plan: Logical, columns: &mut Columns) -> Logical {
             }
             Logical::Project { input, exprs }
         }
+        Logical::Lateral { input, rows, outer } => join_rows(input, rows, outer, columns),
         other => other,
     }
+}
+
+/// Turns a lateral subquery into a plain join, if it can.
+fn join_rows(input: Box<Logical>, rows: Scalar, outer: bool, columns: &mut Columns) -> Logical {
+    let Scalar::Subquery(subquery) = &rows else { unreachable!("it is always a subquery") };
+    if let Some((right, on)) = pull_up(subquery.plan.clone(), false) {
+        let kind = if outer { JoinType::Left } else { JoinType::Inner };
+        return Logical::Join { kind, left: input, right: Box::new(right), on };
+    }
+    // An aggregate gives one row for each row of the input, whatever it finds.
+    if let Logical::Project { input: inner, exprs } = &subquery.plan
+        && !exprs.iter().any(|(_, expr)| expr.has_subquery())
+        && let Logical::Aggregate { input: source, groups, aggregates, .. } = &**inner
+        && groups.is_empty()
+        && let Some((right, on, counts)) =
+            unnest_aggregate(source, aggregates, &subquery.plan.free_columns(), columns)
+    {
+        let mut all: Vec<_> =
+            input.columns().into_iter().map(|id| (id, Scalar::Column(id))).collect();
+        all.extend(exprs.iter().cloned().map(|(id, mut expr)| {
+            or_zero(&mut expr, &counts);
+            (id, expr)
+        }));
+        let kind = JoinType::Left;
+        let join = Logical::Join { kind, left: input, right: Box::new(right), on };
+        return Logical::Project { input: Box::new(join), exprs: all };
+    }
+    Logical::Lateral { input, rows, outer }
 }
 
 /// Turns `EXISTS` or `IN` into a join. Gives the predicate back if it cannot.
@@ -494,7 +526,7 @@ fn semi_join(input: &mut Box<Logical>, predicate: Scalar) -> Option<Scalar> {
         return Some(predicate);
     };
     match &subquery.kind {
-        SubqueryKind::Scalar => return Some(predicate),
+        SubqueryKind::Scalar | SubqueryKind::Rows(_) => return Some(predicate),
         // Without a link to the outer row there is one answer for all rows.
         SubqueryKind::Exists if on.is_empty() => return Some(predicate),
         SubqueryKind::Exists => {}
@@ -621,42 +653,9 @@ fn unnest_scalar(
     if let Logical::Aggregate { input, groups, aggregates, .. } = &**input
         && groups.is_empty()
     {
-        let (inner, conditions) = pull_up((**input).clone(), false)?;
-        let mut groups: Vec<(ColId, Scalar)> = Vec::new();
-        let mut on = Vec::new();
-        for condition in conditions {
-            let (own, outer) = split_equality(condition, &free)?;
-            let id = match groups.iter().find(|(_, group)| *group == own) {
-                Some((id, _)) => *id,
-                None => {
-                    let id = match &own {
-                        Scalar::Column(id) => *id,
-                        _ => columns.add(own.show(columns), own.ty(columns)),
-                    };
-                    groups.push((id, own));
-                    id
-                }
-            };
-            on.push(Scalar::binary(BinaryOp::Eq, outer, Scalar::Column(id)));
-        }
-        // A row without a group gets NULL from the join. That is right for
-        // every aggregate but one: the count of nothing is 0.
-        let counts: Vec<ColId> = aggregates
-            .iter()
-            .filter(|(_, a)| {
-                matches!(a.function, AggregateFunction::Count | AggregateFunction::CountRows)
-            })
-            .map(|(id, _)| *id)
-            .collect();
+        let (plan, on, counts) = unnest_aggregate(input, aggregates, &free, columns)?;
         let mut value = value;
-        value.substitute(&|id| {
-            let zero = Scalar::Const(Value::Integer(0));
-            let args = vec![Scalar::Column(id), zero];
-            counts.contains(&id).then_some(Scalar::Call(Function::Coalesce, args))
-        });
-        let aggregates = aggregates.clone();
-        let input = Box::new(inner);
-        let plan = Logical::Aggregate { input, groups, aggregates, always: Vec::new() };
+        or_zero(&mut value, &counts);
         return Some((plan, on, value));
     }
     // Without an aggregate it must be certain that one row at most matches.
@@ -671,6 +670,59 @@ fn unnest_scalar(
     // certain to be.
     (is_unique(&inner, &own) && matches!(value, Scalar::Column(_)))
         .then_some((inner, conditions, value))
+}
+
+/// Aggregates that depend on an outer row become groups, one for each value that
+/// the outer row can have. Gives the grouped plan, how to join it, and the
+/// aggregates that are 0 where the join finds no group.
+fn unnest_aggregate(
+    input: &Logical,
+    aggregates: &[(ColId, Aggregate)],
+    free: &[ColId],
+    columns: &mut Columns,
+) -> Option<(Logical, Vec<Scalar>, Vec<ColId>)> {
+    let own = |a: &Aggregate| {
+        let mut parts = a.arg.iter().chain(&a.filter);
+        parts.all(|e| !e.columns().iter().any(|id| free.contains(id)))
+    };
+    if !aggregates.iter().all(|(_, a)| own(a)) {
+        return None;
+    }
+    let (inner, conditions) = pull_up(input.clone(), false)?;
+    let mut groups: Vec<(ColId, Scalar)> = Vec::new();
+    let mut on = Vec::new();
+    for condition in conditions {
+        let (own, outer) = split_equality(condition, free)?;
+        let id = match groups.iter().find(|(_, group)| *group == own) {
+            Some((id, _)) => *id,
+            None => {
+                let id = match &own {
+                    Scalar::Column(id) => *id,
+                    _ => columns.add(own.show(columns), own.ty(columns)),
+                };
+                groups.push((id, own));
+                id
+            }
+        };
+        on.push(Scalar::binary(BinaryOp::Eq, outer, Scalar::Column(id)));
+    }
+    let is_count = |a: &Aggregate| {
+        matches!(a.function, AggregateFunction::Count | AggregateFunction::CountRows)
+    };
+    let counts = aggregates.iter().filter(|(_, a)| is_count(a)).map(|(id, _)| *id).collect();
+    let (input, aggregates) = (Box::new(inner), aggregates.to_vec());
+    let plan = Logical::Aggregate { input, groups, aggregates, always: Vec::new() };
+    Some((plan, on, counts))
+}
+
+/// A row without a group gets NULL from the join. That is right for every
+/// aggregate but one: the count of nothing is 0.
+fn or_zero(value: &mut Scalar, counts: &[ColId]) {
+    value.substitute(&|id| {
+        let zero = Scalar::Const(Value::Integer(0));
+        let args = vec![Scalar::Column(id), zero];
+        counts.contains(&id).then_some(Scalar::Call(Function::Coalesce, args))
+    });
 }
 
 /// Splits `own = outer` into its sides, whichever way round it was written.
@@ -820,6 +872,23 @@ fn push_down(plan: Logical, mut above: Vec<Scalar>) -> Logical {
             });
             let input = Box::new(push_down(*input, go.collect()));
             Logical::Aggregate { input, groups, aggregates, always }.filter(stay)
+        }
+        Logical::Lateral { input, mut rows, outer } => {
+            let made = rows.lateral_columns().to_vec();
+            let (go, mut stay): (Vec<_>, Vec<_>) = above.into_iter().partition(|p| {
+                let used = p.columns();
+                !p.is_volatile() && !used.iter().any(|id| made.contains(id))
+            });
+            // The subquery can filter its own rows, and use an index for it.
+            if !outer && let Scalar::Subquery(subquery) = &mut rows {
+                let (inside, left): (Vec<_>, Vec<_>) =
+                    stay.into_iter().partition(|p| !p.is_volatile() && !p.has_subquery());
+                stay = left;
+                let none = Logical::Values { columns: Vec::new(), rows: Vec::new() };
+                subquery.plan = std::mem::replace(&mut subquery.plan, none).filter(inside);
+            }
+            let input = Box::new(push_down(*input, go));
+            Logical::Lateral { input, rows, outer }.filter(stay)
         }
         Logical::Window { input, calls } => {
             // Whole partitions may go, but no single row of one.
@@ -1059,6 +1128,14 @@ fn prune(plan: Logical, needed: &FastSet<ColId>) -> Logical {
             let plan = Logical::Window { input, calls };
             plan.visit_exprs(&mut |expr| used.extend(expr.columns()));
             plan.map_inputs(|input| prune(input, &used))
+        }
+        Logical::Lateral { input, mut rows, outer } => {
+            if let Scalar::Subquery(subquery) = &mut rows
+                && let SubqueryKind::Rows(columns) = &mut subquery.kind
+            {
+                columns.retain(|id| needed.contains(id));
+            }
+            Logical::Lateral { input: Box::new(prune(*input, &used)), rows, outer }
         }
         Logical::Join { kind: JoinType::Left, left, right, on }
             if adds_nothing(&right, &on, needed) =>

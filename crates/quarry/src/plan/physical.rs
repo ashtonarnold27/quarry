@@ -132,6 +132,14 @@ pub enum Op {
         right: Plan,
         on: Vec<Scalar>,
     },
+    /// Runs a subquery for each row, and joins the row with what it gives.
+    Lateral {
+        input: Plan,
+        /// The place of the subquery.
+        subplan: usize,
+        columns: Vec<ColId>,
+        outer: bool,
+    },
     /// Keeps only the first rows if there is a limit.
     Sort {
         input: Plan,
@@ -651,6 +659,23 @@ impl<'a> Planner<'a> {
             Logical::Join { kind, left, right, on } => self.other_join(*kind, left, right, on)?,
             Logical::Aggregate { input, groups, aggregates, always } => {
                 self.aggregates(input, groups, aggregates, always)?
+            }
+            Logical::Lateral { input, rows, outer } => {
+                let Scalar::Subquery(subquery) = rows else { unreachable!("it always is one") };
+                let subplan = subquery.index.expect("it was planned before");
+                let inner = self.subplans[subplan].plan.clone();
+                let made = rows.lateral_columns();
+                let join = |input: &Plan| {
+                    let each = if *outer { inner.rows.max(1.0) } else { inner.rows };
+                    let rows = input.rows * each;
+                    let cost = input.cost + input.rows * (inner.cost + ROW) + rows * ROW;
+                    let columns = [&input.columns[..], made].concat();
+                    let (input, made) = (input.clone(), made.to_vec());
+                    let (startup, order) = (input.startup + inner.startup, input.order.clone());
+                    let op = Op::Lateral { input, subplan, columns: made, outer: *outer };
+                    make(op, columns, rows, startup, cost, order)
+                };
+                self.plans(input)?.iter().map(join).collect()
             }
             Logical::Window { input, calls } => {
                 let window = |input: &Plan| {
@@ -1923,7 +1948,7 @@ impl Physical {
                 }
             }
             Op::MergeJoin { left, right, .. } => place([left, right]),
-            Op::IndexJoin { left, .. } => place([left, left]),
+            Op::IndexJoin { left, .. } | Op::Lateral { input: left, .. } => place([left, left]),
             _ => None,
         }
     }
@@ -1965,6 +1990,7 @@ impl Physical {
             Op::Scan(_) | Op::Values { .. } | Op::Series { .. } | Op::Working { .. } => Vec::new(),
             Op::Filter { input, .. }
             | Op::Project { input, .. }
+            | Op::Lateral { input, .. }
             | Op::Sort { input, .. }
             | Op::Limit { input, .. }
             | Op::HashAggregate { input, .. }
@@ -1985,6 +2011,7 @@ impl Physical {
             Op::Scan(_) | Op::Values { .. } | Op::Series { .. } | Op::Working { .. } => Vec::new(),
             Op::Filter { input, .. }
             | Op::Project { input, .. }
+            | Op::Lateral { input, .. }
             | Op::Sort { input, .. }
             | Op::Limit { input, .. }
             | Op::HashAggregate { input, .. }
@@ -2034,6 +2061,10 @@ impl Physical {
                 (join("Index Join", *kind), format!("{detail} ({name})"))
             }
             Op::NestedLoop { kind, on, .. } => (join("Nested Loop", *kind), list(on)),
+            Op::Lateral { outer, .. } => {
+                let kind = if *outer { JoinType::Left } else { JoinType::Inner };
+                (join("Lateral Join", kind), String::new())
+            }
             Op::Sort { keys, limit, .. } => match limit {
                 Some(n) => ("Top N".into(), format!("first {n} by {}", show_keys(keys, columns))),
                 None => ("Sort".into(), show_keys(keys, columns)),

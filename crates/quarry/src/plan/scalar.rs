@@ -61,6 +61,8 @@ pub enum SubqueryKind {
     Scalar,
     Exists,
     In(Scalar),
+    /// All rows, with these columns, for a [`Logical::Lateral`].
+    Rows(Vec<ColId>),
 }
 
 /// Subqueries never compare as equal. That is only a missed chance to share
@@ -245,6 +247,17 @@ impl Scalar {
         self.parts().into_iter().for_each(|part| part.collect_subqueries(found));
     }
 
+    /// What the subquery of a [`Logical::Lateral`] adds to each row.
+    pub fn lateral_columns(&self) -> &[ColId] {
+        match self {
+            Self::Subquery(subquery) => match &subquery.kind {
+                SubqueryKind::Rows(columns) => columns,
+                _ => &[],
+            },
+            _ => &[],
+        }
+    }
+
     pub fn has_subquery(&self) -> bool {
         self.any(&|e| matches!(e, Self::Subquery(_)))
     }
@@ -370,6 +383,7 @@ impl Scalar {
             Self::Subquery(subquery) => match &subquery.kind {
                 SubqueryKind::Scalar => (TIGHT, "(subquery)".into()),
                 SubqueryKind::Exists => (TIGHT, "EXISTS (subquery)".into()),
+                SubqueryKind::Rows(_) => (TIGHT, "(rows)".into()),
                 SubqueryKind::In(expr) => {
                     (4, format!("{} IN (subquery)", expr.within(columns, OPERAND)))
                 }

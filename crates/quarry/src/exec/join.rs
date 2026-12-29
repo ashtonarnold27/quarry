@@ -407,3 +407,52 @@ impl Operator for NestedLoop {
         self.leftover = 0;
     }
 }
+
+/// Runs the right side again for each row of the left, which it can see.
+pub struct Lateral {
+    pub left: BoxedOperator,
+    pub right: BoxedOperator,
+    /// Where the wanted columns are in a row of the right side.
+    pub slots: Vec<usize>,
+    /// What the right side needs to know of a left row.
+    pub params: Vec<Scalar>,
+    pub outer: bool,
+    /// The left row, its parameters, and whether it found a partner.
+    pub current: Option<(Row, Rc<[Value]>, bool)>,
+}
+
+impl Operator for Lateral {
+    fn next(&mut self, ctx: &Ctx) -> Result<Option<Row>> {
+        loop {
+            if self.current.is_none() {
+                let Some(row) = self.left.next(ctx)? else { return Ok(None) };
+                ctx.step()?;
+                let params = self.params.iter().map(|p| p.eval(&row, ctx));
+                let params: Vec<Value> = params.collect::<Result<_>>()?;
+                self.right.reset();
+                self.current = Some((row, params.into(), false));
+            }
+            let (row, params, matched) = self.current.as_mut().expect("it was just set");
+            ctx.params.borrow_mut().push(params.clone());
+            let right = self.right.next(ctx);
+            ctx.params.borrow_mut().pop();
+            if let Some(right) = right? {
+                *matched = true;
+                let mut both = Vec::with_capacity(row.len() + self.slots.len());
+                both.extend_from_slice(row);
+                both.extend(self.slots.iter().map(|&slot| right[slot].clone()));
+                return Ok(Some(both));
+            }
+            let (mut row, _, matched) = self.current.take().expect("it is set");
+            if self.outer && !matched {
+                row.resize(row.len() + self.slots.len(), Value::Null);
+                return Ok(Some(row));
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.left.reset();
+        self.current = None;
+    }
+}

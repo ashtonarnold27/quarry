@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::access::{Reader, Scan, Test};
 use super::aggregate::{HashAggregate, SortedAggregate};
-use super::join::{HashJoin, IndexJoin, MergeJoin, NestedLoop};
+use super::join::{HashJoin, IndexJoin, Lateral, MergeJoin, NestedLoop};
 use super::keys::SortBy;
 use super::memory::Held;
 use super::relational::*;
@@ -215,6 +215,22 @@ impl Builder<'_> {
                     leftover: 0,
                 })
             }
+            Op::Lateral { input, subplan, columns, outer } => {
+                let inner = &self.plan.subplans[*subplan];
+                let place = |id: &ColId| self.place(*id, &input.columns);
+                let params = inner.params.iter().map(place).collect();
+                let around = std::mem::replace(&mut self.params, inner.params.clone());
+                let right = self.build(&inner.plan, &mut self.first[*subplan].clone());
+                self.params = around;
+                Box::new(Lateral {
+                    left: self.build(input, number),
+                    right,
+                    slots: positions(columns, &inner.plan.columns),
+                    params,
+                    outer: *outer,
+                    current: None,
+                })
+            }
             Op::Sort { input, keys, limit } => Box::new(Sort {
                 keys: self.sort_keys(keys, &input.columns),
                 input: self.build(input, number),
@@ -376,6 +392,7 @@ impl Builder<'_> {
             SubqueryKind::Scalar => SubPlanKind::Scalar,
             SubqueryKind::Exists => SubPlanKind::Exists,
             SubqueryKind::In(value) => SubPlanKind::In(self.resolve(value, layout)),
+            SubqueryKind::Rows(_) => unreachable!("only a lateral join reads rows"),
         };
         let params = subplan.params.iter().map(|id| self.place(*id, layout)).collect();
         let outer = std::mem::replace(&mut self.params, subplan.params.clone());

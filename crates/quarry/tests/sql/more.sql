@@ -352,3 +352,61 @@ Hash Aggregate by CASE WHEN grouping set IN (0, 1) THEN region ELSE NULL END AS 
   -> Nested Loop  (cost 1.3, about 15 rows)
     -> Values 3 rows  (cost 0.0, about 3 rows)
     -> Table Scan sales  (cost 1.1, about 5 rows)
+
+SELECT a.name, b.title, b.price FROM (VALUES (1, 'Alan'), (2, 'Grace'), (3, 'Nobody')) AS a (id, name) LEFT JOIN LATERAL (SELECT title, price FROM books WHERE title LIKE a.name || ':%' ORDER BY price DESC LIMIT 1) AS b ON true;
+----
+name | title | price
+Alan | Alan: Numbers | 22.0
+Grace | Grace: Compilers | 25.0
+Nobody | NULL | NULL
+
+SELECT n, i FROM generate_series(1, 3) AS n, generate_series(1, n) AS i ORDER BY n, i;
+----
+n | i
+1 | 1
+2 | 1
+2 | 2
+3 | 1
+3 | 2
+3 | 3
+
+SELECT s.region, t.* FROM (SELECT DISTINCT region FROM sales) AS s CROSS JOIN LATERAL (SELECT count(*) AS sold, max(amount) AS best FROM sales AS x WHERE x.region = s.region AND product = 'tea') AS t ORDER BY 1;
+----
+region | sold | best
+north | 2 | 20
+south | 1 | 7
+
+EXPLAIN SELECT s.region, t.* FROM (SELECT DISTINCT region FROM sales) AS s CROSS JOIN LATERAL (SELECT count(*) AS sold FROM sales AS x WHERE x.region = s.region) AS t;
+----
+plan
+Project sales.region, coalesce(t.sold, 0) AS t.sold  (cost 2.8, about 5 rows)
+  -> Hash Join (Left) sales.region = x.region  (cost 2.8, about 5 rows)
+    -> Hash Distinct by sales.region  (cost 1.3, about 5 rows)
+      -> Table Scan sales  (cost 1.1, about 5 rows)
+    -> Hash Aggregate by x.region: count(*)  (cost 1.3, about 5 rows)
+      -> Table Scan sales AS x  (cost 1.1, about 5 rows)
+
+EXPLAIN SELECT c.owner, t.due FROM (SELECT DISTINCT owner FROM chores) AS c JOIN LATERAL (SELECT due FROM chores WHERE owner = c.owner AND NOT done ORDER BY due LIMIT 2) AS t ON t.due > '2024-02-01';
+----
+plan
+Lateral Join  (cost 1523.9, about 89 rows)
+  -> Hash Distinct by chores.owner  (cost 145.2, about 50 rows)
+    -> Table Scan chores  (cost 81.1, about 5006 rows)
+  for each chores.owner:
+  -> Filter chores.due > DATE '2024-02-01'  (cost 27.5, about 2 rows)
+    -> Limit 2  (cost 27.5, about 2 rows)
+      -> Index Scan chores using open_tasks  (cost 67.4, about 5 rows)
+         filter: chores.owner = chores.owner
+
+SELECT * FROM sales AS s RIGHT JOIN LATERAL (SELECT s.amount + 1 AS more) AS t ON true;
+----
+error: Not supported: t uses rows that this join may leave out
+hint: a lateral query needs an INNER or LEFT JOIN
+
+SELECT * FROM sales AS s JOIN (SELECT s.amount + 1 AS more) AS t ON true;
+----
+error: Name error: there is no table s in this query
+
+SELECT * FROM sales AS s JOIN LATERAL chores ON true;
+----
+error: Syntax error: expected a query or a function after LATERAL, found 'ON'

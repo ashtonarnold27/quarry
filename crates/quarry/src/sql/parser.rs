@@ -13,7 +13,7 @@ const MAX_DEPTH: u32 = 100;
 const MAX_CHAIN: u32 = 1000;
 
 /// Words that cannot be a name without quotes.
-const RESERVED: [&str; 63] = [
+const RESERVED: [&str; 64] = [
     "all",
     "and",
     "as",
@@ -49,6 +49,7 @@ const RESERVED: [&str; 63] = [
     "into",
     "is",
     "join",
+    "lateral",
     "left",
     "like",
     "limit",
@@ -842,6 +843,8 @@ impl<'a> Parser<'a> {
     }
 
     fn table_ref(&mut self) -> Result<TableRef> {
+        // A function sees the tables before it anyway.
+        let lateral = self.take_word("lateral");
         if self.is_symbol("(") {
             // Either a query or joins in parentheses.
             let mut ahead = 1;
@@ -850,6 +853,9 @@ impl<'a> Parser<'a> {
             }
             let query = ["select", "with", "values"].iter().any(|w| self.word_at(ahead, w));
             self.advance();
+            if !query && lateral {
+                return Err(self.unexpected("a query"));
+            }
             if !query {
                 let inner = self.nested(Self::from)?;
                 self.expect_symbol(")")?;
@@ -859,7 +865,12 @@ impl<'a> Parser<'a> {
             self.expect_symbol(")")?;
             self.take_word("as");
             let alias = self.name("a name for this subquery")?;
-            return Ok(TableRef::Derived { query, alias, columns: self.optional_names()? });
+            return Ok(TableRef::Derived {
+                query,
+                lateral,
+                alias,
+                columns: self.optional_names()?,
+            });
         }
         let name = self.name("a table name")?;
         if self.take_symbol("(") {
@@ -868,6 +879,9 @@ impl<'a> Parser<'a> {
             let alias = self.alias()?;
             let columns = if alias.is_some() { self.optional_names()? } else { Vec::new() };
             return Ok(TableRef::Function { name, args, alias, columns });
+        }
+        if lateral {
+            return Err(self.unexpected("a query or a function after LATERAL"));
         }
         Ok(TableRef::Table { name, alias: self.alias()? })
     }
@@ -1304,6 +1318,7 @@ mod tests {
             "create unique index if not exists i on t (a, b)",
             "create view v (a) as select 1",
             "drop table if exists t",
+            "select * from t cross join lateral (select * from u where u.a = t.a) as x (b, c)",
             "select a, grouping(a) from t group by rollup (a, (b, c)), cube (d), grouping sets ((a), (), (a + 1) * 2), e",
             "select count(*) from t group by ()",
             "create unique index i on t (a, b) where c is null and a > 5",

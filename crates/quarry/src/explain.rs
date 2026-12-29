@@ -5,7 +5,7 @@ use std::fmt::Write;
 use crate::exec::OpStats;
 use crate::exec::build::Measured;
 use crate::plan::SubqueryKind;
-use crate::plan::physical::{Plan, QueryPlan};
+use crate::plan::physical::{Op, Plan, QueryPlan};
 
 /// One operator of a plan, ready to be shown.
 #[derive(Clone, Debug)]
@@ -25,6 +25,15 @@ pub struct PlanNode {
     pub children: Vec<PlanNode>,
 }
 
+impl PlanNode {
+    fn find(&mut self, id: usize) -> Option<&mut Self> {
+        if self.id == id {
+            return Some(self);
+        }
+        self.children.iter_mut().find_map(|child| child.find(id))
+    }
+}
+
 /// A plan with everything that led to it and, if it ran, what happened.
 #[derive(Clone, Debug)]
 pub struct Report {
@@ -38,12 +47,15 @@ impl Report {
     /// The plan as a tree. Subqueries hang below the root.
     pub fn tree(&self) -> PlanNode {
         let mut number = 0;
-        let mut root = self.node(&self.plan.root, None, &mut number);
+        let mut laterals = Vec::new();
+        let mut root = self.node(&self.plan.root, None, &mut number, &mut laterals);
+        let mut subqueries = Vec::new();
         for (i, subplan) in self.plan.subplans.iter().enumerate() {
             let what = match subplan.kind {
                 SubqueryKind::Scalar => "value",
                 SubqueryKind::Exists => "exists",
                 SubqueryKind::In(_) => "in",
+                SubqueryKind::Rows(_) => "rows",
             };
             let when = if subplan.params.is_empty() {
                 "runs once".into()
@@ -51,16 +63,44 @@ impl Report {
                 format!("runs for each {}", self.plan.columns.labels(&subplan.params))
             };
             let role = format!("subquery {} ({what}), {when}", i + 1);
-            root.children.push(self.node(&subplan.plan, Some(role), &mut number));
+            subqueries.push(self.node(&subplan.plan, Some(role), &mut number, &mut laterals));
+        }
+        // An inner subquery comes before the one around it, so what a lateral
+        // join reads is complete by the time it finds its place.
+        while !subqueries.is_empty() {
+            let i = self.plan.subplans.len() - subqueries.len();
+            let mut node = subqueries.remove(0);
+            match laterals.iter().find(|(subplan, _)| *subplan == i) {
+                Some((_, id)) => {
+                    node.role = Some(format!(
+                        "for each {}",
+                        self.plan.columns.labels(&self.plan.subplans[i].params)
+                    ));
+                    let mut trees = subqueries.iter_mut().chain([&mut root]);
+                    let parent = trees.find_map(|tree| tree.find(*id));
+                    parent.expect("the join is in the plan").children.push(node);
+                }
+                None => root.children.push(node),
+            }
         }
         root
     }
 
-    fn node(&self, plan: &Plan, role: Option<String>, number: &mut usize) -> PlanNode {
+    /// Also notes which operator is the lateral join of which subquery.
+    fn node(
+        &self,
+        plan: &Plan,
+        role: Option<String>,
+        number: &mut usize,
+        laterals: &mut Vec<(usize, usize)>,
+    ) -> PlanNode {
         let id = *number;
         *number += 1;
         let columns = &self.plan.columns;
         let (name, detail) = plan.describe(columns);
+        if let Op::Lateral { subplan, .. } = plan.op {
+            laterals.push((subplan, id));
+        }
         PlanNode {
             id,
             name,
@@ -74,7 +114,7 @@ impl Report {
             children: plan
                 .inputs()
                 .into_iter()
-                .map(|input| self.node(input, None, number))
+                .map(|input| self.node(input, None, number, laterals))
                 .collect(),
         }
     }
