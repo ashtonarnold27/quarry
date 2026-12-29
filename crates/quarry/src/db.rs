@@ -459,7 +459,9 @@ impl Runner<'_> {
             .iter()
             .map(|(name, id)| Field { name: name.clone(), ty: columns.get(*id).ty })
             .collect();
+        let start = self.watch.clock.map(|clock| clock());
         let plan = plan(bound.plan, &outputs, columns, txn, self.planner)?;
+        let planning = self.watch.clock.zip(start).map(|(clock, start)| clock() - start);
         let options = RunOptions {
             clock: self.watch.clock,
             trace: self.watch.trace,
@@ -473,7 +475,7 @@ impl Runner<'_> {
         }
         let measured: Measured = execution.finish();
         let measured = self.watch.clock.is_some().then_some(measured);
-        Ok((rows, fields, Report { plan, measured }))
+        Ok((rows, fields, Report { plan, measured, planning }))
     }
 
     fn explain(
@@ -513,7 +515,7 @@ impl Runner<'_> {
                     let outputs: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
                     let columns = binder.columns;
                     let plan = plan(bound.plan, &outputs, columns, &session.txn, self.planner)?;
-                    Some(Report { plan, measured: None })
+                    Some(Report { plan, measured: None, planning: None })
                 }
                 None => None,
             }

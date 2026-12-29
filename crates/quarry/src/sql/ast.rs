@@ -326,6 +326,7 @@ pub enum JoinOn {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Statement {
     Query(Box<Query>),
     Insert(Box<Insert>),

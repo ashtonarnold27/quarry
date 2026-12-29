@@ -1,0 +1,20 @@
+[package]
+name = "quarry-wasm"
+description = "Quarry for the browser: everything the playground shows, as JSON."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+quarry.workspace = true
+samples.workspace = true
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

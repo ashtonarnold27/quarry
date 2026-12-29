@@ -11,6 +11,9 @@ publish.workspace = true
 [dependencies]
 quarry.workspace = true
 rusqlite.workspace = true
+
+
+[dev-dependencies]
 samples.workspace = true
 
 [lints]

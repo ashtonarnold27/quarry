@@ -30,6 +30,8 @@ pub struct PlanNode {
 pub struct Report {
     pub plan: QueryPlan,
     pub measured: Option<Measured>,
+    /// Milliseconds that planning took, if there was a clock.
+    pub planning: Option<f64>,
 }
 
 impl Report {
