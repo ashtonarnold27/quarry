@@ -10,7 +10,7 @@ use crate::storage::pager::Pager;
 use crate::util::FastMap;
 
 const MAGIC: &[u8; 8] = b"QUARRYDB";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// Page 0: facts about the whole database.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub struct Meta {
 impl Meta {
     pub fn read(page: &Page) -> Result<Self> {
         let body = page.body();
-        if page.kind()? != PageKind::Meta || &body[..8] != MAGIC {
+        if &body[..8] != MAGIC {
             fail!(Corrupt, "this is not a Quarry database");
         }
         let word = |i: usize| {
@@ -69,6 +69,8 @@ pub struct Txn {
     pager: Arc<Pager>,
     snapshot: u64,
     pub meta: Meta,
+    /// The same as it is in the file.
+    stored: Meta,
     changes: Option<Changes>,
     /// How long to wait for another writer.
     pub patience: Duration,
@@ -98,6 +100,7 @@ impl Txn {
             pager: pager.clone(),
             snapshot,
             meta: Meta { page_count: 1, ..Meta::default() },
+            stored: Meta::default(),
             changes: None,
             patience: Duration::ZERO,
             hits: Cell::new(0),
@@ -105,7 +108,8 @@ impl Txn {
             trail: RefCell::new(None),
         };
         if !pager.is_blank()? {
-            txn.meta = Meta::read(&pager.read(0, snapshot)?.0)?;
+            txn.stored = Meta::read(&pager.read(0, snapshot)?.0)?;
+            txn.meta = txn.stored;
         }
         Ok(txn)
     }
@@ -135,7 +139,8 @@ impl Txn {
             self.changes = Some(Changes::default());
             if snapshot != self.snapshot {
                 self.snapshot = snapshot;
-                self.meta = Meta::read(&self.pager.read(0, snapshot)?.0)?;
+                self.stored = Meta::read(&self.pager.read(0, snapshot)?.0)?;
+                self.meta = self.stored;
             }
         }
         Ok(())
@@ -268,7 +273,9 @@ impl Txn {
         let mut pages: Vec<_> = std::mem::take(&mut changes.pages).into_iter().collect();
         changes.savepoints.clear();
         pages.retain(|(id, _)| *id < self.meta.page_count);
-        pages.push((0, Arc::new(self.meta.write())));
+        if self.meta != self.stored || pages.is_empty() {
+            pages.push((0, Arc::new(self.meta.write())));
+        }
         pages.sort_unstable_by_key(|(id, _)| *id);
         for (id, page) in &mut pages {
             Arc::make_mut(page).seal(*id);

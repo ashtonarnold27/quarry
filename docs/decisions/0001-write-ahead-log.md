@@ -13,6 +13,8 @@
 
 Finding the end is the delicate part. Each frame's checksum continues from the frame before it. A torn or missing frame breaks the chain, and all after it is ignored, even if later frames reached the disk whole. A salt in the chain changes whenever the log restarts, so old frames that are still in the file never join in.
 
+**The checksum.** It was a CRC-32 from tables at first, and it took 40% of the time of a small change in memory. It is XXH64 now, which works on four words side by side, and that halved the time of such a change. A CRC promises to catch certain kinds of errors, such as short bursts. XXH64 only makes a miss as unlikely as chance, 1 in 4 billion for 32 bits, and that is what matters for torn pages.
+
 **One sync for many.** Waiting for the disk takes longer than the rest of a small commit. So a commit first joins the log, which lets the next writer start, and then waits for a sync. One sync covers every commit that joined before it began. Nobody may hear of a commit too early: the writer waits, and so does a reader whose snapshot holds a commit that is not safe yet.
 
 **The file keeps its length.** When the log starts again, it is written over and not cut. A sync of a file that grew must also store its new length, which costs a second trip to the disk. This alone made small commits 2.6 times as fast.

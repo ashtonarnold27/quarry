@@ -320,6 +320,39 @@ fn damage_is_reported_and_never_returned_as_data() {
 }
 
 #[test]
+fn files_of_another_format_are_left_alone() {
+    let (db, wal) = (MemoryFile::default(), MemoryFile::default());
+    let open = |db: &[u8], wal: &MemoryFile| {
+        let db = MemoryFile::new(db.to_vec());
+        let pager = Pager::open(Box::new(db), Box::new(wal.clone()), small())?.0;
+        Txn::begin(&Arc::new(pager)).map(|_| ())
+    };
+    let pager =
+        Arc::new(Pager::open(Box::new(db.clone()), Box::new(wal.clone()), small()).unwrap().0);
+    let mut txn = Txn::begin(&pager).unwrap();
+    txn.begin_write().unwrap();
+    BTree::create(&mut txn).unwrap();
+    txn.commit().unwrap();
+
+    // Another version may compute its checksums in another way.
+    let mut other = wal.bytes();
+    other[8] += 1;
+    other[24] ^= 1;
+    let other = MemoryFile::new(other);
+    let error = open(&db.bytes(), &other).unwrap_err().to_string();
+    assert!(error.contains("the log has format"), "{error}");
+    assert_eq!(other.bytes().len(), wal.bytes().len());
+
+    pager.checkpoint().unwrap();
+    let mut other = db.bytes();
+    other[24] += 1;
+    let error = open(&other, &MemoryFile::default()).unwrap_err().to_string();
+    assert!(error.contains("the file has format"), "{error}");
+    let error = open(&[7; 9000], &MemoryFile::default()).unwrap_err().to_string();
+    assert!(error.contains("not a Quarry database"), "{error}");
+}
+
+#[test]
 fn a_tree_can_be_filled_at_once() {
     let mut rng = Rng::new(7);
     for round in 0..400 {

@@ -11,7 +11,7 @@
 //! 5. [`btree`]: sorted keys and values on top of pages.
 
 pub mod btree;
-pub mod crc;
+pub mod checksum;
 pub mod file;
 pub mod page;
 pub mod pager;

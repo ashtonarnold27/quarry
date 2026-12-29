@@ -12,7 +12,7 @@
 //! swept up when the space is needed.
 
 use crate::error::{Result, fail};
-use crate::storage::crc::crc32;
+use crate::storage::checksum::checksum;
 
 pub type PageId = u32;
 
@@ -108,8 +108,7 @@ impl Page {
     /// The id is part of the checksum, so a page that was written to the wrong
     /// place is caught too.
     fn compute_checksum(&self, id: PageId) -> u32 {
-        let crc = crc32(crc32(0, &id.to_le_bytes()), &self.0[..12]);
-        crc32(crc, &self.0[HEADER..])
+        checksum(checksum(id, &self.0[..12]), &self.0[HEADER..])
     }
 
     pub fn checksum(&self) -> u32 {

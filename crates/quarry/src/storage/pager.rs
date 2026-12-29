@@ -173,28 +173,11 @@ impl Pager {
     /// one write. The commit is not safe before [`Pager::settle`].
     pub fn commit(&self, pages: &[(PageId, Arc<Page>)]) -> Result<u64> {
         let mut inner = self.lock();
-        let inner = &mut *inner;
-        let commit = inner.commit + 1;
+        let result = inner.commit(pages);
         inner.writing = false;
+        drop(inner);
         self.free.notify_one();
-        if inner.failed {
-            fail!(Io, "an earlier write failed; open the database again to recover");
-        }
-        let list: Vec<_> = pages.iter().map(|(id, page)| (*id, &**page)).collect();
-        if let Err(error) = inner.wal.append(commit, &list) {
-            inner.failed = true;
-            return Err(error);
-        }
-        inner.commit = commit;
-        if !inner.options.sync {
-            inner.durable = commit;
-        }
-        inner.stats.commits += 1;
-        inner.stats.pages_logged += pages.len() as u64;
-        for (id, page) in pages {
-            inner.stats.evictions += u64::from(inner.cache.insert((*id, commit), page.clone()));
-        }
-        Ok(commit)
+        result
     }
 
     /// Waits until a commit and all before it would survive a loss of power.
@@ -296,6 +279,10 @@ impl Inner {
             }
         };
         if !page.is_sealed(id) {
+            if id == 0 {
+                // It may be another program's file, or from another version.
+                Meta::read(&page)?;
+            }
             fail!(Corrupt, "page {id} does not match its checksum");
         }
         let page = Arc::new(page);
@@ -322,12 +309,34 @@ impl Inner {
         Ok(Some(pages.len()))
     }
 
+    fn commit(&mut self, pages: &[(PageId, Arc<Page>)]) -> Result<u64> {
+        if self.failed {
+            fail!(Io, "an earlier write failed; open the database again to recover");
+        }
+        let commit = self.commit + 1;
+        let list: Vec<_> = pages.iter().map(|(id, page)| (*id, &**page)).collect();
+        if let Err(error) = self.wal.append(commit, &list) {
+            self.failed = true;
+            return Err(error);
+        }
+        self.commit = commit;
+        if !self.options.sync {
+            self.durable = commit;
+        }
+        self.stats.commits += 1;
+        self.stats.pages_logged += pages.len() as u64;
+        for (id, page) in pages {
+            self.stats.evictions += u64::from(self.cache.insert((*id, commit), page.clone()));
+        }
+        Ok(commit)
+    }
+
     fn move_log(&mut self, pages: &[(PageId, crate::storage::wal::Version)]) -> Result<()> {
         // The log must be safe before the only other copy is overwritten.
         self.wal.sync()?;
         self.durable = self.commit;
-        // Every commit writes page 0. It says how long the database is now, and
-        // pages after that may be left over from before a VACUUM.
+        // Page 0 says how long the database is, and is here if that changed.
+        // Pages after the end may be left over from before a VACUUM.
         let mut count = u32::MAX;
         for (id, version) in pages {
             let page = match self.cache.get((*id, version.commit)) {

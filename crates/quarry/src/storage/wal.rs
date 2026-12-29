@@ -20,13 +20,13 @@
 //! its length does not have to be synced as well.
 
 use crate::error::{Result, fail};
-use crate::storage::crc::crc32;
+use crate::storage::checksum::checksum;
 use crate::storage::file::Storage;
 use crate::storage::page::{PAGE_SIZE, Page, PageId};
 use crate::util::{FastMap, mix};
 
 const MAGIC: &[u8; 8] = b"QUARRYWL";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 32;
 pub const FRAME_HEADER: usize = 24;
 pub const FRAME: usize = FRAME_HEADER + PAGE_SIZE;
@@ -66,9 +66,14 @@ impl Wal {
         let mut header = [0; HEADER];
         let got = file.read_at(0, &mut header)?;
         let length = file.len()?;
+        let version = u32::from_le_bytes(header[8..12].try_into().expect("four bytes"));
+        // Zeros were never written. This must come before anything is thrown away.
+        if header[..8] == *MAGIC && ![0, VERSION].contains(&version) {
+            fail!(Corrupt, "the log has format {version}, and this engine reads {VERSION}");
+        }
         let mut wal = Self { file, salt: 0, chain: 0, frames: 0, index: FastMap::default() };
-        let checksum = u32::from_le_bytes(header[24..28].try_into().expect("four bytes"));
-        if got < HEADER || checksum != crc32(0, &header[..24]) || &header[..8] != MAGIC {
+        let found = u32::from_le_bytes(header[24..28].try_into().expect("four bytes"));
+        if got < HEADER || found != checksum(0, &header[..24]) || &header[..8] != MAGIC {
             // The log is empty, or the power failed while it was starting
             // again. That happens only after a checkpoint has been synced, so
             // the database file has everything.
@@ -76,12 +81,8 @@ impl Wal {
             wal.restart(mix(length))?;
             return Ok((wal, Recovery { discarded: length, ..Recovery::default() }));
         }
-        let version = u32::from_le_bytes(header[8..12].try_into().expect("four bytes"));
-        if version != VERSION {
-            fail!(Corrupt, "the log has format {version}, and this engine reads {VERSION}");
-        }
         wal.salt = u64::from_le_bytes(header[16..24].try_into().expect("eight bytes"));
-        wal.chain = checksum;
+        wal.chain = found;
 
         let mut recovery = Recovery::default();
         let mut pending = Vec::new();
@@ -147,11 +148,11 @@ impl Wal {
             return Ok(None);
         }
         let page = Page::from_bytes(bytes[FRAME_HEADER..].try_into().expect("a page"));
-        let checksum = frame_checksum(chain, &bytes[..20], &page);
-        if checksum != word(20) || !page.is_sealed(id) {
+        let next = frame_checksum(chain, &bytes[..20], &page);
+        if next != word(20) || !page.is_sealed(id) {
             return Ok(None);
         }
-        Ok(Some((id, word(4) != 0, checksum)))
+        Ok(Some((id, word(4) != 0, next)))
     }
 
     /// The version of a page that a snapshot sees, or none if it must read the
@@ -220,14 +221,13 @@ impl Wal {
         header[8..12].copy_from_slice(&VERSION.to_le_bytes());
         header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
         header[16..24].copy_from_slice(&self.salt.to_le_bytes());
-        let checksum = crc32(0, &header[..24]);
-        header[24..28].copy_from_slice(&checksum.to_le_bytes());
+        self.chain = checksum(0, &header[..24]);
+        header[24..28].copy_from_slice(&self.chain.to_le_bytes());
         if self.file.len()? > KEEP {
             self.file.truncate(0)?;
         }
         self.file.write_at(0, &header)?;
         self.file.sync()?;
-        self.chain = checksum;
         self.frames = 0;
         self.index.clear();
         Ok(())
@@ -252,5 +252,5 @@ impl Wal {
 
 /// The page's own checksum already covers its bytes.
 fn frame_checksum(chain: u32, header: &[u8], page: &Page) -> u32 {
-    crc32(crc32(chain, header), &page.checksum().to_le_bytes())
+    checksum(checksum(chain, header), &page.checksum().to_le_bytes())
 }
