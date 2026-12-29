@@ -789,13 +789,20 @@ impl<'a> Planner<'a> {
     /// Every way to read a relation. `extra` are conditions that hold values
     /// from the other side of a join.
     fn paths(&self, relation: &Relation, extra: &[Scalar]) -> Vec<Path> {
-        let conditions: Vec<Scalar> = relation.filter.iter().chain(extra).cloned().collect();
-        let mut paths = Vec::new();
         let table = relation.table;
         let rowid = table.rowid_column.and_then(|c| relation.column_id(c));
         let own_key: Vec<_> = rowid.into_iter().collect();
+        // A join looks something up, so it wants only trees whose keys it knows
+        // something about. Most trees are ruled out here.
+        let mut known = Vec::new();
+        extra.iter().for_each(|condition| condition.collect_columns(&mut known));
+        let helps = |key: &[ColId]| extra.is_empty() || key.iter().any(|id| known.contains(id));
+        let mut paths = Vec::new();
+        let conditions: Vec<Scalar> = relation.filter.iter().chain(extra).cloned().collect();
         if self.options.index_scans {
-            paths.extend(self.path(relation, None, &own_key, &conditions, false));
+            if helps(&own_key) {
+                paths.extend(self.path(relation, None, &own_key, &conditions, false));
+            }
         } else {
             paths.extend(self.path(relation, None, &[], &conditions, false));
         }
@@ -816,6 +823,9 @@ impl<'a> Planner<'a> {
             // A key column that the query never mentions cannot have a
             // condition, so the usable part of the key ends there.
             let key: Vec<_> = index.columns.iter().map_while(|c| relation.column_id(*c)).collect();
+            if !helps(&key) {
+                continue;
+            }
             paths.extend(self.path(relation, Some(index), &key, &conditions, false));
             if key.iter().any(|id| self.falling.contains(id)) {
                 paths.extend(self.path(relation, Some(index), &key, &conditions, true));
