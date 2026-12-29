@@ -2004,7 +2004,12 @@ impl<'a> Binder<'a> {
                 return Err(err!(Name, "{name}() is not allowed in {}", calls.place)
                     .hint("aggregates run after WHERE and GROUP BY; filter them with HAVING"));
             }
-            let aggregate = self.aggregate(function, call, scope)?;
+            let aggregate = if function.is_ordered() {
+                self.ordered_aggregate(function, call, scope)?
+            } else {
+                self.aggregate(function, call, scope)?
+            };
+            let function = aggregate.function;
             let name = call.to_string();
             let found = calls.aggregates.as_mut().expect("checked above");
             if let Some((id, _)) = found.iter().find(|(_, a)| *a == aggregate) {
@@ -2085,6 +2090,68 @@ impl<'a> Binder<'a> {
         Ok(Scalar::Call(signature.function, args))
     }
 
+    /// An aggregate that is about the order of the values, such as a median.
+    fn ordered_aggregate(
+        &mut self,
+        function: AggregateFunction,
+        call: &ast::Call,
+        scope: &Scope,
+    ) -> Result<Aggregate> {
+        let name = &call.name;
+        let [item] = &call.order_by[..] else {
+            let error = err!(Syntax, "{name}() needs one column to put in order").at(name.span);
+            return Err(error.hint(format!("write {name}(…) WITHIN GROUP (ORDER BY …)")));
+        };
+        if !call.within || call.distinct {
+            let error = err!(Syntax, "{name}() takes its values from WITHIN GROUP").at(name.span);
+            return Err(error.hint(format!("write {name}(…) WITHIN GROUP (ORDER BY …)")));
+        }
+        let mut inner = Calls::none("an aggregate");
+        let key = sort_key(self.expr(&item.expr, scope, &mut inner)?, item);
+        let mut arg = key.expr.clone();
+        let mut function = function;
+        match (&mut function, &call.args[..]) {
+            (AggregateFunction::Percentile { at, between }, [place]) => {
+                let value = self.expr(place, scope, &mut inner)?;
+                let value = coerce(value, Type::Real, &self.columns).map_err(|e| e.at(place.span));
+                match value? {
+                    Scalar::Const(Value::Real(place)) if (0.0..=1.0).contains(&place) => {
+                        *at = Fraction(place);
+                    }
+                    _ => {
+                        let error = err!(Type, "{name}() needs a number from 0 to 1");
+                        return Err(error.at(place.span));
+                    }
+                }
+                if *between {
+                    match arg.ty(&self.columns) {
+                        None | Some(Type::Real | Type::Interval) => {}
+                        Some(Type::Integer | Type::Decimal) => {
+                            arg = Scalar::Cast(Box::new(arg), Type::Real);
+                        }
+                        Some(ty) => {
+                            let error = err!(Type, "{name}() needs numbers, not {ty}");
+                            return Err(error
+                                .at(item.expr.span)
+                                .hint("percentile_disc() takes any"));
+                        }
+                    }
+                }
+            }
+            (AggregateFunction::Mode, []) => {}
+            (_, args) => {
+                let wanted = usize::from(function != AggregateFunction::Mode);
+                fail!(Type, "{name}() takes {wanted} arguments, not {}", args.len());
+            }
+        }
+        let filter = match &call.filter {
+            Some(filter) => Some(self.condition(filter, scope, &mut Calls::none("FILTER"))?),
+            None => None,
+        };
+        let order = vec![key];
+        Ok(Aggregate { function, arg: Some(arg), separator: None, distinct: false, filter, order })
+    }
+
     fn aggregate(
         &mut self,
         function: AggregateFunction,
@@ -2092,6 +2159,9 @@ impl<'a> Binder<'a> {
         scope: &Scope,
     ) -> Result<Aggregate> {
         let name = &call.name;
+        if call.within {
+            return Err(err!(Syntax, "{name}() has no WITHIN GROUP").at(name.span));
+        }
         let wanted = match function {
             AggregateFunction::CountRows => 0,
             AggregateFunction::StringAgg => 2,
@@ -2156,6 +2226,61 @@ impl<'a> Binder<'a> {
         Ok(Aggregate { function, arg, separator, distinct: call.distinct && !same, filter, order })
     }
 
+    /// The rows that a window function sees. Distances in values are computed
+    /// for each row, so they go to the end of the arguments.
+    fn frame(
+        &mut self,
+        frame: &ast::Frame,
+        args: &mut Vec<Scalar>,
+        order: &[SortKey],
+    ) -> Result<Frame> {
+        let own = args.len();
+        let mut limit = |bound: &ast::FrameBound| {
+            let (expr, back) = match bound {
+                ast::FrameBound::UnboundedPreceding => return Ok(FrameBound::First),
+                ast::FrameBound::CurrentRow => return Ok(FrameBound::Current),
+                ast::FrameBound::UnboundedFollowing => return Ok(FrameBound::Last),
+                ast::FrameBound::Preceding(expr) => (expr, true),
+                ast::FrameBound::Following(expr) => (expr, false),
+            };
+            let params = if self.reusable { &[] } else { self.params };
+            let distance = bind_constant(expr, params)?.eval(&[], &NoEnv)?;
+            let wrong = |what| err!(Type, "the distance of a frame must be {what}").at(expr.span);
+            if frame.unit != FrameUnit::Range {
+                return match distance {
+                    Value::Integer(n) if n >= 0 => {
+                        let n = n.min(1 << 40);
+                        Ok(if back { FrameBound::Before(n) } else { FrameBound::After(n) })
+                    }
+                    _ => Err(wrong("a whole number, and not negative")),
+                };
+            }
+            let [key] = order else {
+                return Err(err!(Type, "RANGE with a distance needs one ORDER BY").at(expr.span));
+            };
+            let fits = match &distance {
+                Value::Interval(i) => i.length() >= 0,
+                value => {
+                    value.type_of().is_some_and(Type::is_numeric) && *value >= Value::Integer(0)
+                }
+            };
+            if !fits {
+                return Err(wrong("a number or an interval, and not negative"));
+            }
+            let op = if back == key.descending { BinaryOp::Add } else { BinaryOp::Subtract };
+            let furthest = self.arithmetic(op, key.expr.clone(), Scalar::Const(distance));
+            let furthest = furthest.map_err(|error| error.at(expr.span))?;
+            let (own_value, furthest) = self.same_type(key.expr.clone(), furthest)?;
+            if args.len() == own {
+                args.push(own_value);
+            }
+            args.push(furthest);
+            Ok(FrameBound::Value(args.len() - 1))
+        };
+        let (start, end) = (limit(&frame.start)?, limit(&frame.end)?);
+        Ok(Frame { unit: frame.unit, start, end, without: frame.without, own })
+    }
+
     fn window(
         &mut self,
         call: &ast::Call,
@@ -2184,6 +2309,9 @@ impl<'a> Binder<'a> {
             args.push(self.expr(arg, scope, calls)?);
         }
         let function = match (aggregate, window_named(&name.name)) {
+            (Some(function), _) if function.is_ordered() => {
+                return Err(err!(Unsupported, "{name}() cannot have an OVER clause").at(name.span));
+            }
             (Some(AggregateFunction::StringAgg), _) | (None, None) => {
                 return Err(err!(Name, "{name} is not a window function").at(name.span));
             }
@@ -2218,7 +2346,10 @@ impl<'a> Binder<'a> {
                 };
                 if matches!(
                     function,
-                    WindowFunction::Ntile | WindowFunction::Lag | WindowFunction::Lead
+                    WindowFunction::Ntile
+                        | WindowFunction::Lag
+                        | WindowFunction::Lead
+                        | WindowFunction::NthValue
                 ) && let Some(arg) = args.get_mut(number)
                 {
                     *arg = coerce(std::mem::take(arg), Type::Integer, &self.columns)?;
@@ -2240,18 +2371,25 @@ impl<'a> Binder<'a> {
         for item in &over.order_by {
             order.push(sort_key(self.expr(&item.expr, scope, calls)?, item));
         }
-        let bound = WindowCall { function, args, partition, order, frame: over.frame };
+        let frame = match &over.frame {
+            Some(frame) if function.has_frame() => Some(self.frame(frame, &mut args, &order)?),
+            _ => None,
+        };
+        let bound = WindowCall { function, args, partition, order, frame };
         let id = match found.iter().find(|(_, w)| *w == bound) {
             Some((id, _)) => *id,
             None => {
                 let ty = match function {
+                    WindowFunction::Aggregate(AggregateFunction::CountRows) => Some(Type::Integer),
                     WindowFunction::Aggregate(f) => {
                         aggregate_type(f, bound.args.first(), &self.columns)
                     }
                     WindowFunction::Lag
                     | WindowFunction::Lead
                     | WindowFunction::FirstValue
-                    | WindowFunction::LastValue => bound.args[0].ty(&self.columns),
+                    | WindowFunction::LastValue
+                    | WindowFunction::NthValue => bound.args[0].ty(&self.columns),
+                    WindowFunction::PercentRank | WindowFunction::CumeDist => Some(Type::Real),
                     _ => Some(Type::Integer),
                 };
                 let id = self.columns.add(call.to_string(), ty);
@@ -2285,6 +2423,10 @@ fn aggregate_named(name: &str, star: bool) -> Option<AggregateFunction> {
         "stddev_pop" => AggregateFunction::Spread { root: true, sample: false },
         "variance" | "var_samp" => AggregateFunction::Spread { root: false, sample: true },
         "var_pop" => AggregateFunction::Spread { root: false, sample: false },
+        // The place comes from the argument.
+        "percentile_cont" => AggregateFunction::Percentile { at: Fraction(0.0), between: true },
+        "percentile_disc" => AggregateFunction::Percentile { at: Fraction(0.0), between: false },
+        "mode" => AggregateFunction::Mode,
         _ => return None,
     })
 }
@@ -2304,7 +2446,7 @@ fn named_window(
         return Err(err!(Name, "window {name} has these already").at(name.span));
     }
     let order_by = if over.order_by.is_empty() { &base.order_by } else { &over.order_by }.clone();
-    let frame = over.frame.or(base.frame);
+    let frame = over.frame.clone().or(base.frame);
     Ok(ast::WindowSpec { base: None, partition_by: base.partition_by, order_by, frame })
 }
 
@@ -2319,6 +2461,9 @@ fn window_named(name: &str) -> Option<(WindowFunction, usize, usize)> {
         "lead" => (WindowFunction::Lead, 1, 3),
         "first_value" => (WindowFunction::FirstValue, 1, 1),
         "last_value" => (WindowFunction::LastValue, 1, 1),
+        "nth_value" => (WindowFunction::NthValue, 2, 2),
+        "percent_rank" => (WindowFunction::PercentRank, 0, 0),
+        "cume_dist" => (WindowFunction::CumeDist, 0, 0),
         _ => return None,
     })
 }
@@ -2334,12 +2479,20 @@ fn aggregate_type(
             Some(ty @ (Type::Decimal | Type::Interval)) => Some(ty),
             _ => Some(Type::Real),
         },
+        AggregateFunction::Percentile { between: true, .. } => {
+            match arg.and_then(|a| a.ty(columns)) {
+                Some(Type::Interval) => Some(Type::Interval),
+                _ => Some(Type::Real),
+            }
+        }
         AggregateFunction::Spread { .. } => Some(Type::Real),
         AggregateFunction::StringAgg => Some(Type::Text),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr => Some(Type::Boolean),
-        AggregateFunction::Sum | AggregateFunction::Min | AggregateFunction::Max => {
-            arg.and_then(|a| a.ty(columns))
-        }
+        AggregateFunction::Sum
+        | AggregateFunction::Min
+        | AggregateFunction::Max
+        | AggregateFunction::Percentile { .. }
+        | AggregateFunction::Mode => arg.and_then(|a| a.ty(columns)),
     }
 }
 

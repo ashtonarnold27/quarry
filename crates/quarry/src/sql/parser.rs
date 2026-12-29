@@ -1791,6 +1791,16 @@ impl<'a> Parser<'a> {
             call.order_by = self.order_by()?;
         }
         self.expect_symbol(")")?;
+        if call.order_by.is_empty() && self.take_word("within") {
+            self.expect_word("group")?;
+            self.expect_symbol("(")?;
+            call.order_by = self.order_by()?;
+            if call.order_by.is_empty() {
+                self.expect_word("order")?;
+            }
+            call.within = true;
+            self.expect_symbol(")")?;
+        }
         if self.take_word("filter") {
             self.expect_symbol("(")?;
             self.expect_word("where")?;
@@ -1838,44 +1848,66 @@ impl<'a> Parser<'a> {
     }
 
     fn frame(&mut self) -> Result<Option<Frame>> {
-        if self.is_word("range") || self.is_word("groups") {
-            return Err(err!(Unsupported, "only ROWS frames are supported").at(self.peek().span));
-        }
-        if !self.take_word("rows") {
+        let unit = if self.take_word("rows") {
+            FrameUnit::Rows
+        } else if self.take_word("range") {
+            FrameUnit::Range
+        } else if self.take_word("groups") {
+            FrameUnit::Groups
+        } else {
             return Ok(None);
-        }
-        if !self.take_word("between") {
+        };
+        let place = self.peek().span;
+        let (start, end) = if self.take_word("between") {
             let start = self.frame_bound()?;
-            return Ok(Some(Frame { start, end: FrameBound::CurrentRow }));
+            self.expect_word("and")?;
+            (start, self.frame_bound()?)
+        } else {
+            (self.frame_bound()?, FrameBound::CurrentRow)
+        };
+        let order = |bound: &FrameBound| match bound {
+            FrameBound::UnboundedPreceding => 0,
+            FrameBound::Preceding(_) => 1,
+            FrameBound::CurrentRow => 2,
+            FrameBound::Following(_) => 3,
+            FrameBound::UnboundedFollowing => 4,
+        };
+        if order(&start) > order(&end) || order(&start) == 4 || order(&end) == 0 {
+            return Err(err!(Syntax, "this frame ends before it starts").at(place));
         }
-        let start = self.frame_bound()?;
-        self.expect_word("and")?;
-        Ok(Some(Frame { start, end: self.frame_bound()? }))
+        let mut without = Exclude::Nothing;
+        if self.take_word("exclude") {
+            without = if self.take_words(&["current", "row"]) {
+                Exclude::CurrentRow
+            } else if self.take_word("group") {
+                Exclude::Group
+            } else if self.take_word("ties") {
+                Exclude::Ties
+            } else if self.take_words(&["no", "others"]) {
+                Exclude::Nothing
+            } else {
+                return Err(self.unexpected("CURRENT ROW, GROUP, TIES or NO OTHERS"));
+            };
+        }
+        Ok(Some(Frame { unit, start, end, without }))
     }
 
     fn frame_bound(&mut self) -> Result<FrameBound> {
         if self.take_words(&["current", "row"]) {
             return Ok(FrameBound::CurrentRow);
         }
-        let count = if self.take_word("unbounded") {
-            None
-        } else if self.peek().kind == TokenKind::Integer {
-            let token = self.advance();
-            let count = token.text.parse().ok();
-            Some(count.ok_or_else(|| err!(Syntax, "this number is too big").at(token.span))?)
-        } else {
-            return Err(self.unexpected("UNBOUNDED, CURRENT ROW or a number of rows"));
-        };
-        let preceding = self.take_word("preceding");
-        if !preceding {
-            self.expect_word("following")?;
+        if self.take_words(&["unbounded", "preceding"]) {
+            return Ok(FrameBound::UnboundedPreceding);
         }
-        Ok(match (count, preceding) {
-            (None, true) => FrameBound::UnboundedPreceding,
-            (None, false) => FrameBound::UnboundedFollowing,
-            (Some(n), true) => FrameBound::Preceding(n),
-            (Some(n), false) => FrameBound::Following(n),
-        })
+        if self.take_words(&["unbounded", "following"]) {
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        let distance = Box::new(self.expr()?);
+        if self.take_word("preceding") {
+            return Ok(FrameBound::Preceding(distance));
+        }
+        self.expect_word("following")?;
+        Ok(FrameBound::Following(distance))
     }
 }
 
@@ -1978,7 +2010,8 @@ mod tests {
             "select x is distinct from y, x is not true, x::text like 'a%', cast(x as real) not ilike y",
             "select case when a then b else c end, case x when 1 then 2 end, exists (select 1)",
             "select numeric '12', numeric '1.50', 99999999999999999999, x::numeric(10, 2) from t",
-            "select count(*), count(distinct x) filter (where y > 1), sum(x) over (partition by a, b order by c desc nulls last rows between 1 preceding and unbounded following)",
+            "select percentile_cont(0.5) within group (order by x desc) filter (where x > 1), mode() within group (order by y)",
+            "select count(*), count(distinct x) filter (where y > 1), sum(x) over (partition by a, b order by c desc nulls last rows between 1 preceding and unbounded following), sum(x) over (order by a range between interval '1 day' preceding and current row exclude ties)",
             "select extract(year from d), rank() over (), max(x) over (rows unbounded preceding)",
             "with recursive t (n) as (values (1) union all select n + 1 from t where n < 5) select * from t",
             "select 1 union select 2 intersect select 3 except all (select 4 order by 1 limit 2) order by 1 limit 10 offset $1",

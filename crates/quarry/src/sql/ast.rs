@@ -106,14 +106,25 @@ pub struct Call {
     pub distinct: bool,
     /// The order in which `string_agg` meets its values.
     pub order_by: Vec<OrderItem>,
+    /// Whether that order was written as `WITHIN GROUP (ORDER BY …)`, and holds
+    /// the values themselves.
+    pub within: bool,
     pub filter: Option<Expr>,
     pub over: Option<WindowSpec>,
 }
 
 impl Call {
     pub fn new(name: Ident, args: Vec<Expr>) -> Self {
-        let order_by = Vec::new();
-        Self { name, args, star: false, distinct: false, order_by, filter: None, over: None }
+        Self {
+            name,
+            args,
+            star: false,
+            distinct: false,
+            order_by: Vec::new(),
+            within: false,
+            filter: None,
+            over: None,
+        }
     }
 }
 
@@ -126,19 +137,41 @@ pub struct WindowSpec {
     pub frame: Option<Frame>,
 }
 
-/// `ROWS BETWEEN start AND end`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `ROWS BETWEEN start AND end EXCLUDE without`
+#[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
+    pub unit: FrameUnit,
     pub start: FrameBound,
     pub end: FrameBound,
+    pub without: Exclude,
 }
 
+/// What a frame counts: rows, distances in the value that sorts them, or groups
+/// of rows that are equal in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameUnit {
+    Rows,
+    Range,
+    Groups,
+}
+
+/// The rows that a frame leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exclude {
+    Nothing,
+    CurrentRow,
+    /// The row and its equals.
+    Group,
+    /// Its equals, but not the row itself.
+    Ties,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum FrameBound {
     UnboundedPreceding,
-    Preceding(u32),
+    Preceding(Box<Expr>),
     CurrentRow,
-    Following(u32),
+    Following(Box<Expr>),
     UnboundedFollowing,
 }
 

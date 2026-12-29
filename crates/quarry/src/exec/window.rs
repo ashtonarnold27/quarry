@@ -7,8 +7,8 @@ use super::keys::sort_bytes;
 use super::memory::{Held, size};
 use super::{BoxedOperator, Ctx, Operator};
 use crate::error::{Result, fail};
-use crate::plan::{AggregateFunction, Scalar, SortKey, WindowFunction};
-use crate::sql::ast::{Frame, FrameBound};
+use crate::plan::{AggregateFunction, Frame, FrameBound, Scalar, SortKey, WindowFunction};
+use crate::sql::ast::{Exclude, FrameUnit};
 use crate::value::{Row, Value};
 
 pub struct Call {
@@ -53,6 +53,22 @@ impl Operator for Window {
     }
 }
 
+/// What a partition looks like, to find the frames of its rows.
+struct Shape {
+    count: usize,
+    /// The rows that are equal to each one in order.
+    peers: Vec<Range<usize>>,
+    /// The groups of equal rows, and the group of each row. Only for `GROUPS`.
+    groups: Vec<Range<usize>>,
+    group_of: Vec<usize>,
+    /// The value that orders each row, and the furthest ones that it sees. Only
+    /// for distances in values.
+    own: Vec<Value>,
+    /// The rows that have such a value. The others are all at one end.
+    known: Range<usize>,
+    furthest: [Vec<Value>; 2],
+}
+
 /// A row while it is being placed: its partition, its rank in there, and which
 /// row it is.
 struct Place {
@@ -95,6 +111,8 @@ impl Call {
             let start = peers.len();
             peers.resize(start + group.len(), start..start + group.len());
         }
+        let shape = self.shape(peers, arg)?;
+        let peers = &shape.peers;
         match self.function {
             WindowFunction::RowNumber => {
                 for (at, place) in partition.iter().enumerate() {
@@ -150,12 +168,41 @@ impl Call {
                     };
                 }
             }
-            WindowFunction::FirstValue | WindowFunction::LastValue => {
+            WindowFunction::PercentRank | WindowFunction::CumeDist => {
+                for (peers, place) in peers.iter().zip(partition) {
+                    let (before, all) = if self.function == WindowFunction::CumeDist {
+                        (peers.end, count)
+                    } else {
+                        (peers.start, (count - 1).max(1))
+                    };
+                    results[place.row] = Value::Real(before as f64 / all as f64);
+                }
+            }
+            WindowFunction::FirstValue | WindowFunction::LastValue | WindowFunction::NthValue => {
                 for (at, place) in partition.iter().enumerate() {
-                    let frame = self.frame(at, count, &peers);
-                    if !frame.is_empty() {
-                        let first = self.function == WindowFunction::FirstValue;
-                        let target = if first { frame.start } else { frame.end - 1 };
+                    let nth = match self.function {
+                        WindowFunction::NthValue => match arg(1, at)? {
+                            Value::Integer(n) if n < 1 => {
+                                fail!(Runtime, "nth_value() counts from 1")
+                            }
+                            Value::Integer(n) => usize::try_from(n - 1).unwrap_or(usize::MAX),
+                            _ => continue,
+                        },
+                        _ => 0,
+                    };
+                    let parts = self.parts(at, &shape);
+                    let target = if self.function == WindowFunction::LastValue {
+                        parts.into_iter().flatten().next_back()
+                    } else {
+                        // Without going through all the rows before it.
+                        let mut left = nth;
+                        parts.into_iter().find_map(|part| {
+                            let found = (left < part.len()).then(|| part.start + left);
+                            left = left.saturating_sub(part.len());
+                            found
+                        })
+                    };
+                    if let Some(target) = target {
                         results[place.row] = arg(0, target)?;
                     }
                 }
@@ -170,9 +217,22 @@ impl Call {
                     });
                 }
                 let new = || Accumulator::new(function, "");
+                if self.frame.as_ref().is_some_and(|f| f.without != Exclude::Nothing) {
+                    for (at, place) in partition.iter().enumerate() {
+                        let mut state = new();
+                        for value in self.parts(at, &shape).into_iter().flat_map(|p| &values[p]) {
+                            ctx.step()?;
+                            if !value.is_null() {
+                                state.add(value);
+                            }
+                        }
+                        results[place.row] = state.result()?;
+                    }
+                    return Ok(());
+                }
                 let (mut running, mut covered) = (new(), 0..0);
                 for (at, place) in partition.iter().enumerate() {
-                    let frame = self.frame(at, count, &peers);
+                    let frame = self.frame(at, &shape);
                     // Most frames only grow at the end. Start again if not.
                     if frame.start != covered.start || frame.end < covered.end {
                         running = new();
@@ -192,22 +252,108 @@ impl Call {
         Ok(())
     }
 
+    /// Gathers what the frames of a partition depend on.
+    fn shape(
+        &self,
+        peers: Vec<Range<usize>>,
+        arg: impl Fn(usize, usize) -> Result<Value>,
+    ) -> Result<Shape> {
+        let count = peers.len();
+        let mut shape = Shape {
+            count,
+            peers,
+            groups: Vec::new(),
+            group_of: Vec::new(),
+            own: Vec::new(),
+            known: 0..0,
+            furthest: [Vec::new(), Vec::new()],
+        };
+        let Some(frame) = &self.frame else { return Ok(shape) };
+        if frame.unit == FrameUnit::Groups {
+            for (at, peers) in shape.peers.iter().enumerate() {
+                if peers.start == at {
+                    shape.groups.push(peers.clone());
+                }
+                shape.group_of.push(shape.groups.len() - 1);
+            }
+        }
+        let all = |i: usize| (0..count).map(|at| arg(i, at)).collect::<Result<Vec<_>>>();
+        for (bound, values) in [frame.start, frame.end].into_iter().zip(&mut shape.furthest) {
+            if let FrameBound::Value(i) = bound {
+                *values = all(i)?;
+                if shape.own.is_empty() {
+                    shape.own = all(frame.own)?;
+                    let start = shape.own.iter().take_while(|v| v.is_null()).count();
+                    let known = shape.own[start..].partition_point(|v| !v.is_null());
+                    shape.known = start..start + known;
+                }
+            }
+        }
+        Ok(shape)
+    }
+
     /// The rows that a function sees from one row. By default that is every
     /// row up to this one and its equals, or all rows if there is no order.
-    fn frame(&self, at: usize, count: usize, peers: &[Range<usize>]) -> Range<usize> {
-        let Some(frame) = self.frame else {
-            return 0..if self.order.is_empty() { count } else { peers[at].end };
+    fn frame(&self, at: usize, shape: &Shape) -> Range<usize> {
+        let Shape { count, peers, .. } = shape;
+        let Some(frame) = &self.frame else {
+            return 0..if self.order.is_empty() { *count } else { peers[at].end };
         };
-        let at = at as i64;
-        let place = |bound| match bound {
-            FrameBound::UnboundedPreceding => 0,
-            FrameBound::Preceding(n) => at - i64::from(n),
-            FrameBound::CurrentRow => at,
-            FrameBound::Following(n) => at + i64::from(n),
-            FrameBound::UnboundedFollowing => count as i64 - 1,
+        // Where the frame would begin and end if it were only one place wide.
+        let place = |bound, side: usize| -> Range<usize> {
+            let moved = |distance: i64| match frame.unit {
+                FrameUnit::Rows => {
+                    let place = (at as i64 + distance).clamp(-1, *count as i64);
+                    if place < 0 { 0..0 } else { place as usize..(place as usize + 1).min(*count) }
+                }
+                FrameUnit::Range => peers[at].clone(),
+                FrameUnit::Groups => {
+                    let group = shape.group_of[at] as i64 + distance;
+                    match usize::try_from(group) {
+                        Ok(group) => shape.groups.get(group).cloned().unwrap_or(*count..*count),
+                        Err(_) => 0..0,
+                    }
+                }
+            };
+            match bound {
+                FrameBound::First => 0..0,
+                FrameBound::Before(n) => moved(-n),
+                FrameBound::Current => moved(0),
+                FrameBound::After(n) => moved(n),
+                FrameBound::Last => *count..*count,
+                FrameBound::Value(_) => {
+                    let furthest = &shape.furthest[side][at];
+                    if furthest.is_null() {
+                        // Rows without a value see only each other.
+                        return peers[at].clone();
+                    }
+                    let (missing, rest) = (shape.known.start, &shape.own[shape.known.clone()]);
+                    let falls = self.order[0].descending;
+                    let before = |v: &Value| if falls { v > furthest } else { v < furthest };
+                    let upto = |v: &Value| if falls { v >= furthest } else { v <= furthest };
+                    missing + rest.partition_point(before)..missing + rest.partition_point(upto)
+                }
+            }
         };
-        let start = place(frame.start).clamp(0, count as i64);
-        let end = (place(frame.end) + 1).clamp(start, count as i64);
-        start as usize..end as usize
+        let (start, end) = (place(frame.start, 0).start, place(frame.end, 1).end);
+        start..end.max(start)
+    }
+
+    /// The frame without the rows that it leaves out.
+    fn parts(&self, at: usize, shape: &Shape) -> [Range<usize>; 3] {
+        let whole = self.frame(at, shape);
+        let without = self.frame.as_ref().map_or(Exclude::Nothing, |frame| frame.without);
+        let peers = &shape.peers[at];
+        let (left, right, middle) = match without {
+            Exclude::Nothing => return [whole, 0..0, 0..0],
+            Exclude::CurrentRow => (at, at + 1, 0..0),
+            Exclude::Group => (peers.start, peers.end, 0..0),
+            Exclude::Ties => (peers.start, peers.end, at..at + 1),
+        };
+        let cut = |start: usize, end: usize| {
+            let start = start.max(whole.start);
+            start..end.min(whole.end).max(start)
+        };
+        [cut(0, left), cut(middle.start, middle.end), cut(right, shape.count)]
     }
 }

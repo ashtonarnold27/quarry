@@ -299,7 +299,7 @@ impl Builder<'_> {
                         args: self.resolve_all(&call.args, &input.columns),
                         partition: self.sort_keys(&partition, &input.columns),
                         order: self.sort_keys(&call.order, &input.columns),
-                        frame: call.frame,
+                        frame: call.frame.clone(),
                     });
                 }
                 Box::new(Window {

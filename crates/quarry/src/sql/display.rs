@@ -160,7 +160,9 @@ impl Display for Call {
         } else {
             commas(&self.args).fmt(f)?
         }
-        if !self.order_by.is_empty() {
+        if self.within {
+            write!(f, ") WITHIN GROUP (ORDER BY {}", commas(&self.order_by))?;
+        } else if !self.order_by.is_empty() {
             write!(f, " ORDER BY {}", commas(&self.order_by))?;
         }
         f.write_str(")")?;
@@ -185,7 +187,18 @@ impl Display for WindowSpec {
             parts.push(format!("ORDER BY {}", commas(&self.order_by)));
         }
         if let Some(frame) = &self.frame {
-            parts.push(format!("ROWS BETWEEN {} AND {}", frame.start, frame.end));
+            let unit = match frame.unit {
+                FrameUnit::Rows => "ROWS",
+                FrameUnit::Range => "RANGE",
+                FrameUnit::Groups => "GROUPS",
+            };
+            parts.push(format!("{unit} BETWEEN {} AND {}", frame.start, frame.end));
+            match frame.without {
+                Exclude::Nothing => {}
+                Exclude::CurrentRow => parts.push("EXCLUDE CURRENT ROW".into()),
+                Exclude::Group => parts.push("EXCLUDE GROUP".into()),
+                Exclude::Ties => parts.push("EXCLUDE TIES".into()),
+            }
         }
         f.write_str(&parts.join(" "))
     }

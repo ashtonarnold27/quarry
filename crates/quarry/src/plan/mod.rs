@@ -30,7 +30,7 @@ use crate::catalog::COMPUTED;
 use crate::catalog::Table;
 use crate::error::{Result, err};
 use crate::exec::eval::NoEnv;
-use crate::sql::ast::{self, Frame, SetOp};
+use crate::sql::ast::{self, Exclude, FrameUnit, SetOp};
 use crate::value::{Type, Value};
 pub use scalar::{Scalar, Subquery, SubqueryKind};
 
@@ -172,7 +172,22 @@ pub enum AggregateFunction {
         root: bool,
         sample: bool,
     },
+    /// The value at a place in the order, from 0 to 1. Between two values it is
+    /// the first after that place, or a mean of both.
+    Percentile {
+        at: Fraction,
+        between: bool,
+    },
+    /// The most frequent value, and the first of them in the order.
+    Mode,
 }
+
+/// A number from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fraction(pub f64);
+
+// It is never NaN.
+impl Eq for Fraction {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Aggregate {
@@ -196,12 +211,38 @@ pub enum WindowFunction {
     Lead,
     FirstValue,
     LastValue,
+    NthValue,
+    PercentRank,
+    CumeDist,
     Aggregate(AggregateFunction),
+}
+
+/// The rows around each row that a window function looks at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub unit: FrameUnit,
+    pub start: FrameBound,
+    pub end: FrameBound,
+    pub without: Exclude,
+    /// With a distance in values, the argument that has the value of the row.
+    pub own: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameBound {
+    First,
+    Before(i64),
+    Current,
+    After(i64),
+    Last,
+    /// A distance in values: the argument that has the furthest value.
+    Value(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowCall {
     pub function: WindowFunction,
+    /// The arguments, and after them the values that the frame needs.
     pub args: Vec<Scalar>,
     pub partition: Vec<Scalar>,
     pub order: Vec<SortKey>,
@@ -683,6 +724,11 @@ pub fn show_keys(keys: &[SortKey], columns: &Columns) -> String {
 }
 
 impl AggregateFunction {
+    /// Whether it takes its values from `WITHIN GROUP (ORDER BY …)`.
+    pub fn is_ordered(self) -> bool {
+        matches!(self, Self::Percentile { .. } | Self::Mode)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::CountRows | Self::Count => "count",
@@ -697,6 +743,9 @@ impl AggregateFunction {
             Self::Spread { root: true, sample: false } => "stddev_pop",
             Self::Spread { root: false, sample: true } => "variance",
             Self::Spread { root: false, sample: false } => "var_pop",
+            Self::Percentile { between: true, .. } => "percentile_cont",
+            Self::Percentile { between: false, .. } => "percentile_disc",
+            Self::Mode => "mode",
         }
     }
 }
@@ -706,7 +755,9 @@ impl Aggregate {
         let arg = self.arg.as_ref().map_or("*".into(), |a| a.show(columns));
         let distinct = if self.distinct { "DISTINCT " } else { "" };
         let mut order = String::new();
-        if !self.order.is_empty() {
+        if let AggregateFunction::Percentile { at, .. } = self.function {
+            order = format!(" AT {}", at.0);
+        } else if !self.order.is_empty() {
             order = format!(" ORDER BY {}", show_keys(&self.order, columns));
         }
         let mut text = format!("{}({distinct}{arg}{order})", self.function.name());
@@ -718,6 +769,11 @@ impl Aggregate {
 }
 
 impl WindowFunction {
+    /// Whether it looks at some of the rows, and not always at the partition.
+    pub fn has_frame(self) -> bool {
+        matches!(self, Self::FirstValue | Self::LastValue | Self::NthValue | Self::Aggregate(_))
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::RowNumber => "row_number",
@@ -728,6 +784,9 @@ impl WindowFunction {
             Self::Lead => "lead",
             Self::FirstValue => "first_value",
             Self::LastValue => "last_value",
+            Self::NthValue => "nth_value",
+            Self::PercentRank => "percent_rank",
+            Self::CumeDist => "cume_dist",
             Self::Aggregate(function) => function.name(),
         }
     }
@@ -744,7 +803,27 @@ impl WindowCall {
         if !self.order.is_empty() {
             over.push(format!("ORDER BY {}", show_keys(&self.order, columns)));
         }
-        format!("{}({}) OVER ({})", self.function.name(), list(&self.args), over.join(" "))
+        let mut args = &self.args[..];
+        if let Some(frame) = &self.frame {
+            let unit = match frame.unit {
+                FrameUnit::Rows => "ROWS",
+                FrameUnit::Range => "RANGE",
+                FrameUnit::Groups => "GROUPS",
+            };
+            let bound = |bound| match bound {
+                FrameBound::First => "start".into(),
+                FrameBound::Before(n) => format!("{n} before"),
+                FrameBound::Current => "current".into(),
+                FrameBound::After(n) => format!("{n} after"),
+                FrameBound::Last => "end".into(),
+                FrameBound::Value(i) => self.args[i].show(columns),
+            };
+            over.push(format!("{unit} {} to {}", bound(frame.start), bound(frame.end)));
+            let extra = matches!(frame.start, FrameBound::Value(_))
+                || matches!(frame.end, FrameBound::Value(_));
+            args = if extra { &args[..frame.own] } else { args };
+        }
+        format!("{}({}) OVER ({})", self.function.name(), list(args), over.join(" "))
     }
 }
 

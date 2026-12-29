@@ -45,6 +45,8 @@ pub enum Accumulator {
     },
     Best(Value, std::cmp::Ordering),
     Texts(Option<String>, String),
+    /// All values, which come in the order that was asked for.
+    Ordered(Vec<Value>, AggregateFunction),
     /// Folds with `AND` or `OR`: stops mattering once it meets the value.
     Until(Option<bool>, bool),
 }
@@ -87,6 +89,9 @@ impl Accumulator {
             AggregateFunction::StringAgg => Self::Texts(None, separator.into()),
             AggregateFunction::Spread { root, sample } => {
                 Self::Spread { count: 0.0, mean: 0.0, squares: 0.0, root, sample }
+            }
+            AggregateFunction::Percentile { .. } | AggregateFunction::Mode => {
+                Self::Ordered(Vec::new(), function)
             }
             AggregateFunction::BoolAnd => Self::Until(None, false),
             AggregateFunction::BoolOr => Self::Until(None, true),
@@ -164,6 +169,7 @@ impl Accumulator {
                     None => *text = Some(new.to_string()),
                 }
             }
+            Self::Ordered(values, _) => values.push(value.clone()),
             Self::Until(state, stop) => {
                 let value = value.is_true();
                 *state = Some(if value == *stop { value } else { state.unwrap_or(value) });
@@ -207,9 +213,37 @@ impl Accumulator {
             }
             Self::Best(best, _) => best.clone(),
             Self::Texts(text, _) => text.as_deref().map_or(Value::Null, Value::text),
+            Self::Ordered(values, function) => pick(values, *function)?,
             Self::Until(state, _) => state.map_or(Value::Null, Value::Boolean),
         })
     }
+}
+
+/// Picks one of some values that are in order.
+fn pick(values: &[Value], function: AggregateFunction) -> Result<Value> {
+    let Some(last) = values.len().checked_sub(1) else { return Ok(Value::Null) };
+    let AggregateFunction::Percentile { at, between } = function else {
+        let mut best = &values[..0];
+        for equal in values.chunk_by(|a, b| a == b) {
+            best = if equal.len() > best.len() { equal } else { best };
+        }
+        return Ok(best[0].clone());
+    };
+    if !between {
+        let place = (at.0 * values.len() as f64).ceil() as usize;
+        return Ok(values[place.clamp(1, last + 1) - 1].clone());
+    }
+    let place = at.0 * last as f64;
+    let (below, above) = (place.floor() as usize, (place.ceil() as usize).min(last));
+    let part = place - place.floor();
+    Ok(match (&values[below], &values[above]) {
+        (Value::Real(a), Value::Real(b)) => Value::Real(a + (b - a) * part),
+        (Value::Interval(a), Value::Interval(b)) => {
+            let way = b.plus(a.times(-1.0).ok_or_else(too_far)?).and_then(|way| way.times(part));
+            Value::Interval(way.and_then(|way| a.plus(way)).ok_or_else(too_far)?)
+        }
+        (value, _) => value.clone(),
+    })
 }
 
 /// All aggregates of one group.
@@ -265,7 +299,7 @@ impl Group {
             if value.is_null() {
                 continue;
             }
-            let grows = matches!(state, Accumulator::Texts(..));
+            let grows = matches!(state, Accumulator::Texts(..) | Accumulator::Ordered(..));
             if let Some(seen) = seen {
                 if seen.last == value || !seen.all.insert(value.clone()) {
                     continue;

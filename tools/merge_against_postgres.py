@@ -3,7 +3,7 @@
 Needs the Python package psycopg, and two servers in which the tables `target` and
 `source` may be replaced:
 
-    quarry serve /tmp/empty.quarry --port 5433
+    quarry serve /tmp/empty.quarry
     python3 tools/merge_against_postgres.py --postgres 5432 --quarry 5433 --count 5000
 """
 

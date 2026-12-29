@@ -576,18 +576,38 @@ impl Generator {
         let order = self.column(Ty::Int, scope).expect("ids are there");
         let direction = self.pick(&["", " DESC"]);
         let arg = self.column(Ty::Int, scope).expect("ids are there");
-        let call = match self.below(6) {
+        let call = match self.below(10) {
             0 => "rank()".into(),
             1 => "dense_rank()".into(),
             2 => "count(*)".into(),
+            // Rows that are equal in order come in any order.
+            3 => format!("first_value({order})"),
+            4 => format!("last_value({order})"),
+            5 => format!("nth_value({order}, {})", 1 + self.below(4)),
+            6 => format!("round({}() ", self.pick(&["percent_rank", "cume_dist"])),
             _ => format!("{}({arg})", self.pick(&["sum", "min", "max"])),
         };
-        let order = if call.contains("rank") || self.chance(60) {
-            format!("ORDER BY {order}{direction}")
-        } else {
-            String::new()
-        };
-        format!("{call} OVER ({partition}{order})")
+        let (is_share, looks) = (call.starts_with("round"), !call.contains("rank"));
+        if !is_share && looks && !call.contains("_value") && self.chance(35) {
+            return format!("{call} OVER ({partition})");
+        }
+        let mut frame = String::new();
+        if !is_share && looks && self.chance(60) {
+            let bounds = ["UNBOUNDED", "2", "1", "CURRENT ROW", "0", "1", "3", "UNBOUNDED"];
+            let start = self.below(bounds.len() - 1);
+            let end = start.max(1) + self.below(bounds.len() - start.max(1));
+            let bound = |i: usize| match i {
+                3 => bounds[i].into(),
+                ..3 => format!("{} PRECEDING", bounds[i]),
+                _ => format!("{} FOLLOWING", bounds[i]),
+            };
+            let unit = self.pick(&["RANGE", "GROUPS"]);
+            frame = format!(" {unit} BETWEEN {} AND {}", bound(start), bound(end));
+            let without = ["", "", " EXCLUDE CURRENT ROW", " EXCLUDE GROUP", " EXCLUDE TIES"];
+            frame += self.pick(&without);
+        }
+        let over = format!("OVER ({partition}ORDER BY {order}{direction}{frame})");
+        if is_share { format!("{call}{over}, 9)") } else { format!("{call} {over}") }
     }
 
     /// A `SELECT` whose columns are named `c0`, `c1` and so on.

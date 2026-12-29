@@ -62,6 +62,8 @@ With `--patterns` it sends random regular expressions with random texts instead,
 
 [`tools/merge_against_postgres.py`](../tools/merge_against_postgres.py) runs random `MERGE` statements in both and compares the count, the errors and the table that is left. 5,000 of 5,000 agree.
 
+[`tools/windows_against_postgres.py`](../tools/windows_against_postgres.py) asks for random window frames, percentiles and modes. All of 10,000 answers agree.
+
 [`tools/copy_against_postgres.py`](../tools/copy_against_postgres.py) sends random data through `COPY`, with random delimiters, quotation marks and escapes, cut into pieces anywhere. Two thirds of it is broken. Both accept the same data, keep the same rows and write the same bytes back, in the binary format too, in all of 30,000 rounds.
 
 The first run showed what was not there yet, such as `DY` in a pattern, and that `max` of 0.50 and 0.5 keeps the later one.

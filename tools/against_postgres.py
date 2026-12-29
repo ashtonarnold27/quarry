@@ -3,7 +3,7 @@ or, with --patterns, regular expressions.
 
 Needs psql and a PostgreSQL server that may be written to by nobody else:
 
-    quarry serve /tmp/empty.quarry --port 5433
+    quarry serve /tmp/empty.quarry
     python3 tools/against_postgres.py --postgres 5432 --quarry 5433 --count 20000
 """
 

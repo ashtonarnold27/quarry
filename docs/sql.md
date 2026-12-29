@@ -18,9 +18,9 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 - `LATERAL` subqueries, which see the tables before them
 - `GROUP BY`, also with `ROLLUP`, `CUBE`, `GROUPING SETS` and `grouping()`
 - `HAVING`, `DISTINCT`, `DISTINCT ON (…)`, `FILTER (WHERE …)`, `count(DISTINCT …)`
-- Window functions with `PARTITION BY`, `ORDER BY` and frames, and a `WINDOW` clause to name them
+- Window functions with `PARTITION BY`, `ORDER BY` and a `WINDOW` clause to name them. Frames count `ROWS`, `GROUPS` of equal rows, or a `RANGE` of values, such as `RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW`, and can `EXCLUDE` the row itself or its equals
 - `UNION [ALL]`, `INTERSECT`, `EXCEPT`, `VALUES`, `generate_series`
-- `ORDER BY … NULLS FIRST`, `LIMIT`, `OFFSET`, `FETCH FIRST n ROWS ONLY`
+- `ORDER BY … NULLS FIRST` or `LAST`, where `NULL` counts as the smallest value if nothing is said, as in SQLite, `LIMIT`, `OFFSET`, `FETCH FIRST n ROWS ONLY`
 - `= ANY (SELECT …)`, `> ALL (SELECT …)` and the like
 - `= ANY (ARRAY[1, 2])` and `<> ALL (ARRAY[1, 2])`, as a way to write `IN`. There are no arrays as values
 - `CASE`, `CAST` and `::`, `LIKE`, `BETWEEN`, `IS DISTINCT FROM`
@@ -28,7 +28,7 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 - `EXPLAIN` and `EXPLAIN ANALYZE`
 - `SUGGEST INDEXES FOR` a query, an update or a removal, which is [Quarry's own](decisions/0010-suggested-indexes.md)
 
-Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORDER BY` inside), `bool_and`, `bool_or`, `stddev`, `variance` and their `_samp` and `_pop` forms. Window functions add `row_number`, `rank`, `dense_rank`, `ntile`, `lag`, `lead`, `first_value` and `last_value`.
+Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORDER BY` inside), `bool_and`, `bool_or`, `stddev`, `variance` and their `_samp` and `_pop` forms. `percentile_cont(0.5) WITHIN GROUP (ORDER BY price)` is a median, and `percentile_disc` and `mode` work in the same way. Window functions add `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value` and `nth_value`.
 
 ## Changes
 
