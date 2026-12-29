@@ -82,6 +82,23 @@ WHERE place = 1
 ORDER BY revenue DESC;`,
   },
   {
+    title: 'The last seven days',
+    about:
+      'A window can span a time, however many rows that is, and a median ignores the odd night.',
+    sql: `SELECT day,
+       percentile_cont(0.5)
+         WITHIN GROUP (ORDER BY delay) AS median,
+       round(avg(avg(delay)) OVER week, 1) AS week
+FROM trips
+GROUP BY day
+WINDOW week AS (
+  ORDER BY day
+  RANGE INTERVAL '6 days' PRECEDING
+)
+ORDER BY week DESC
+LIMIT 10;`,
+  },
+  {
     title: 'An outer join that is not',
     about: 'The filter drops unmatched rows anyway, so an inner join will do.',
     sql: `SELECT p.name, t.price

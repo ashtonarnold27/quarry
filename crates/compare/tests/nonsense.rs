@@ -10,7 +10,7 @@ use compare::generate::Generator;
 use quarry::Database;
 use quarry::util::Rng;
 
-const WORDS: [&str; 48] = [
+const WORDS: [&str; 64] = [
     "(",
     ")",
     ",",
@@ -59,6 +59,22 @@ const WORDS: [&str; 48] = [
     "abs(id)",
     "||",
     "/",
+    "OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)",
+    "OVER (PARTITION BY s ORDER BY id GROUPS 2 PRECEDING)",
+    "percentile_cont(0.5) WITHIN GROUP (ORDER BY k)",
+    "mode() WITHIN GROUP (ORDER BY s)",
+    "WITHIN GROUP (ORDER BY id)",
+    "nth_value(k, 2)",
+    "RANGE",
+    "GROUPS",
+    "INTERVAL '1 month'",
+    "TIMESTAMP '9999-12-31 23:59:59'",
+    "random()",
+    "now()",
+    "~",
+    "'(a|b*)+'",
+    "99999999999999999999999999.99",
+    "FILTER (WHERE k > 1)",
 ];
 
 /// Cuts a text at every place where a word begins or ends.
