@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::{self, Catalog, Table};
 use crate::change::{Changes, Updated, check_table};
-use crate::error::{Result, err, fail};
+use crate::error::{ErrorKind, Result, err, fail};
 use crate::exec::RunOptions;
 use crate::exec::build::{Execution, Measured};
 use crate::exec::eval::Env;
@@ -301,12 +301,6 @@ impl Connection {
         if let Some(message) = self.control(statement)? {
             return Ok((Outcome::Done(message), None));
         }
-        // Outside of BEGIN and COMMIT every statement is its own transaction.
-        let alone = self.session.is_none();
-        let mut session = match self.session.take() {
-            Some(session) => session,
-            None => Session::begin(&self.database)?,
-        };
         let runner = Runner {
             params,
             watch,
@@ -314,15 +308,23 @@ impl Connection {
             max_steps: self.max_steps,
             seed: self.seed,
         };
-        let result = runner.run(&mut session, statement);
-        if alone {
-            if result.is_ok() {
-                session.commit(&self.database)?;
-            }
-        } else {
-            self.session = Some(session);
+        if let Some(session) = &mut self.session {
+            return runner.run(session, statement);
         }
-        result
+        // Outside of BEGIN and COMMIT every statement is its own transaction.
+        loop {
+            let mut session = Session::begin(&self.database)?;
+            match runner.run(&mut session, statement) {
+                Ok(result) => {
+                    session.commit(&self.database)?;
+                    return Ok(result);
+                }
+                // Someone committed between its first look and its first change,
+                // and nothing has happened yet. Look again.
+                Err(e) if e.kind() == ErrorKind::Conflict => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Statements about transactions.
@@ -334,11 +336,15 @@ impl Connection {
                 if self.session.is_some() {
                     fail!(Transaction, "a transaction is open already");
                 }
-                let mut session = Session::begin(&self.database)?;
-                if *immediate {
-                    session.txn.begin_write()?;
-                }
-                self.session = Some(session);
+                self.session = Some(loop {
+                    let mut session = Session::begin(&self.database)?;
+                    match if *immediate { session.txn.begin_write() } else { Ok(()) } {
+                        Ok(()) => break session,
+                        // Someone committed in between. Look again.
+                        Err(e) if e.kind() == ErrorKind::Conflict => {}
+                        Err(e) => return Err(e),
+                    }
+                });
                 "Began a transaction".into()
             }
             Statement::Commit => {

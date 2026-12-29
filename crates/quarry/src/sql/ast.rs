@@ -331,7 +331,7 @@ pub enum Statement {
     Insert(Box<Insert>),
     Update(Box<Update>),
     Delete(Box<Delete>),
-    CreateTable(CreateTable),
+    CreateTable(Box<CreateTable>),
     CreateIndex(CreateIndex),
     CreateView(CreateView),
     Drop {

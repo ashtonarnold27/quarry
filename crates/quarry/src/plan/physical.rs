@@ -214,6 +214,8 @@ pub struct PlannerOptions {
     pub index_joins: bool,
     /// Without it tables are joined in the order they are written.
     pub reorder_joins: bool,
+    /// Keep notes about how the plan came about, to be shown.
+    pub record: bool,
 }
 
 impl Default for PlannerOptions {
@@ -225,6 +227,7 @@ impl Default for PlannerOptions {
             merge_joins: true,
             index_joins: true,
             reorder_joins: true,
+            record: false,
         }
     }
 }
@@ -240,7 +243,8 @@ pub fn plan(
     let run = |rules: RuleOptions| -> Result<QueryPlan> {
         let mut columns = columns.clone();
         let mut steps = Vec::new();
-        let plan = optimize(logical.clone(), outputs, &mut columns, rules, &mut steps);
+        let notes = options.record.then_some(&mut steps);
+        let plan = optimize(logical.clone(), outputs, &mut columns, rules, notes);
         let mut planner = Planner::new(columns, txn, options);
         let root = planner.root(&plan)?;
         planner.mark_chosen(&root);
@@ -523,7 +527,7 @@ impl<'a> Planner<'a> {
 
     fn consider(&mut self, subject: &str, plan: &Plan) {
         const MOST: usize = 400;
-        if self.alternatives.len() < MOST {
+        if self.options.record && self.alternatives.len() < MOST {
             let (name, detail) = plan.describe(&self.columns);
             self.alternatives.push(Alternative {
                 subject: subject.into(),
@@ -1127,6 +1131,9 @@ impl<'a> Planner<'a> {
         let rows = graph.rows(tables);
         let on = graph.between(left.tables, right.tables);
         let plans = self.joins(JoinType::Inner, left, right, &on, rows);
+        if !self.options.record {
+            return JoinSet { tables, rows, plans, leaf: None };
+        }
         let named: Vec<_> =
             (0..names.len()).filter(|i| tables >> i & 1 == 1).map(|i| names[i].as_str()).collect();
         let subject = format!("Join {}", named.join(", "));

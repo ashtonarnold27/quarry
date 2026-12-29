@@ -839,14 +839,27 @@ impl<'a> Binder<'a> {
         let tables = self.catalog.tables.values();
         let (names, rows): (&[(&str, Type)], Vec<Vec<Value>>) = match name {
             "quarry_tables" => (
-                &[("name", Text), ("kind", Text), ("columns", Integer), ("root_page", Integer)],
+                &[
+                    ("name", Text),
+                    ("kind", Text),
+                    ("columns", Integer),
+                    ("root_page", Integer),
+                    ("sql", Text),
+                ],
                 tables
                     .map(|t| {
-                        let name = Value::text(&*t.name);
-                        vec![name, "table".into(), int(t.columns.len()), int(t.root as usize)]
+                        vec![
+                            Value::text(&*t.name),
+                            "table".into(),
+                            int(t.columns.len()),
+                            int(t.root as usize),
+                            Value::text(t.to_sql()),
+                        ]
                     })
-                    .chain(self.catalog.views.keys().map(|name| {
-                        vec![Value::text(&**name), "view".into(), Value::Null, Value::Null]
+                    .chain(self.catalog.views.values().map(|v| {
+                        let (name, sql) =
+                            (Value::text(&*v.name), Value::text(v.definition().to_string()));
+                        vec![name, "view".into(), Value::Null, Value::Null, sql]
                     }))
                     .collect(),
             ),

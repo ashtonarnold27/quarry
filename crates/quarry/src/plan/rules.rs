@@ -57,15 +57,17 @@ impl Default for RuleOptions {
 }
 
 /// Runs every rule once, in an order in which each one helps the next.
-/// `needed` are the columns that the reader of the result wants.
+/// `needed` are the columns that the reader of the result wants. `steps`, if
+/// given, collects how the plan looked after each rule.
 pub fn optimize(
     mut plan: Logical,
     needed: &[ColId],
     columns: &mut Columns,
     options: RuleOptions,
-    steps: &mut Vec<Step>,
+    mut steps: Option<&mut Vec<Step>>,
 ) -> Logical {
     let mut note = |name, about, plan: &Logical, columns: &Columns| {
+        let Some(steps) = &mut steps else { return };
         let plan = Sketch::of(plan, columns);
         if steps.last().is_none_or(|last| last.plan != plan) {
             steps.push(Step { name, about, plan });
@@ -123,7 +125,7 @@ pub fn optimize(
             Logical::Values { columns: Vec::new(), rows: Vec::new() },
         );
         let needed: Vec<_> = subquery.column.into_iter().collect();
-        subquery.plan = optimize(inner, &needed, columns, options, &mut Vec::new());
+        subquery.plan = optimize(inner, &needed, columns, options, None);
     });
     plan
 }

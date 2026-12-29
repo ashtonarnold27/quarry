@@ -454,7 +454,8 @@ impl Parser {
             }
         }
         self.expect_symbol(")")?;
-        Ok(Statement::CreateTable(CreateTable { name, if_not_exists, columns, constraints }))
+        let table = CreateTable { name, if_not_exists, columns, constraints };
+        Ok(Statement::CreateTable(Box::new(table)))
     }
 
     fn parenthesised(&mut self) -> Result<Expr> {

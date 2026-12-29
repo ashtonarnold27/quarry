@@ -68,6 +68,11 @@ pub struct View {
 }
 
 impl Table {
+    /// The statement that creates it.
+    pub fn to_sql(&self) -> String {
+        Statement::CreateTable(Box::new(self.definition.clone())).to_string()
+    }
+
     pub fn tree(&self) -> BTree {
         BTree { root: self.root }
     }
@@ -268,7 +273,7 @@ impl View {
         }
     }
 
-    fn definition(&self) -> Statement {
+    pub fn definition(&self) -> Statement {
         Statement::CreateView(CreateView {
             name: Ident::new(&self.name),
             columns: self.columns.clone(),
@@ -404,8 +409,7 @@ pub fn remove(txn: &mut Txn, kind: &str, name: &str) -> Result<()> {
 }
 
 pub fn save_table(txn: &mut Txn, table: &Table) -> Result<()> {
-    let sql = Statement::CreateTable(table.definition.clone()).to_string();
-    let row = [Value::Integer(table.root.into()), Value::text(sql)];
+    let row = [Value::Integer(table.root.into()), Value::text(table.to_sql())];
     put(txn, "table", &table.name, &row)
 }
 

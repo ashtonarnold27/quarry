@@ -47,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "quarry",
  "rusqlite",
+ "samples",
 ]
 
 [[package]]
@@ -184,6 +185,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "quarry-cli"
+version = "0.1.0"
+dependencies = [
+ "quarry",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,6 +258,13 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
+]
+
+[[package]]
+name = "samples"
+version = "0.1.0"
+dependencies = [
+ "quarry",
 ]
 
 [[package]]

@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 quarry = { path = "crates/quarry" }
+samples = { path = "crates/samples" }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 

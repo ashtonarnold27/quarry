@@ -1,0 +1,220 @@
+//! Transactions, as seen from SQL: several connections, crashes and reopening.
+
+use quarry::storage::file::SimDisk;
+use quarry::storage::pager::PagerOptions;
+use quarry::util::Rng;
+use quarry::{Connection, Database, ErrorKind, Result, Value};
+
+fn number(connection: &mut Connection, sql: &str) -> i64 {
+    match connection.query(sql).unwrap()[0][0] {
+        Value::Integer(i) => i,
+        ref other => panic!("{sql} gave {other}"),
+    }
+}
+
+fn kind<T: std::fmt::Debug>(result: Result<T>) -> ErrorKind {
+    result.unwrap_err().kind()
+}
+
+fn bank() -> Database {
+    let database = Database::in_memory();
+    let sql =
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER CHECK (balance >= 0));
+               INSERT INTO accounts SELECT n, 100 FROM generate_series(1, 10) AS n";
+    database.connect().execute(sql).unwrap();
+    database
+}
+
+#[test]
+fn a_reader_keeps_its_snapshot() {
+    let database = bank();
+    let (mut reader, mut writer) = (database.connect(), database.connect());
+    reader.execute("BEGIN").unwrap();
+    assert_eq!(number(&mut reader, "SELECT sum(balance) FROM accounts"), 1000);
+    writer.execute("UPDATE accounts SET balance = 0; CREATE TABLE new (x INTEGER)").unwrap();
+    assert_eq!(number(&mut reader, "SELECT sum(balance) FROM accounts"), 1000);
+    assert_eq!(kind(reader.query("SELECT * FROM new")), ErrorKind::Name);
+    // Writing on top of what it no longer sees would lose the other change.
+    assert_eq!(kind(reader.execute("DELETE FROM accounts")), ErrorKind::Conflict);
+    reader.execute("ROLLBACK").unwrap();
+    assert_eq!(number(&mut reader, "SELECT sum(balance) FROM accounts"), 0);
+    assert_eq!(number(&mut reader, "SELECT count(*) FROM new"), 0);
+}
+
+#[test]
+fn there_is_one_writer_at_a_time() {
+    let database = bank();
+    let (mut first, mut second) = (database.connect(), database.connect());
+    first.execute("BEGIN; UPDATE accounts SET balance = 1 WHERE id = 1").unwrap();
+    assert_eq!(kind(second.execute("DELETE FROM accounts")), ErrorKind::Busy);
+    assert_eq!(kind(second.execute("BEGIN IMMEDIATE")), ErrorKind::Busy);
+    // Nobody sees a change before it is committed.
+    assert_eq!(number(&mut second, "SELECT balance FROM accounts WHERE id = 1"), 100);
+    first.execute("COMMIT").unwrap();
+    assert_eq!(number(&mut second, "SELECT balance FROM accounts WHERE id = 1"), 1);
+    second.execute("DELETE FROM accounts").unwrap();
+}
+
+#[test]
+fn a_failed_statement_leaves_nothing_behind() {
+    let database = bank();
+    let mut connection = database.connect();
+    connection.execute("BEGIN; UPDATE accounts SET balance = 50 WHERE id = 1").unwrap();
+    // Fails at the last row, after nine others were changed.
+    let failing = "UPDATE accounts SET balance = CASE WHEN id = 10 THEN -1 ELSE 0 END";
+    assert_eq!(kind(connection.execute(failing)), ErrorKind::Constraint);
+    assert_eq!(number(&mut connection, "SELECT sum(balance) FROM accounts"), 950);
+    connection.execute("COMMIT").unwrap();
+    assert_eq!(number(&mut connection, "SELECT sum(balance) FROM accounts"), 950);
+}
+
+#[test]
+fn schema_changes_roll_back() {
+    let database = bank();
+    let mut connection = database.connect();
+    connection
+        .execute("BEGIN; ALTER TABLE accounts RENAME TO a; CREATE INDEX i ON a (balance); ROLLBACK")
+        .unwrap();
+    assert_eq!(number(&mut connection, "SELECT count(*) FROM accounts"), 10);
+    assert_eq!(number(&mut connection, "SELECT count(*) FROM quarry_indexes"), 0);
+    connection.execute("BEGIN; SAVEPOINT s; DROP TABLE accounts; ROLLBACK TO s; COMMIT").unwrap();
+    assert_eq!(number(&mut connection, "SELECT count(*) FROM accounts"), 10);
+    database.check().unwrap();
+}
+
+/// Moves money between random accounts. The sum never changes.
+fn transfer(connection: &mut Connection, rng: &mut Rng) -> Result<()> {
+    let (from, to, amount) = (1 + rng.below(10), 1 + rng.below(10), rng.below(20));
+    connection.execute(&format!(
+        "BEGIN IMMEDIATE;
+         UPDATE accounts SET balance = balance - {amount} WHERE id = {from};
+         UPDATE accounts SET balance = balance + {amount} WHERE id = {to};
+         COMMIT"
+    ))?;
+    Ok(())
+}
+
+#[test]
+fn threads_never_see_money_appear_or_vanish() {
+    let database = bank();
+    std::thread::scope(|scope| {
+        for seed in 0..4 {
+            let database = &database;
+            scope.spawn(move || {
+                let (mut connection, mut rng) = (database.connect(), Rng::new(seed));
+                let mut done = 0;
+                while done < 200 {
+                    match transfer(&mut connection, &mut rng) {
+                        Ok(()) => done += 1,
+                        Err(e) => {
+                            assert!(matches!(e.kind(), ErrorKind::Busy | ErrorKind::Constraint));
+                            let _ = connection.execute("ROLLBACK");
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            });
+        }
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut connection = database.connect();
+                for _ in 0..500 {
+                    assert_eq!(number(&mut connection, "SELECT sum(balance) FROM accounts"), 1000);
+                }
+            });
+        }
+    });
+    database.check().unwrap();
+}
+
+/// Each transaction moves money, writes a line to an indexed journal and
+/// deletes an old one. Whatever moment the power fails, the database opens
+/// again with exactly the first `n` transactions, and no reported one is
+/// missing.
+#[test]
+fn transactions_survive_a_loss_of_power() {
+    let options = PagerOptions { cache_pages: 16, sync: true, checkpoint_frames: 60 };
+    for seed in 0..150 {
+        let mut rng = Rng::new(seed);
+        let mut disk = SimDisk::default();
+        let (mut reported, mut attempted) = (0, 0);
+        for _ in 0..4 {
+            disk.cut_power_after(rng.below(250));
+            let _ = (|| -> Result<()> {
+                let (db, wal) = disk.files();
+                let mut connection = Database::open_on(db, wal, options)?.connect();
+                loop {
+                    let n = reported + 1;
+                    let line = "x".repeat(rng.below(600) as usize);
+                    let (from, to) = (1 + rng.below(10), 1 + rng.below(10));
+                    let sql = if n == 1 {
+                        "BEGIN; CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER);
+                         CREATE TABLE journal (n INTEGER PRIMARY KEY, line TEXT, account INTEGER REFERENCES accounts);
+                         CREATE UNIQUE INDEX by_line ON journal (line, n);
+                         CREATE INDEX by_account ON journal (account);
+                         INSERT INTO accounts SELECT n, 100 FROM generate_series(1, 10) AS n;
+                         INSERT INTO journal VALUES (1, '', 1); COMMIT"
+                            .into()
+                    } else {
+                        format!(
+                            "BEGIN; UPDATE accounts SET balance = balance - 1 WHERE id = {from};
+                             UPDATE accounts SET balance = balance + 1 WHERE id = {to};
+                             INSERT INTO journal VALUES ({n}, '{line}', {from});
+                             DELETE FROM journal WHERE n = {n} - 20; COMMIT"
+                        )
+                    };
+                    attempted = n;
+                    connection.execute(&sql)?;
+                    reported = n;
+                }
+            })();
+            disk = disk.crash(rng.next_u64());
+            let (db, wal) = disk.files();
+            let database = Database::open_on(db, wal, options).unwrap();
+            database.check().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let mut connection = database.connect();
+            let found = if number(&mut connection, "SELECT count(*) FROM quarry_tables") == 0 {
+                0
+            } else {
+                assert_eq!(number(&mut connection, "SELECT sum(balance) FROM accounts"), 1000);
+                let newest = number(&mut connection, "SELECT max(n) FROM journal");
+                let lines = number(&mut connection, "SELECT count(*) FROM journal");
+                assert_eq!(lines, newest.min(20), "seed {seed}: a transaction is there in part");
+                newest
+            };
+            assert!((reported..=attempted).contains(&found), "seed {seed}: {found} transactions");
+            reported = found;
+            attempted = found;
+        }
+    }
+}
+
+#[test]
+fn a_file_keeps_everything() {
+    let folder = std::env::temp_dir().join(format!("quarry-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("test.quarry");
+    {
+        let mut connection = Database::open(&path).unwrap().connect();
+        connection
+            .execute(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT UNIQUE, day DATE DEFAULT '2024-02-29');
+                 CREATE VIEW v AS SELECT upper(name) AS n FROM t;
+                 INSERT INTO t (name) VALUES ('a'), ('b'); ANALYZE",
+            )
+            .unwrap();
+        // The file is locked while it is open.
+        assert_eq!(kind(Database::open(&path).map(drop)), ErrorKind::Busy);
+    }
+    let mut connection = Database::open(&path).unwrap().connect();
+    assert_eq!(connection.query("SELECT n FROM v").unwrap()[1][0], Value::text("B"));
+    assert_eq!(
+        kind(connection.execute("INSERT INTO t (name) VALUES ('a')")),
+        ErrorKind::Constraint
+    );
+    connection.execute("CHECKPOINT").unwrap();
+    drop(connection);
+    std::fs::write(&path, b"not a database at all").unwrap();
+    assert_eq!(kind(Database::open(&path).map(drop)), ErrorKind::Corrupt);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
