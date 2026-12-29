@@ -349,6 +349,32 @@ impl Relation<'_> {
     }
 }
 
+/// The plans found so far for one set of tables.
+#[derive(Default)]
+struct Found {
+    plans: Vec<Plan>,
+    /// Keep the beaten ones as well, to show them.
+    keep_all: bool,
+}
+
+impl Found {
+    /// Adds a plan, unless one is known that beats it in all respects. Most are
+    /// beaten, so a plan is only built after this test.
+    fn offer(
+        &mut self,
+        rows: f64,
+        (startup, cost): (f64, f64),
+        order: &Order,
+        build: impl FnOnce() -> (Op, Vec<ColId>),
+    ) {
+        let beats = |k: &Plan| k.cost <= cost && k.startup <= startup && k.order.covers(order);
+        if self.keep_all || !self.plans.iter().any(beats) {
+            let (op, columns) = build();
+            self.plans.push(make(op, columns, rows, startup, cost, order.clone()));
+        }
+    }
+}
+
 /// A way to read a relation, with the numbers that its cost follows from.
 struct Path {
     access: Access,
@@ -1041,7 +1067,9 @@ impl<'a> Planner<'a> {
             let mut set = graph.sets[0].clone();
             for i in 1..count {
                 let next = graph.sets[i].clone();
-                set = self.join_sets(&graph, &set, &next, &names);
+                let mut found = self.found();
+                self.join_sets(&graph, &set, &next, &names, &mut found);
+                set = graph.joined(set.tables | next.tables, found);
             }
             set
         } else if count <= MAX_ORDERED {
@@ -1070,7 +1098,7 @@ impl<'a> Planner<'a> {
         sets.sort_by_key(|s| s.count_ones());
         let groups = graph.groups();
         for tables in sets {
-            let mut found: Option<JoinSet> = None;
+            let mut found = self.found();
             // Nothing links whole groups, so only a cross join brings them
             // together.
             let whole = groups.iter().all(|g| g & tables == 0 || g & !tables == 0);
@@ -1084,21 +1112,16 @@ impl<'a> Planner<'a> {
                         && (!need_link || graph.is_linked(left, right))
                         && let (Some(l), Some(r)) = (best.get(&left), best.get(&right))
                     {
-                        let joined = self.join_sets(graph, l, r, names);
-                        match &mut found {
-                            Some(set) => set.plans.extend(joined.plans),
-                            None => found = Some(joined),
-                        }
+                        self.join_sets(graph, l, r, names, &mut found);
                     }
                     left = (left - 1) & tables;
                 }
-                if found.is_some() || !whole && !graph.is_isolated(tables) {
+                if !found.plans.is_empty() || !whole && !graph.is_isolated(tables) {
                     break;
                 }
             }
-            if let Some(mut set) = found {
-                set.plans = prune(set.plans);
-                best.insert(tables, set);
+            if !found.plans.is_empty() {
+                best.insert(tables, graph.joined(tables, found));
             }
         }
         best
@@ -1120,35 +1143,39 @@ impl<'a> Planner<'a> {
             }
             let right = sets.remove(best.3);
             let left = sets.remove(best.2);
-            let mut joined = self.join_sets(graph, &left, &right, names);
-            joined.plans.extend(self.join_sets(graph, &right, &left, names).plans);
-            joined.plans = prune(joined.plans);
-            sets.push(joined);
+            let mut found = self.found();
+            self.join_sets(graph, &left, &right, names, &mut found);
+            self.join_sets(graph, &right, &left, names, &mut found);
+            sets.push(graph.joined(left.tables | right.tables, found));
         }
         sets.remove(0)
     }
 
-    fn join_sets<'g>(
+    fn found(&self) -> Found {
+        Found { plans: Vec::new(), keep_all: self.options.record }
+    }
+
+    fn join_sets(
         &mut self,
-        graph: &JoinGraph<'g>,
-        left: &JoinSet<'g>,
-        right: &JoinSet<'g>,
+        graph: &JoinGraph,
+        left: &JoinSet,
+        right: &JoinSet,
         names: &[String],
-    ) -> JoinSet<'g> {
+        found: &mut Found,
+    ) {
         let tables = left.tables | right.tables;
-        let rows = graph.rows(tables);
         let on = graph.between(left.tables, right.tables);
-        let plans = self.joins(JoinType::Inner, left, right, &on, rows);
+        let before = found.plans.len();
+        self.joins(JoinType::Inner, left, right, &on, graph.rows(tables), found);
         if !self.options.record {
-            return JoinSet { tables, rows, plans, leaf: None };
+            return;
         }
         let named: Vec<_> =
             (0..names.len()).filter(|i| tables >> i & 1 == 1).map(|i| names[i].as_str()).collect();
         let subject = format!("Join {}", named.join(", "));
-        for plan in &plans {
+        for plan in &found.plans[before..] {
             self.consider(&subject, plan);
         }
-        JoinSet { tables, rows, plans, leaf: None }
     }
 
     fn other_join(
@@ -1195,15 +1222,16 @@ impl<'a> Planner<'a> {
             JoinType::Semi => l.rows * matching,
             JoinType::Anti => (l.rows * (1.0 - matching)).max(l.rows * 0.05),
         };
-        let mut plans = self.joins(kind, &l, &r, on, rows.max(1.0));
+        let mut found = self.found();
+        self.joins(kind, &l, &r, on, rows.max(1.0), &mut found);
         if kind == JoinType::Semi && Relation::of(left).is_some() && !on.is_empty() {
-            plans.extend(self.semi_through_index(&l, &r, on, rows.max(1.0)));
+            self.semi_through_index(&l, &r, on, rows.max(1.0), &mut found);
         }
         let subject = format!("{} join", kind.name());
-        for plan in &plans {
+        for plan in &found.plans {
             self.consider(&subject, plan);
         }
-        Ok(prune(plans))
+        Ok(prune(found.plans))
     }
 
     /// If the right side is small, look its distinct values up in the left
@@ -1214,7 +1242,8 @@ impl<'a> Planner<'a> {
         right: &JoinSet,
         on: &[Scalar],
         rows: f64,
-    ) -> Vec<Plan> {
+        found: &mut Found,
+    ) {
         let own = left.plans[0].columns.clone();
         let other = right.plans[0].columns.clone();
         let mut groups: Vec<(ColId, Scalar)> = Vec::new();
@@ -1225,15 +1254,13 @@ impl<'a> Planner<'a> {
                         groups.push((id, Scalar::Column(id)));
                     }
                 }
-                _ => return Vec::new(),
+                _ => return,
             }
         }
         let distinct = self.hash_aggregate(&cheapest(&right.plans), &groups, &[]);
         let distinct =
             JoinSet { tables: 0, rows: distinct.rows, plans: vec![distinct], leaf: None };
-        let mut plans = Vec::new();
-        self.index_joins(JoinType::Inner, &distinct, left, on, rows, &mut plans);
-        plans
+        self.index_joins(JoinType::Inner, &distinct, left, on, rows, found);
     }
 
     fn equality(
@@ -1259,14 +1286,15 @@ impl<'a> Planner<'a> {
     }
 
     /// Every way to join two sets of rows, with the left one leading.
-    fn joins(
+    fn joins<'l>(
         &mut self,
         kind: JoinType,
-        left: &JoinSet,
+        left: &'l JoinSet,
         right: &JoinSet,
         on: &[Scalar],
         rows: f64,
-    ) -> Vec<Plan> {
+        found: &mut Found,
+    ) {
         let (left_ids, right_ids) = (&left.plans[0].columns, &right.plans[0].columns);
         let (mut keys, mut rest) = (Vec::new(), Vec::new());
         for condition in on {
@@ -1275,7 +1303,6 @@ impl<'a> Planner<'a> {
                 None => rest.push(condition.clone()),
             }
         }
-        let mut plans = Vec::new();
         let best_right = cheapest(&right.plans);
         let layout = |l: &Plan, r: &Plan| {
             let right = if kind.keeps_right() { &r.columns[..] } else { &[] };
@@ -1283,9 +1310,8 @@ impl<'a> Planner<'a> {
         };
         // Rows of the left side stay in their order, unless unmatched rows of
         // the right side come after them.
-        let order = |l: &Plan| {
-            if kind == JoinType::Full { Order::default() } else { l.order.clone() }
-        };
+        let unsorted = Order::default();
+        let order = |l: &'l Plan| if kind == JoinType::Full { &unsorted } else { &l.order };
         let (rest_each, rest_once) = self.expr_cost(&rest);
         let (all_each, all_once) = self.expr_cost(on);
         for l in &left.plans {
@@ -1294,28 +1320,27 @@ impl<'a> Planner<'a> {
                 let built = r.cost + r.rows * (HASH_BUILD + OPERATOR * keys.len() as f64);
                 let probe = l.rows * (HASH_PROBE + OPERATOR * keys.len() as f64);
                 let cost = built + l.cost + probe + rows * (ROW + rest_each) + rest_once;
-                let (keys, on) = (keys.clone(), rest.clone());
-                let op = Op::HashJoin { kind, left: l.clone(), right: r.clone(), keys, on };
-                let columns = layout(l, r);
-                plans.push(make(op, columns, rows, built + l.startup, cost, order(l)));
+                found.offer(rows, (built + l.startup, cost), order(l), || {
+                    let (keys, on) = (keys.clone(), rest.clone());
+                    let op = Op::HashJoin { kind, left: l.clone(), right: r.clone(), keys, on };
+                    (op, layout(l, r))
+                });
             }
             if keys.is_empty() || !self.options.hash_joins {
                 let pairs = l.rows * r.rows;
                 let cost = l.cost + r.cost + pairs * all_each + rows * ROW + all_once;
-                let op =
-                    Op::NestedLoop { kind, left: l.clone(), right: r.clone(), on: on.to_vec() };
-                let columns = layout(l, r);
-                let startup = l.startup + r.cost;
-                plans.push(make(op, columns, rows, startup, cost, order(l)));
+                found.offer(rows, (l.startup + r.cost, cost), order(l), || {
+                    let (left, right) = (l.clone(), r.clone());
+                    (Op::NestedLoop { kind, left, right, on: on.to_vec() }, layout(l, r))
+                });
             }
         }
         if kind == JoinType::Inner && !keys.is_empty() && self.options.merge_joins {
-            self.merge_joins(left, right, &keys, &rest, rows, &mut plans);
+            self.merge_joins(left, right, &keys, &rest, rows, found);
         }
         if kind != JoinType::Full {
-            self.index_joins(kind, left, right, on, rows, &mut plans);
+            self.index_joins(kind, left, right, on, rows, found);
         }
-        plans
     }
 
     /// Only for inputs that are sorted already. If they are not, sorting them
@@ -1327,7 +1352,7 @@ impl<'a> Planner<'a> {
         keys: &[(Scalar, Scalar)],
         rest: &[Scalar],
         rows: f64,
-        plans: &mut Vec<Plan>,
+        found: &mut Found,
     ) {
         let wanted =
             |expr: &Scalar| [SortKey { expr: expr.clone(), descending: false, nulls_first: true }];
@@ -1343,15 +1368,11 @@ impl<'a> Planner<'a> {
                     let (each, once) = self.expr_cost(&on);
                     let walk = (l.rows + r.rows) * 2.0 * OPERATOR;
                     let cost = l.cost + r.cost + walk + rows * (ROW + each) + once;
-                    let columns = [&l.columns[..], &r.columns].concat();
-                    let op = Op::MergeJoin {
-                        left: l.clone(),
-                        right: r.clone(),
-                        keys: vec![key.clone()],
-                        on,
-                    };
-                    let startup = l.startup + r.startup;
-                    plans.push(make(op, columns, rows, startup, cost, l.order.clone()));
+                    found.offer(rows, (l.startup + r.startup, cost), &l.order, || {
+                        let (left, right) = (l.clone(), r.clone());
+                        let op = Op::MergeJoin { left, right, keys: vec![key.clone()], on };
+                        (op, [&l.columns[..], &r.columns].concat())
+                    });
                 }
             }
         }
@@ -1364,7 +1385,7 @@ impl<'a> Planner<'a> {
         right: &JoinSet,
         on: &[Scalar],
         rows: f64,
-        plans: &mut Vec<Plan>,
+        found: &mut Found,
     ) {
         let Some(relation) = right.leaf.and_then(Relation::of) else { return };
         if !self.options.index_joins || !self.options.index_scans {
@@ -1384,11 +1405,14 @@ impl<'a> Planner<'a> {
             for l in &left.plans {
                 let times = l.rows.max(1.0);
                 let cost = l.cost + times * self.path_cost(&path, times) + rows * ROW;
-                let right_ids = if kind.keeps_right() { relation.ids() } else { Vec::new() };
-                let columns = [&l.columns[..], &right_ids].concat();
-                let op = Op::IndexJoin { kind, left: l.clone(), right: path.access.clone() };
-                let startup = l.startup + RANDOM_PAGE;
-                plans.push(make(op, columns, rows, startup.min(cost), cost, l.order.clone()));
+                let startup = (l.startup + RANDOM_PAGE).min(cost);
+                found.offer(rows, (startup, cost), &l.order, || {
+                    let mut columns = l.columns.clone();
+                    if kind.keeps_right() {
+                        columns.extend(relation.ids());
+                    }
+                    (Op::IndexJoin { kind, left: l.clone(), right: path.access.clone() }, columns)
+                });
             }
         }
     }
@@ -1534,7 +1558,11 @@ struct JoinSet<'g> {
     leaf: Option<&'g Logical>,
 }
 
-impl JoinGraph<'_> {
+impl<'g> JoinGraph<'g> {
+    fn joined(&self, tables: u32, found: Found) -> JoinSet<'g> {
+        JoinSet { tables, rows: self.rows(tables), plans: prune(found.plans), leaf: None }
+    }
+
     /// Rows after joining a set. It depends only on the set, never on the order
     /// of the joins, or the search would compare apples with pears.
     fn rows(&self, tables: u32) -> f64 {
