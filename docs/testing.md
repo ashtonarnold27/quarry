@@ -1,0 +1,40 @@
+# Testing
+
+A database that is wrong once in a million is useless, so most of the tests look for mistakes that nobody thought of.
+
+## Random queries against SQLite
+
+[`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows and set operations. Each query runs in SQLite once and in Quarry under twelve planner settings: with everything on, with one ability switched off at a time, and with most of them off. All answers must be equal.
+
+The settings matter more than they seem to. A wrong rewrite rule usually shows up as two of Quarry's own plans that disagree, which says at once where to look.
+
+Random inserts, updates and deletes are compared in the same way, including which ones must fail and what is left after they did. Then `Database::check` walks every tree and compares each index with its table.
+
+```sh
+cargo test -p compare                                         # 400 seeds
+QUARRY_SEED=9000 QUARRY_CASES=5000 cargo test -p compare      # look further
+cargo run -p compare --example differ -- 34 "SELECT …"        # look at one
+```
+
+Every CI run also tries 1,000 seeds that no run tried before.
+
+Mistakes that this found, all of them in queries that looked too odd to write a test for:
+
+- A subquery that appeared twice in one expression shared its state, so the second use read the parameters of the first.
+- A condition over three tables was applied twice in some join orders. The answer was right, but the estimate was not.
+- An outer column that a subquery selected kept its identity, so later rules confused the two.
+
+## Power cuts
+
+The engine writes through a small [`Storage`](../crates/quarry/src/storage/file.rs) trait. One implementation, `SimDisk`, plays a disk that loses power. Each write that was not synced may then be there, be missing, or be there in part.
+
+The test runs random transactions, cuts the power at a random write, recovers, and checks three things: every reported commit is there, no transaction is there in part, and every tree is sound. It does this in 150 histories with four cuts each. Taking either of the two syncs out of the engine makes the test fail, which shows that it tests something.
+
+The crash lab in the playground is the same disk with a user interface.
+
+## The rest
+
+- Property tests hold a B+tree against `BTreeMap` through random changes.
+- Scripts in [`crates/quarry/tests/sql`](../crates/quarry/tests/sql) hold statements with their expected output. `QUARRY_BLESS=1 cargo test -p quarry --test sql` rewrites them.
+- A greedy query of each kind must end with an error when memory is limited.
+- Playwright drives the playground in Chromium: every example, the replay, the four transaction stories, power cuts, stopping an endless query, saving and opening a file, and a phone's width.

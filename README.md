@@ -1,3 +1,86 @@
 # Quarry
 
-A SQL database engine written from scratch in Rust, with a browser playground that shows how every query is parsed, planned and run.
+A SQL database engine written from scratch in Rust, and a browser playground that shows how it plans and runs each query.
+
+![A query with three joins, its result, and the plan that ran](docs/images/query.png)
+
+Quarry has its own SQL parser, cost-based planner, executor, B+trees, page cache, write-ahead log and crash recovery. The engine has **no dependencies** and **no `unsafe` code**. The same code runs as a native library, in a command line shell, and in a web page as 446 KB of compressed WebAssembly. There is no server.
+
+## What you can see in the playground
+
+| | |
+| --- | --- |
+| ![The plans that were weighed, with their costs](docs/images/choices.png) | **Query.** Follow a query from text to rewritten plan to chosen plan to rows. See every plan that the planner weighed and what it expected each to cost. Take an ability such as hash joins away and watch it find another way. Replay the run one row at a time. |
+| ![A tree, the page that holds a row, and its bytes](docs/images/storage.png) | **Storage.** Every page of the file, the tree each belongs to, the path to any row, and the bytes that hold it. |
+| ![Two sessions side by side](docs/images/transactions.png) | **Transactions.** Two sessions on one database, with four stories that show what each of them sees, or your own statements. |
+| ![A database after a power cut](docs/images/crash.png) | **Crash lab.** Cut the power in the middle of a money transfer and watch recovery sort out the log. Switch off the wait for the disk to see what that would cost. |
+
+## What makes it interesting
+
+- **It is held against SQLite.** A generator writes random tables, queries and changes. Each query runs under twelve planner settings, and all answers must match those of SQLite. [How it is tested](docs/testing.md)
+- **It survives power cuts.** A simulated disk loses, keeps or tears unconfirmed writes. The tests cut the power 600 times at random moments and check that every reported commit is there and that nothing is half done.
+- **Readers never wait.** Pages have versions, so a transaction reads the database as of one commit while another one writes. Every history is serializable. [Why](docs/decisions/0002-page-versions.md)
+- **It rewrites subqueries.** A correlated subquery that would run once per row becomes one join. On the sample database that takes 2 ms instead of the 1.5 s that SQLite needs without a suitable index. [How](docs/decisions/0005-subqueries.md)
+
+It is also slower than SQLite at most other things, typically two to six times. [Measurements, and why](docs/performance.md)
+
+## Run it
+
+You need [Rust](https://rustup.rs). The right version installs itself.
+
+```sh
+cargo run --release -p quarry-cli                 # a shell on a database in memory
+cargo run --release -p quarry-cli -- my.quarry    # the same on a file
+```
+
+For the playground you also need Node 22 or later:
+
+```sh
+cargo install wasm-bindgen-cli --version 0.2.131 --locked
+cd web
+npm ci
+npm run wasm    # compiles the engine
+npm run dev
+```
+
+As a library:
+
+```rust
+use quarry::{Database, Value};
+
+let database = Database::in_memory();
+let mut connection = database.connect();
+connection.execute(
+    "CREATE TABLE pets (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+     INSERT INTO pets (name) VALUES ('Ink'), ('Moss');",
+)?;
+let rows = connection.query("SELECT name FROM pets ORDER BY id")?;
+assert_eq!(rows[1][0], Value::from("Moss"));
+```
+
+## Find your way around
+
+| Folder | What it holds |
+| --- | --- |
+| [`crates/quarry`](crates/quarry/src) | The engine |
+| [`crates/cli`](crates/cli/src) | The shell |
+| [`crates/wasm`](crates/wasm/src) | The engine for the browser, and the crash lab |
+| [`crates/compare`](crates/compare) | Random tests and measurements against SQLite |
+| [`crates/samples`](crates/samples/src) | The sample database: a year of night trains |
+| [`web`](web/src) | The playground, in React and TypeScript |
+
+- [Architecture](docs/architecture.md): the way of a query through the engine
+- [Decisions](docs/decisions): what was chosen, what was not, and why
+- [The SQL it speaks](docs/sql.md), and what is missing
+- [Testing](docs/testing.md) and [performance](docs/performance.md)
+
+## Check it
+
+```sh
+cargo test --workspace
+cd web && npm test && npm run e2e
+```
+
+## License
+
+[MIT](LICENSE)

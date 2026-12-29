@@ -1,0 +1,18 @@
+# 1. One write-ahead log
+
+**Problem.** A transaction changes several pages, and the power can fail between any two writes. Disks also finish writes out of order and can leave a page half written.
+
+**Options.**
+
+- *Rollback journal*: save the old pages first, then overwrite the file. A commit needs several syncs, and readers must stay away from the file meanwhile.
+- *Shadow pages*: write new pages elsewhere and swap the root. One tidy idea, but every change copies the whole path to the root and scatters the file.
+- *Logical log with redo and undo (ARIES)*: small log records and pages that can be written early. This is what large servers use. It is also by far the hardest to get right.
+- *Log of whole new pages*: append the new pages and sync once.
+
+**Decision.** Log whole pages. A commit is one append and one sync. The old file stays untouched until a checkpoint, so recovery only has to find where the log ends and never undoes anything.
+
+Finding the end is the delicate part. Each frame's checksum continues from the frame before it. A torn or missing frame breaks the chain, and all after it is ignored, even if later frames reached the disk whole. A salt in the chain changes whenever the log restarts, so old frames that are still in the file never join in.
+
+**A failed sync is final.** If a sync reports an error, some systems may have dropped the pages that failed, so a second sync can report success for data that is gone. Quarry then refuses all further work until the database is opened again and recovery has looked at what is really there.
+
+**Cost.** Changing one byte logs 4 KB. A transaction must fit in memory. A checkpoint has to wait while somebody reads an old version, so one forgotten transaction can make the log grow.
