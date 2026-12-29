@@ -178,7 +178,8 @@ impl Generator {
     }
 
     /// Tables that only triggers write to, and those triggers. What they do
-    /// does not depend on the order in which rows change.
+    /// does not depend on the order in which rows change or triggers run,
+    /// which SQLite leaves open. So no sum starts as NULL.
     pub fn triggers(&mut self) -> Vec<String> {
         let mut statements = vec![
             "CREATE TABLE seen (what TEXT, a INTEGER, b TEXT)".into(),
@@ -213,7 +214,7 @@ impl Generator {
                         )
                     }
                     _ => format!(
-                        "INSERT INTO totals VALUES (abs(coalesce({number}, 0)) % 4, 1, {number}) ON CONFLICT (id) DO UPDATE SET times = totals.times + 1, sum = coalesce(totals.sum, 0) + coalesce(excluded.sum, 0); "
+                        "INSERT INTO totals VALUES (abs(coalesce({number}, 0)) % 4, 1, coalesce({number}, 0)) ON CONFLICT (id) DO UPDATE SET times = totals.times + 1, sum = totals.sum + excluded.sum; "
                     ),
                 };
             }
