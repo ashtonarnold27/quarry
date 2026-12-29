@@ -372,3 +372,79 @@ fn a_dropped_column_leaves_every_row() {
     assert_eq!(number(&mut connection, "SELECT sum(a * 3 - id + c) FROM t"), 2500 * 7);
     assert_eq!(number(&mut connection, "SELECT a FROM t WHERE b = 'b77'"), 77);
 }
+
+/// Loads rows, deletes most, and vacuums, while the power may fail at any
+/// moment. The rows stay, and in the end the file is small.
+#[test]
+fn a_vacuum_survives_a_loss_of_power() {
+    let options = PagerOptions { cache_pages: 16, sync: true, checkpoint_frames: 0 };
+    let load = "CREATE TABLE a (id INTEGER PRIMARY KEY, long TEXT);
+                CREATE TABLE b (id INTEGER PRIMARY KEY, a INTEGER, text TEXT);
+                CREATE INDEX by_a ON b (a, text);
+                INSERT INTO a SELECT n, repeat('x', n * 97 % 9000) FROM generate_series(1, 150) AS n;
+                INSERT INTO b SELECT n, n % 7, 'text ' || n FROM generate_series(1, 1500) AS n;
+                CREATE TABLE late (x TEXT); INSERT INTO late VALUES ('here');
+                CHECKPOINT;
+                DELETE FROM a WHERE id % 5 <> 0; DELETE FROM b WHERE id % 9 <> 0";
+    let sums = "SELECT sum(id) FROM a UNION ALL SELECT sum(length(long)) FROM a
+                UNION ALL SELECT sum(id * a) FROM b UNION ALL SELECT count(*) FROM b WHERE a = 3
+                UNION ALL SELECT length(x) FROM late";
+    let mut wanted = None;
+    let mut cuts = 0;
+    for power in (0..).step_by(3) {
+        let mut disk = SimDisk::default();
+        let (db, wal) = disk.files();
+        let mut connection = Database::open_on(db, wal, options).unwrap().connect();
+        connection.execute(load).unwrap();
+        let rows = connection.query(sums).unwrap();
+        assert_eq!(*wanted.get_or_insert(rows.clone()), rows);
+        disk.cut_power_after(power);
+        let done = connection.execute("VACUUM").is_ok();
+        cuts += u32::from(!done);
+        drop(connection);
+        if !done {
+            disk = disk.crash(power);
+        }
+        let (db, wal) = disk.files();
+        let database = Database::open_on(db, wal, options).unwrap();
+        database.check().unwrap_or_else(|e| panic!("power {power}: {e}"));
+        let mut connection = database.connect();
+        assert_eq!(connection.query(sums).unwrap(), rows, "power {power}");
+        connection.execute("VACUUM").unwrap();
+        database.check().unwrap();
+        let meta = database.snapshot().unwrap().0.meta;
+        assert_eq!(meta.free_count, 0);
+        assert!(meta.page_count < 80, "{} pages", meta.page_count);
+        assert_eq!(disk.files().0.len().unwrap(), u64::from(meta.page_count) * 4096);
+        assert_eq!(connection.query(sums).unwrap(), rows, "power {power}");
+        if done {
+            break;
+        }
+    }
+    assert!(cuts > 10, "{cuts}");
+}
+
+#[test]
+fn a_vacuum_is_a_part_of_its_transaction() {
+    let database = bank();
+    let (mut connection, mut reader) = (database.connect(), database.connect());
+    connection
+        .execute("CREATE TABLE t (x TEXT); INSERT INTO t SELECT repeat('y', 500) FROM generate_series(1, 500) AS n")
+        .unwrap();
+    connection.execute("CREATE INDEX last ON accounts (balance)").unwrap();
+    reader.execute("BEGIN").unwrap();
+    assert_eq!(number(&mut reader, "SELECT count(*) FROM t"), 500);
+    connection.execute("BEGIN; DROP TABLE t; VACUUM; ROLLBACK").unwrap();
+    assert_eq!(number(&mut connection, "SELECT count(*) FROM t"), 500);
+    connection
+        .execute("BEGIN; DROP TABLE t; VACUUM; INSERT INTO accounts VALUES (11, 5); COMMIT; VACUUM")
+        .unwrap();
+    assert_eq!(
+        number(&mut connection, "SELECT sum(balance) FROM accounts WHERE balance > 0"),
+        1005
+    );
+    assert_eq!(number(&mut reader, "SELECT count(*) FROM t"), 500);
+    reader.execute("COMMIT; CHECKPOINT").unwrap();
+    assert_eq!(number(&mut reader, "SELECT count(*) FROM accounts"), 11);
+    database.check().unwrap();
+}

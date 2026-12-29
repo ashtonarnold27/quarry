@@ -492,6 +492,7 @@ impl Display for Statement {
             Self::Savepoint(name) => write!(f, "SAVEPOINT {name}"),
             Self::Release(name) => write!(f, "RELEASE {name}"),
             Self::Checkpoint => f.write_str("CHECKPOINT"),
+            Self::Vacuum => f.write_str("VACUUM"),
         }
     }
 }

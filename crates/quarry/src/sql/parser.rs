@@ -337,6 +337,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Statement::Checkpoint)
             }
+            "vacuum" => {
+                self.advance();
+                Ok(Statement::Vacuum)
+            }
             other => {
                 let error = self.unexpected("a statement");
                 Err(match nearest(other, &STATEMENTS) {
@@ -1235,7 +1239,8 @@ fn number(token: &Token, sign: &str) -> Result<Value> {
     value.ok_or_else(|| err!(Syntax, "{text} is too big").at(token.span))
 }
 
-const STATEMENTS: [&str; 17] = [
+const STATEMENTS: [&str; 18] = [
+    "vacuum",
     "select",
     "insert",
     "update",
@@ -1318,6 +1323,7 @@ mod tests {
             "create unique index if not exists i on t (a, b)",
             "create view v (a) as select 1",
             "drop table if exists t",
+            "vacuum",
             "select * from t cross join lateral (select * from u where u.a = t.a) as x (b, c)",
             "select a, grouping(a) from t group by rollup (a, (b, c)), cube (d), grouping sets ((a), (), (a + 1) * 2), e",
             "select count(*) from t group by ()",

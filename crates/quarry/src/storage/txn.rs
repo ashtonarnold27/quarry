@@ -25,7 +25,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    fn read(page: &Page) -> Result<Self> {
+    pub fn read(page: &Page) -> Result<Self> {
         let body = page.body();
         if page.kind()? != PageKind::Meta || &body[..8] != MAGIC {
             fail!(Corrupt, "this is not a Quarry database");
@@ -201,6 +201,14 @@ impl Txn {
         Ok(())
     }
 
+    /// Gives up all pages from this one on, and the list of free ones. Nothing
+    /// may refer to any of them.
+    pub fn shrink(&mut self, page_count: u32) {
+        self.meta.page_count = page_count;
+        self.meta.free_list = 0;
+        self.meta.free_count = 0;
+    }
+
     /// Marks a moment to go back to. Savepoints nest.
     pub fn savepoint(&mut self) -> Result<()> {
         let meta = self.meta;
@@ -241,6 +249,7 @@ impl Txn {
         }
         let mut pages: Vec<_> = std::mem::take(&mut changes.pages).into_iter().collect();
         changes.savepoints.clear();
+        pages.retain(|(id, _)| *id < self.meta.page_count);
         pages.push((0, Arc::new(self.meta.write())));
         pages.sort_unstable_by_key(|(id, _)| *id);
         for (id, page) in &mut pages {

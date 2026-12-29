@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::error::{Result, fail};
 use crate::storage::file::Storage;
 use crate::storage::page::{PAGE_SIZE, Page, PageId};
+use crate::storage::txn::Meta;
 use crate::storage::wal::{Recovery, Wal};
 use crate::util::FastMap;
 
@@ -249,12 +250,24 @@ impl Inner {
         if !self.options.sync {
             self.wal.sync()?;
         }
+        // Every commit writes page 0. It says how long the database is now, and
+        // pages after that may be left over from before a VACUUM.
+        let mut count = u32::MAX;
         for (id, version) in pages {
             let page = match self.cache.get((*id, version.commit)) {
                 Some(page) => page,
                 None => Arc::new(self.wal.read(*version)?),
             };
+            if *id == 0 {
+                count = Meta::read(&page)?.page_count;
+            } else if *id >= count {
+                break;
+            }
             self.database.write_at(u64::from(*id) * PAGE_SIZE as u64, page.bytes())?;
+        }
+        let length = u64::from(count) * PAGE_SIZE as u64;
+        if self.database.len()? > length {
+            self.database.truncate(length)?;
         }
         self.database.sync()?;
         self.wal.restart(self.commit)

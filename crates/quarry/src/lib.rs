@@ -27,6 +27,7 @@ mod schema;
 pub mod sql;
 pub mod storage;
 pub mod util;
+mod vacuum;
 pub mod value;
 
 pub use db::{Connection, Database, Field, Outcome, Prepared};

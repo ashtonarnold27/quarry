@@ -682,6 +682,9 @@ impl Generator {
 
     /// A statement that changes one table.
     pub fn change(&mut self) -> String {
+        if self.chance(4) {
+            return "VACUUM".into();
+        }
         let table = self.pick(&TABLES);
         let scope: Scope = COLUMNS.iter().map(|(name, ty)| ((*name).into(), *ty)).collect();
         match self.below(7) {

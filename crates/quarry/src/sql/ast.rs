@@ -383,6 +383,8 @@ pub enum Statement {
     Release(Ident),
     /// Moves the write-ahead log into the database file.
     Checkpoint,
+    /// Makes the file as small as its content.
+    Vacuum,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

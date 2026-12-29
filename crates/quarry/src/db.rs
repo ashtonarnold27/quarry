@@ -20,10 +20,12 @@ use crate::sql::ast::*;
 use crate::sql::parse;
 use crate::storage::btree::BTree;
 use crate::storage::file::{DiskFile, MemoryFile, Storage};
+use crate::storage::page::PAGE_SIZE;
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::txn::Txn;
 use crate::storage::wal::Recovery;
 use crate::util::{FastSet, Rng};
+use crate::vacuum::vacuum;
 use crate::value::{Row, Type, Value};
 
 type Newest = Option<(u32, Arc<Catalog>)>;
@@ -305,7 +307,14 @@ impl Connection {
         if let Some(message) = self.control(statement)? {
             return Ok((Outcome::Done(message), None));
         }
-        self.in_session(params, watch, |runner, session| runner.run(session, statement))
+        let result =
+            self.in_session(params, watch, |runner, session| runner.run(session, statement))?;
+        if *statement == Statement::Vacuum && self.session.is_none() {
+            // Only now can the file become shorter. If a reader is in the way,
+            // a later checkpoint does it.
+            self.database.pager.checkpoint()?;
+        }
+        Ok(result)
     }
 
     /// Reads a statement to run it many times, with other values for `$1`,
@@ -530,6 +539,17 @@ impl Runner<'_> {
             Statement::CreateTableAs { name, if_not_exists, query } => {
                 session.atomically(|s| self.create_as(s, name, *if_not_exists, query))
             }
+            Statement::Vacuum => session.atomically(|s| {
+                let (catalog, fewer) = vacuum(&mut s.txn, &s.catalog)?;
+                s.catalog = Arc::new(catalog);
+                let kb = u64::from(fewer) * PAGE_SIZE as u64 / 1024;
+                let done = match fewer {
+                    0 => "There were no free pages".into(),
+                    1 => format!("Gave back 1 page, {kb} KB"),
+                    _ => format!("Gave back {fewer} pages, {kb} KB"),
+                };
+                Ok((Outcome::Done(done), None))
+            }),
             _ => session.atomically(|s| {
                 let (catalog, done) = schema::change(&mut s.txn, &s.catalog, statement)?;
                 s.catalog = Arc::new(catalog);

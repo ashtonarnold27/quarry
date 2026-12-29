@@ -20,6 +20,7 @@ use crate::codec::{put_varint, read_varint, varint_len};
 use crate::error::{Result, fail};
 use crate::storage::page::{Page, PageId, PageKind, USABLE};
 use crate::storage::txn::Txn;
+use crate::util::FastMap;
 
 /// Four cells must fit in a page, or splitting could fail.
 const MAX_CELL: usize = USABLE / 4 - 2;
@@ -356,6 +357,45 @@ impl BTree {
             }
         }
         Ok(pages)
+    }
+
+    /// Moves some of the pages to free ones, and corrects whatever points at
+    /// them.
+    pub fn relocate(&self, txn: &mut Txn, moves: &FastMap<PageId, PageId>) -> Result<()> {
+        for (id, _) in self.pages(txn)? {
+            let old = txn.read(id)?;
+            let mut page = (*old).clone();
+            let mut changed = moves.contains_key(&id);
+            let mut place = |page: PageId| match moves.get(&page) {
+                Some(new) => {
+                    changed = true;
+                    *new
+                }
+                None => page,
+            };
+            match old.kind()? {
+                PageKind::Internal => {
+                    for i in 0..=old.cell_count() {
+                        set_child(&mut page, i, place(child_at(&old, i)));
+                    }
+                }
+                PageKind::Leaf => {
+                    for i in 0..old.cell_count() {
+                        let cell = leaf_cell(&old, i);
+                        if let Some(first) = cell.overflow() {
+                            // The page id is the end of the cell.
+                            let at = cell.length - 4..cell.length;
+                            page.cell_mut(i)[at].copy_from_slice(&place(first).to_le_bytes());
+                        }
+                    }
+                }
+                _ => page.set_link(place(old.link())),
+            }
+            if changed {
+                *txn.write(moves.get(&id).copied().unwrap_or(id))? = page;
+            }
+        }
+        Ok(())
     }
 
     /// Guesses the size from a few paths, or counts exactly if the tree is
