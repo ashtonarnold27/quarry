@@ -5,8 +5,9 @@
 
 use super::stats::ColumnStats;
 use super::{ColId, Columns, Scalar};
-use crate::exec::eval::like_prefix;
+use crate::exec::eval::{like, like_prefix};
 use crate::exec::func::Function;
+use crate::regex;
 use crate::sql::ast::BinaryOp;
 use crate::value::Value;
 
@@ -217,6 +218,20 @@ impl Estimator<'_> {
                 }
                 _ => MATCH_GUESS,
             },
+            Scalar::Call(Function::RegexpLike, args) => match &args[..] {
+                [Scalar::Column(id), Scalar::Const(Value::Text(pattern)), options @ ..] => {
+                    let options = match options {
+                        [Scalar::Const(Value::Text(options))] => &**options,
+                        _ => "",
+                    };
+                    let rare = !regex::prefix(pattern).is_empty();
+                    self.texts(*id, rare, |text| {
+                        regex::with(pattern, options, |regex| Ok(regex.is_match(text)))
+                            .unwrap_or(false)
+                    })
+                }
+                _ => MATCH_GUESS,
+            },
             Scalar::InList { expr, list } => match &**expr {
                 Scalar::Column(id) => {
                     list.iter().map(|item| self.compare(*id, BinaryOp::Eq, item)).sum()
@@ -279,12 +294,19 @@ impl Estimator<'_> {
     }
 
     fn like(&self, id: ColId, pattern: &str, ignore_case: bool) -> f64 {
+        if ignore_case {
+            let pattern = pattern.to_lowercase();
+            return self.texts(id, false, |text| like(&text.to_lowercase(), &pattern));
+        }
+        self.texts(id, !like_prefix(pattern).0.is_empty(), |text| like(text, pattern))
+    }
+
+    /// The share of rows with a text that passes a test. Without a sample to try
+    /// it on, `rare` is a hint that few do.
+    fn texts(&self, id: ColId, rare: bool, matches: impl Fn(&str) -> bool) -> f64 {
         let Some(stats) = self.stats(id) else { return MATCH_GUESS };
         let matches = |value: &Value| match value {
-            Value::Text(text) if ignore_case => {
-                crate::exec::eval::like(&text.to_lowercase(), &pattern.to_lowercase())
-            }
-            Value::Text(text) => crate::exec::eval::like(text, pattern),
+            Value::Text(text) => matches(text),
             _ => false,
         };
         let common: f64 = stats.common.iter().filter(|(v, _)| matches(v)).map(|(_, s)| s).sum();
@@ -293,7 +315,7 @@ impl Estimator<'_> {
         let rest = if sample >= 10 {
             let hits = stats.bounds.iter().filter(|v| matches(v)).count() as f64;
             (hits + 0.5) / (sample as f64 + 1.0)
-        } else if like_prefix(pattern).0.is_empty() {
+        } else if !rare {
             MATCH_GUESS
         } else {
             MATCH_GUESS / 4.0

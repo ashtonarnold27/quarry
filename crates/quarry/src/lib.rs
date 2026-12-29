@@ -25,6 +25,7 @@ pub mod error;
 pub mod exec;
 pub mod explain;
 pub mod plan;
+mod regex;
 mod schema;
 pub mod sql;
 pub mod storage;

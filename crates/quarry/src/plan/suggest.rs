@@ -13,6 +13,8 @@ use super::physical::{Access, Op, Plan, QueryPlan};
 use super::{ColId, Columns, Logical, Scalar, SortKey};
 use crate::catalog::{COMPUTED, Catalog, Index, Table};
 use crate::error::Result;
+use crate::exec::func::Function;
+use crate::regex;
 use crate::sql::ast::{BinaryOp, Ident};
 use crate::storage::btree::Shape;
 use crate::storage::page::{PAGE_SIZE, USABLE};
@@ -389,6 +391,16 @@ impl Finder<'_> {
                     self.note(instance, column, |used| &mut used.range);
                 }
             }
+            Scalar::Call(Function::RegexpLike, args) => match &args[..] {
+                [expr, Scalar::Const(Value::Text(pattern))]
+                    if !regex::prefix(pattern).is_empty() =>
+                {
+                    if let Some((instance, column)) = self.column(expr) {
+                        self.note(instance, column, |used| &mut used.range);
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }

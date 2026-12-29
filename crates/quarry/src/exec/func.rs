@@ -6,13 +6,16 @@ use super::eval::Env;
 use crate::date;
 use crate::decimal::{Decimal, MAX_DIGITS};
 use crate::error::{Error, Result, err, fail};
+use crate::regex;
 use crate::time::{self, Interval, weekday};
 use crate::value::{Type, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Function {
     Abs,
+    Ascii,
     Ceil,
+    Chr,
     Coalesce,
     DateTrunc,
     Day,
@@ -23,6 +26,7 @@ pub enum Function {
     Floor,
     Greatest,
     Hour,
+    Initcap,
     Instr,
     Least,
     Left,
@@ -40,6 +44,11 @@ pub enum Function {
     Quarter,
     Raise,
     Random,
+    RegexpCount,
+    RegexpInstr,
+    RegexpLike,
+    RegexpReplace,
+    RegexpSubstr,
     Repeat,
     Replace,
     Reverse,
@@ -54,6 +63,7 @@ pub enum Function {
     StartsWith,
     Substr,
     ToChar,
+    Translate,
     Trim,
     Trunc,
     TypeOf,
@@ -106,7 +116,9 @@ macro_rules! functions {
 
 pub const FUNCTIONS: &[Signature] = functions! {
     Abs "abs" [Arg::Number] 0 false "The number without its sign";
+    Ascii "ascii" [TEXT] 0 false "The number of the first character";
     Ceil "ceil" [Arg::Fraction] 0 false "The next whole number up";
+    Chr "chr" [INTEGER] 0 false "The character with this number";
     Coalesce "coalesce" [Arg::Any] 0 true "The first argument that is not NULL";
     DateTrunc "date_trunc" [TEXT, Arg::Moment] 0 false "The start of the 'minute', 'hour', 'day', 'week', 'month', 'quarter' or 'year'";
     Day "day" [Arg::Moment] 0 false "The day of the month";
@@ -117,6 +129,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Floor "floor" [Arg::Fraction] 0 false "The next whole number down";
     Greatest "greatest" [Arg::Any] 0 true "The largest argument, ignoring NULL";
     Hour "hour" [Arg::Moment] 0 false "The hour, from 0 to 23";
+    Initcap "initcap" [TEXT] 0 false "The text with each word starting in upper case";
     Instr "instr" [TEXT, TEXT] 0 false "Where the second text begins in the first, or 0";
     Least "least" [Arg::Any] 0 true "The smallest argument, ignoring NULL";
     Left "left" [TEXT, INTEGER] 0 false "So many characters from the start, or all but so many if the number is negative";
@@ -134,6 +147,11 @@ pub const FUNCTIONS: &[Signature] = functions! {
     Quarter "quarter" [Arg::Moment] 0 false "The quarter, from 1 to 4";
     Raise "raise" [TEXT] 0 false "Ends the statement with this error";
     Random "random" [] 0 false "A random number from 0 up to 1";
+    RegexpCount "regexp_count" [TEXT, TEXT, INTEGER, TEXT] 2 false "How often a regular expression matches, from a position on";
+    RegexpInstr "regexp_instr" [TEXT, TEXT, INTEGER, INTEGER, INTEGER, TEXT, INTEGER] 5 false "Where the nth match begins, or, with 1 as the fifth argument, the position after it";
+    RegexpLike "regexp_like" [TEXT, TEXT, TEXT] 1 false "Whether a regular expression matches somewhere, as with ~. The option 'i' ignores case";
+    RegexpReplace "regexp_replace" [TEXT, TEXT, TEXT, TEXT] 1 false "The text with the first match replaced, or each with the option 'g'. \\1 stands for the first group";
+    RegexpSubstr "regexp_substr" [TEXT, TEXT, INTEGER, INTEGER, TEXT, INTEGER] 4 false "The part of the text that matches, or that one of the groups matches";
     Repeat "repeat" [TEXT, INTEGER] 0 false "The text several times over";
     Replace "replace" [TEXT, TEXT, TEXT] 0 false "The first text with the second changed to the third";
     Reverse "reverse" [TEXT] 0 false "The text backwards";
@@ -148,6 +166,7 @@ pub const FUNCTIONS: &[Signature] = functions! {
     StartsWith "starts_with" [TEXT, TEXT] 0 false "Whether the first text begins with the second";
     Substr "substr" [TEXT, INTEGER, INTEGER] 1 false "Characters from a position, which counts from 1, and how many";
     ToChar "to_char" [Arg::Moment, TEXT] 0 false "The time in a pattern such as 'DD Mon YYYY HH24:MI'";
+    Translate "translate" [TEXT, TEXT, TEXT] 0 false "Each character of the second text changed to the one at its place in the third, or left out if there is none";
     Trim "trim" [TEXT, TEXT] 1 false "The text without spaces, or other characters, at either end";
     Trunc "trunc" [Arg::Fraction] 0 false "The number without its decimal places";
     TypeOf "typeof" [Arg::Any] 0 false "The name of the type";
@@ -207,13 +226,19 @@ impl Function {
         use Function::*;
         matches!(
             self,
-            Abs | DateTrunc
+            Abs | Chr
+                | DateTrunc
                 | Exp
                 | Ln
                 | Lpad
                 | Numeric
                 | Power
                 | Raise
+                | RegexpCount
+                | RegexpInstr
+                | RegexpLike
+                | RegexpReplace
+                | RegexpSubstr
                 | Repeat
                 | Replace
                 | Round
@@ -234,14 +259,90 @@ impl Function {
             Raise => return None,
             Exp | Ln | Power | Random | Sqrt => Type::Real,
             Numeric => Type::Decimal,
-            Day | DayOfWeek | DayOfYear | Hour | Instr | Length | Minute | Month | Quarter
-            | Sign | Week | Weekday | Year => Type::Integer,
+            Ascii | Day | DayOfWeek | DayOfYear | Hour | Instr | Length | Minute | Month
+            | Quarter | RegexpCount | RegexpInstr | Sign | Week | Weekday | Year => Type::Integer,
             Epoch | Second => Type::Decimal,
             Now => Type::Timestamp,
-            Left | Lower | Lpad | Ltrim | Repeat | Replace | Reverse | Right | Rpad | Rtrim
-            | SplitPart | Substr | ToChar | Trim | TypeOf | Upper => Type::Text,
+            Chr | Initcap | Translate | Left | Lower | Lpad | Ltrim | RegexpReplace
+            | RegexpSubstr | Repeat | Replace | Reverse | Right | Rpad | Rtrim | SplitPart
+            | Substr | ToChar | Trim | TypeOf | Upper => Type::Text,
             DateTrunc => args[1].unwrap_or(Type::Timestamp),
-            StartsWith => Type::Boolean,
+            RegexpLike | StartsWith => Type::Boolean,
+        })
+    }
+
+    /// The functions that take a regular expression.
+    fn regular(self, args: &[Value]) -> Result<Value> {
+        use Function::*;
+        let text = |i: usize| if let Some(Value::Text(t)) = args.get(i) { &**t } else { "" };
+        let number = |i: usize, least: i64, or: i64| match args.get(i) {
+            Some(Value::Integer(n)) if *n < least => {
+                Err(err!(Runtime, "{} does not take {n} here", self.name()))
+            }
+            Some(Value::Integer(n)) => Ok(usize::try_from(*n).unwrap_or(usize::MAX)),
+            _ => Ok(or as usize),
+        };
+        let subject = text(0);
+        let place = |start: usize| match subject.char_indices().nth(start - 1) {
+            Some((at, _)) => Some(at),
+            None if start == subject.chars().count() + 1 => Some(subject.len()),
+            None => None,
+        };
+        let options = match self {
+            RegexpLike => text(2),
+            RegexpInstr => text(5),
+            RegexpSubstr => text(4),
+            _ => text(3),
+        };
+        regex::with(text(1), options, |regex| match self {
+            RegexpLike | RegexpCount | RegexpInstr | RegexpSubstr if regex.is_global() => {
+                fail!(Runtime, "{} has no use for the option \"g\"", self.name())
+            }
+            RegexpLike => Ok(Value::Boolean(regex.is_match(subject))),
+            RegexpReplace => {
+                let result = regex::replace(regex, subject, text(2), MAX_TEXT);
+                let result = result.map(Value::text);
+                result.ok_or_else(|| err!(Runtime, "the replaced text would be too long"))
+            }
+            RegexpCount => {
+                let mut count = 0;
+                if let Some(from) = place(number(2, 1, 1)?) {
+                    regex.matches(subject, from, |_, _| {
+                        count += 1;
+                        true
+                    });
+                }
+                Ok(Value::Integer(count))
+            }
+            _ => {
+                let mut nth = number(3, 1, 1)?;
+                let group = number(if self == RegexpInstr { 6 } else { 5 }, 0, 0)?;
+                let after = number(4, 0, 0)?;
+                if self == RegexpInstr && after > 1 {
+                    fail!(Runtime, "regexp_instr takes 0 or 1 as its fifth argument");
+                }
+                // As in PostgreSQL, the whole is the first group if there is none.
+                let group = if regex.groups() == 0 && group == 1 { 0 } else { group };
+                let mut found = None;
+                if let Some(from) = place(number(2, 1, 1)?).filter(|_| group <= regex.groups()) {
+                    regex.matches(subject, from, |regex, span| {
+                        nth -= 1;
+                        if nth == 0 {
+                            found = regex.groups_of(subject, span)[group];
+                        }
+                        nth > 0
+                    });
+                }
+                Ok(match found {
+                    Some((from, to)) if self == RegexpInstr => {
+                        let at = if after == 1 { to } else { from };
+                        Value::Integer(subject[..at].chars().count() as i64 + 1)
+                    }
+                    None if self == RegexpInstr => Value::Integer(0),
+                    Some((from, to)) => Value::text(&subject[from..to]),
+                    None => Value::Null,
+                })
+            }
         })
     }
 
@@ -273,9 +374,17 @@ impl Function {
         if args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
+        if matches!(self, RegexpCount | RegexpInstr | RegexpLike | RegexpReplace | RegexpSubstr) {
+            return self.regular(args);
+        }
         match args {
             [Value::Integer(i)] => Ok(Value::Integer(match self {
                 Abs => i.checked_abs().ok_or_else(|| err!(Runtime, "integer overflow"))?,
+                Chr => {
+                    let c = u32::try_from(*i).ok().and_then(char::from_u32).filter(|c| *c != '\0');
+                    let c = c.ok_or_else(|| err!(Runtime, "there is no character {i}"))?;
+                    return Ok(Value::text(c.to_string()));
+                }
                 _ => i.signum(),
             })),
             [Value::Real(r)] => self.of_real(*r),
@@ -348,6 +457,13 @@ impl Function {
                 }
                 Ok(Value::text(text.repeat(times)))
             }
+            [Value::Text(text), Value::Text(from), Value::Text(to)] if self == Translate => {
+                let change = |c: char| match from.chars().position(|f| f == c) {
+                    Some(at) => to.chars().nth(at),
+                    None => Some(c),
+                };
+                Ok(Value::text(text.chars().filter_map(change).collect::<String>()))
+            }
             [Value::Text(text), Value::Text(from), Value::Text(to)] => {
                 if from.is_empty() {
                     return Ok(args[0].clone());
@@ -413,6 +529,20 @@ impl Function {
     fn of_text(self, text: &Arc<str>) -> Value {
         match self {
             Self::Length => Value::Integer(text.chars().count() as i64),
+            Self::Ascii => Value::Integer(text.chars().next().map_or(0, |c| i64::from(c as u32))),
+            Self::Initcap => {
+                let mut inside = false;
+                let mut out = String::with_capacity(text.len());
+                for c in text.chars() {
+                    if inside {
+                        out.extend(c.to_lowercase());
+                    } else {
+                        out.extend(c.to_uppercase());
+                    }
+                    inside = c.is_alphanumeric();
+                }
+                Value::text(out)
+            }
             Self::Lower => Value::text(text.to_lowercase()),
             Self::Upper => Value::text(text.to_uppercase()),
             Self::Reverse => Value::text(text.chars().rev().collect::<String>()),

@@ -1,0 +1,1500 @@
+b{1,2}\\D*		a bbb-aa	a <,,bbb-aa>
+$B+?(|[A-b]|)\\d	p	BbAaaa_b\n-	BbAaaa_b\n-
+(()(?:)||a(?:A[[:digit:]_]b))a|b_\\n	p	 \n1bbaa	 \n1bb<,,a><,,a>
+\\d|(?:(?:)\\n{1,2}_^)|[a-](|){2,}		1Aba bbb-a 	<,,1>Ab<,,a> bbb<,,-><,,a> 
+a{1,2}1{0,2}|b{0,2} A		bb1a \n  b_-A	bb1<,,a> \n  b_-A
+b{0,2}a[a-]?		a	<,,a>
+([^a]1|)b?		a 1aa\na	<,,>a< 1,, 1><,,>a<,,>a<,,>\n<,,>a<,,>
+ 		b\nbAaAbb A	b\nbAaAbb<,, >A
+ {0,2}([^a].{1,2}|\\wa*)*?.	w	- b_BABba	<Bb,,- b_BABba>
+_$?B		Aaaab1-ab	!
+\\D	w	1_-  a-aB1b	1<,,_><,,-><,, ><,, ><,,a><,,-><,,a><,,B>1<,,b>
+a	i	1Aa\na_	1<,,A><,,a>\n<,,a>_
+A{2,}(?:1|b*\\y|a)b{0}	w	-bbba_1 	-bbba_1 
+(?:(?:1{2}){0,2}?B)[^]-]\\n	i	 a\nb1-a	 a\nb1-a
+\\-*(.)		bbb1a bbaaa	<b,,b><b,,b><b,,b><1,,1><a,,a>< ,, ><b,,b><b,,b><a,,a><a,,a><a,,a>
+A+|a(){0,2}([a-][]a]|( \\Zaa|)?(-{2,}|1{2}|a){0,2}|[]a])	w	B	B
+_|[a-]+\n*1|(-{1,2})(b[ab]*a)_\\M	n	abaAba-b_a\n_	abaAba-b<,,_>a\n<,,_>
+ 	n	AbA1Ba1 BB	AbA1Ba1<,, >BB
+(_b[[:digit:]_]\\S|()(?:){2}|[[:digit:]_]\\x61{0,2}.)	n	Aab\n- \n-	<,,>A<,,>a<,,>b<,,>\n<,,>-<,,> <,,>\n<,,>-<,,>
+[a-][\\w-]{0}?(?: b*Ba{1,2})	p	aab_a-b	aab_a-b
+a+\\x61|\\WA([[:alpha:]1].)A	w	\n_1ba_1	\n_1ba_1
+_	p	b_ba	b<,,_>ba
+\\A.	w	ABAbab	<,,A>BAbab
+ B+_		b _ --- 	b _ --- 
+\\s\\-		 B1b\nabB__\n	 B1b\nabB__\n
+_1	n	A 11 b__aA-	A 11 b__aA-
+(?:[[:digit:]_]){2}a?	n	 A_1bbb	 A<,,_1>bbb
+[]a]{1,2}|(?:A1b\\d|(.b){0}a(1+-{2,}){2,}(-))	n	-bab\n\naB	-b<,,a>b\n\n<,,a>B
+(?:.+\\D+| [[:digit:]_]|(bA)+\\Y)+	n	b-a\n_a_  a	<,,b-a\n_a_  a>
+\\x61		aBbbb -	<,,a>Bbbb -
+-{1,2}B{1,2}()*(\\S( ))+	n	1a-a	1a-a
+\\s(\\S{0}[[:alpha:]1](A[a-z])?^|.\\x61{2,})		b b	b b
+B+		a \nA-B\na A B	a \nA-<,,B>\na A <,,B>
+A*b?	p	B bbbBb 1	<,,>B<,,> <,,b><,,b><,,b><,,>B<,,b><,,> <,,>1<,,>
+\\n(()+[]a]?-){2,}-*|\\s{0,2}|\\W\\D	n	B1	<,,>B<,,>1<,,>
+[[:alpha:]1]{2,}|a{0}A	p	ba	<,,ba>
+[]a]b|[ab]B(?:b{0}[a-][\\w-]{0,2}b{2})	w	\nbab1-A1	\nb<,,ab>1-A1
+(()\\y\\da)a?(?:(A\\M)\\D{2,})|b\\D\n|\\D(?:(?:\n{2}A){2}_)*	i	-b a   __ 	<,,-><,,b><,, ><,,a><,, ><,, ><,, ><,,_><,,_><,, >
+(?:-|b{1,2})	n	\nba-ba1aaa	\n<,,b>a<,,-><,,b>a1aaa
+(?:||\\n)|(?:(?:.b\\-*)\\M)	w	_ba--abBbbaa	<,,>_<,,>b<,,>a<,,>-<,,>-<,,>a<,,>b<,,>B<,,>b<,,>b<,,>a<,,>a<,,>
+[ab]a{2}.*|( a{0}\\m).(|[^ab]a[A-b]{0,2}b)|(?:BA){0}ab{0}a	p	aaa1- AaabB	<,,aaa1- AaabB>
+[a-z]b(?:1a)(?:)		ba	ba
+b	w	abb	a<,,b><,,b>
+_(ba| {1,2})(|[ab]{0}|[^ab]{2,}[^a]+)(?:(B{0}?))	i	Babb1a-a_1b	Babb1a-a_1b
+[\\w-](?:a{0}b|)(){0,2}	p	A_bb_a\n	<,,A><,,_b><,,b><,,_><,,a>\n
+[^]-](|(?:.{0,2}[ab]*b){0}){1,2} 	n	AB	AB
+.[\\w-]{0}_		__ba	<,,__>ba
+1b |[A-b]*a	w	\nb_\n_bab	\nb_\n<,,_ba>b
+[\\s]((b{0}B|  .\\Z)_|(|A|_[a-z])){1,2}((b.{0})\\-)[ab]	n	\n	\n
+()a{2}b		Ba	Ba
+(?:\\na|)?	i	b1b	<,,>b<,,>1<,,>b<,,>
+_ (B)*	p	aaA1Ab-b	aaA1Ab-b
+\\S{0}a*	n	Ab_-	<,,>A<,,>b<,,>_<,,>-<,,>
+\\d+	p	--ab-b-b1a_b	--ab-b-b<,,1>a_b
+(|a.a{1,2})b	i	Bb	<,,B><,,b>
+b	p	 1 A--b Ab	 1 A--<,,b> A<,,b>
+\\D?(b??|1{2,}|[a-z])		bbB\nbaa	<b,,bb><,,B><b,,\nb><a,,aa><,,>
+(?:(-+?|\\d{2,}a{2,}A)1{1,2}){0}b	w	Abb-bb_a	A<,,b><,,b>-<,,b><,,b>_a
+a{1,2}\\Y		aa-	<,,a>a-
+b		_\na1bab\n1b	_\na1<,,b>a<,,b>\n1<,,b>
+\\m {2,}?|(?:b|(?:BB{0}|B\\d)b?)+	w	bA 1\naaBbA1	<,,b>A 1\naa<,,Bb>A1
+.?|_{2,}B{2,}|\\na\\W[\\s]+	w	 aa-a	<,, ><,,a><,,a><,,-><,,a><,,>
+([[:digit:]_])((?:-{2,}a+-{2,}b)a[a-]([A-b]-{0,2}))| (?:a).		b_ba -1baa	b_ba -1baa
+a[a-]		A	A
+(?:.||-[\\w-]{0,2}(a[[:digit:]_]+\\x61))?b(?:-_|){0}()	w	ba-1BB 1aBaa	<,,b>a-1BB 1aBaa
+(a.)?(?:)|\\d{1,2}| {2}\\Z -{2}	i	ab\nb	<ab,,ab><,,>\n<,,>b<,,>
+(.)		babbb \n1B	<b,,b><a,,a><b,,b><b,,b><b,,b>< ,, ><\n,,\n><1,,1><B,,B>
+(?:a{2,}(?:11){0}.{1,2}){0,2}\\S??	n	b-aaaab1 B\nA	<,,b><,,-><,,aaaab1><,,> <,,B><,,>\n<,,A><,,>
+.*(.{1,2}(?:-)( b)|\\S{2,})+_|b|b\\-[\\s]*1	n	B1b\n1_b	B1<,,b>\n1_<,,b>
+.(?:1|b{0}b.| )		_a-1bbA	_a<,,-1><,,bbA>
+-((B+ \\D_{1,2}|ba|\\S?))\\D		_ \n-B-a	_ \n<B,B,-B->a
+a\\w	i	a\nabAaBb	a\n<,,ab><,,Aa>Bb
+A?( +|\\w{0,2}|b+(.11|^).\\-*)	w	bABaabaBa_B	<bA,,bA><Ba,,Ba><ab,,ab><aB,,aB><a_,,a_><B,,B><,,>
+(?:[^a] {0})*	n	-aAA1aaaAab_	<,,-><,,>a<,,AA1><,,>a<,,>a<,,>a<,,A><,,>a<,,b_><,,>
+\\w|a*B{0}|(?:(B{2}1)+ )1{2}(1).{2}		1A___abaab	<,,1><,,A><,,_><,,_><,,_><,,a><,,b><,,aa><,,b><,,>
+b		a\n-bAbba	a\n-<,,b>A<,,b><,,b>a
+[ab]A[A-b]|( {0,2}\\d)+|\\W(b{0}[a-]+(|1?Bb|[a-z]*))\\-	p	ba 	ba 
+\\D{0}|\\m\\A\\W {1,2}|[ab]ba		B	<,,>B<,,>
+ .A\\-|.| (?:(aB{0,2}|a{2}-*B|1){0,2}).\\S{2,}	w	ba	<,,b><,,a>
+\\s	i	A_ba 	A_ba<,, >
+A-{2,}(a{2}(_a))	i	_ -aa 	_ -aa 
+([]a])		_\nab	_\n<a,,a>b
+.	i	aAa 	<,,a><,,A><,,a><,, >
+\\Z.|(-|(\\D{0,2})(\\M\\x61b)?1{0}(){1,2}|(?:b)(A*b*a){2,})	p	A -a b1baB	<A ,A ,A ><-a,-a,-a>< b, b, b><,,>1<ba,ba,ba><B,B,B><,,>
+.b{0}		b_B_\nab-A	<,,b><,,_><,,B><,,_><,,\n><,,a><,,b><,,-><,,A>
+^B{0,2}		AbB	<,,>AbB
+(aa{2}|-*[a-z]{1,2}[^ab](){2}|(?:[^]-]?)b{0})+b		- a bB__	-<,, a b>B__
+b\\W((a\\S\\y1|[\\w-]{1,2}1{1,2}?)a|B*_+_+)?1*	p	a\nbb1\n	a\nbb1\n
+b	p	 a aaabb a	 a aaa<,,b><,,b> a
+(?: )*	w	b _1_a	<,,>b<,, ><,,>_<,,>1<,,>_<,,>a<,,>
+b{2,}		BB-A	BB-A
+b(b_*)A{0}		B1a	B1a
+(?:\\W{0,2})|.		aba1-abAab  	<,,a><,,b><,,a><,,1><,,-><,,a><,,b><,,A><,,a><,,b><,,  ><,,>
+B(()()){0}	w	Aa1Baa bB	Aa1<,,B>aa b<,,B>
+.{2,}[]a]	p	a-aaaAaaa 	<,,a-aaaAaaa> 
+((?:bb{2,})1([]a]-| \\m)[]a]?|\\w +)^bB{0}	n	baabAabaa	baabAabaa
+\\m		a B1_a\n1a	<,,>a <,,>B1_a\n<,,>1a
+A*?	w	b	<,,>b<,,>
+((_)(.{0,2}-b{2,}|\\w?\n{0}))	w	BBaa_bB\nab	BBaa<_b,_,_b>B\nab
+\\Z[a-z]{1,2}|((ba))-\n(\\x61{2,}?)?|[\\s]{2,}BA{0}	n	AB	AB
+..|1\\x61\\x61a|\\y	i	ab	<,,ab><,,>
+\\-_{0,2}((?:\\y|\\d{2}[\\s]b)$|)*	w	a-bbAbBa\n	a<,,->bbAbBa\n
+\\W{0}[^a]	n	-b_Abb	<,,-><,,b><,,_><,,A><,,b><,,b>
+\\s??.	p	aa1	<,,a><,,a><,,1>
+\\DA	w	 -a-bb1a\n	 -a-bb1a\n
+.|(a\\A\\d-|-+(b.{2}a)*\\W?a){2,}(b)	i	abba-	<,,a><,,b><,,b><,,a><,,->
+()?1*|[\\s]{2,}		aa	<,,>a<,,>a<,,>
+\\s	n	  b1 1	<,, ><,, >b1<,, >1
+b[^ab]((a\\Db{0,2}))|(|Bb){1,2}a\\D?b|(.([^]-]b{0,2}|)b)	i	b-_\n1aaBbaab	b-_\n1<,,aaBb><,,aab>
+B*?a|B|\\n(||ba)	i	ab_a1baa1 \n\n	<,,a><,,b>_<,,a>1<,,ba><,,a>1 <,,\n><,,\n>
+\\Y +|a[ab]\\x61b?	w	 1bba	<,, >1bba
+-((?:-{2}\\m[^ab]){0}B(\\D|)^){0,2}|_A?	i	aBa-	aBa<,,->
+Bb|(?:){0,2}	i	-1 b 	<,,>-<,,>1<,,> <,,>b<,,> <,,>
+bb|\n{2,}?[\\w-]{2,}1|[^a]		aa_a b-aA	aa<,,_>a<,, ><,,b><,,->a<,,A>
+_.[^a]A|.\\Za?|1\\d-		bbbaB	bbba<,,B>
+\\S{0}?	i	--b_a 	<,,>-<,,>-<,,>b<,,>_<,,>a<,,> <,,>
+(?:[ab]{0,2})_{1,2}|B+		aAa\n11a-b -B	aAa\n11a-b -<,,B>
+(bb)b|(a*-\\S{0,2})?[\\w-]		aBa-aAb-	<,,a><,,B><,a-aA,a-aAb><,,->
+.{0}()	n	aa\nB1Aaa -a	<,,>a<,,>a<,,>\n<,,>B<,,>1<,,>A<,,>a<,,>a<,,> <,,>-<,,>a<,,>
+bA((b.+|a1)\\n{1,2}| |A)(|a{2}(b+A| {2})A| \\S-b{0,2})	p	aBa_ab	aBa_ab
+(-{1,2}a{1,2})[\\s]		_aA-a_b __A1	_aA-a_b __A1
+[^a]|\\w|b{2,}		b1a-aaa1ba	<,,b><,,1><,,a><,,-><,,a><,,a><,,a><,,1><,,b><,,a>
+A \\sa|[A-b]{0,2}|[\\s]{2,}	w	\n bb\n1baaa-	<,,\n ><,,bb><,,>\n<,,>1<,,ba><,,aa><,,>-<,,>
+(a(|b?.){2,}|_.\\-){1,2}\\D[a-z][A-b]	p	ba1a_aab_	b<a,,a1a_aab_>
+a	i	aabAa -aa	<,,a><,,a>b<,,A><,,a> -<,,a><,,a>
+\\D{0,2}\\s{0,2}\\S	n	a-	<,,a->
+(?:(?:b?|\\Z ??|[^a]\\Sb)(|\\D{2}? +a)+b)*1.	p	A_1Ab  b	A_<,,1A>b  b
+\\W*\n	p	1b	1b
+\\WAb	w	b\nAaa1-ab	b\nAaa1-ab
+a{2}B.* |(?:.{2}){2,}|([\\w-]*)\\sb(..|B*a|()A?[]a]b)	i	Baa\n\na	<,,Baa\n\na>
+((.*)b|)		aB b	<aB b,aB ,aB b><,,>
+\\D		b	<,,b>
+(\\Sa{0})\\D		_1baaa_\naA	_<1,,1b><a,,aa><a,,a_>\n<a,,aA>
+(b)+\\D{1,2}	w	bA_b_b_ab bb	<b,,bA_><b,,b_b>_a<b,,b b>b
+[^ab]\\-|(\\d||(a.)*\\x61a*)_{1,2}[\\w-]\\x61| ?-\\Y{0,2}a		\n\na-bAb1-bba	!
+()\\D{2}._|b{0,2}- \\A	p	aa11aB-a-b	aa11aB-a-b
+[]a][a-z].*	i	a-__bbab_ba	a-__bb<,,ab_ba>
+ {1,2}_[[:digit:]_]{0}a|[ab]+	p	b-a- _aab1b	<,,b>-<,,a>-<,, _a><,,ab>1<,,b>
+((a.|)a{0}._){0}\\W		b b1Aa 	b<,, >b1Aa<,, >
+((\\W\\Aba){0}|(b*| a|b{2}?.[^ab]?? )(\\WA.)|[^]-]a)		1a1bB_	<1a,,1a><,,>1<,,>b<,,>B<,,>_<,,>
+b	i	ba_BA1b_B	<,,b>a_<,,B>A1<,,b>_<,,B>
+((?:){0,2}|)(\\-$){2,}(1?-)a|a		aBB	<,,a>BB
+[^a]	n	bb\naaB1	<,,b><,,b>\naa<,,B><,,1>
+a|(?:-{2}){1,2}(?:\\w{2,}|(^\\x61){2})(.()) ?|(?:)*()[]a]		a1Aaab	<,,a>1A<,,a><,,a>b
+(){1,2}|\\x61(_|( BB |)*(?:\n)*)[\\s]a	w	\n ab	<,,>\n<,,> <,,>a<,,>b<,,>
+[]a] +	i	1B-BAa \n\nA -	1B-BA<,,a >\n\n<,,A >-
+A	i	\n1 \n\nab	\n1 \n\n<,,a>b
+[^]-](.{0,2})((?:.).)|\\Da|\\-\\d		b\na	<,\na,b\na>
+B_{2}| ?|aa?(?:).	i	ab_aababb	<,,ab><,,>_<,,aab><,,ab><,,>b<,,>
+ a(|a?|){0}A		B__	B__
+.	n	 \nbb	<,, >\n<,,b><,,b>
+\\Db?(|(. {0,2}|)-{2})+(?:.{2}( {0}))| (?:(bB))|\\d?a*1		abA1b	<,,abA1>b
+Aa\\S[\\s]|\\W\\Y+	i	-b	!
+b?A[^ab]+|_*.()|-[^a]		a	<,,a>
+[^ab]b{0,2}((?:a\\s{2,}A)(b)??||_){1,2}a	w	\nA\nbb\n-aa\n	\nA\nbb\n<,,-a>a\n
+A\\d	w	bab1bBA	bab1bBA
+b	p	-\nb	-\n<,,b>
+\\n|b\\w{0,2}a		A\n- a-- _aab	A<,,\n>- a-- _aab
+[^]-]{0,2}	i	bB1aa1	<,,bB><,,1a><,,a1><,,>
+[a-z]{1,2}((?:a {0,2}|[^a]*?)??.)*|()*aa+		 1_b1\n	 1_<\n,,b1\n>
+(?:(.)|_?){0}	p	ab__aB_A	<,,>a<,,>b<,,>_<,,>_<,,>a<,,>B<,,>_<,,>A<,,>
+(?:b)|ab|B(?:A)+(?:B{1,2}[\\s]{2,}){2,} 	n	 bA a\n	 <,,b>A a\n
+a		a_-Baa-abba	<,,a>_-B<,,a><,,a>-<,,a>bb<,,a>
+\\s?[^ab]	p	B	<,,B>
+ (b(?:_\\W)){0}	w	 \n 	<,, >\n<,, >
+b		-1Ab bA1	-1A<,,b> <,,b>A1
+A{0,2}B_	i	 Baa	 Baa
+((?:a)| ( ?)+|_a)	w	b__b-Bbab1 	b__b-Bb<a,,a>b1< ,, >
+..	p	\nbb1- _aB	\n<,,bb><,,1-><,, _><,,aB>
+a	p	a	<,,a>
+a	p	1ab\n1bB-	1<,,a>b\n1bB-
+ ((B1-))_{2}	w	b-A1aB	b-A1aB
+.|.|(?:){0,2}.(b??){2}?	n	ba\n-1-A	<,,b><,,a>\n<,,-><,,1><,,-><,,A>
+\\S{0,2}\\sa.|B{1,2}a|[a-]	p	 b AAaaA	 b AA<,,a><,,a>A
+((?: {2,}.|\n-[[:digit:]_]){2}|.{2,}(.[A-b]*)){1,2}	i	B\nb_bbb1Abb	<Abb,b,B\nb_bbb1Abb>
+\\A([\\w-]?a{2,}||^){1,2}	n	 babaa	<,,> babaa
+\\D	p	B	<,,B>
+[^a]|\\W\\db(\\W)	w	 b-	<,, ><,,b><,,->
+\\Db|()|([\\s]){2}()	p	 \nba-\n\naa b	<,\n, \n><,,>b<,,>a<,,>-<,\n,\n\n><,,>a<,,>a<,, b><,,>
+(?:|b\\W|[a-z]*){2}(?:a{0,2}?)[[:digit:]_]|\\Wb	p	_baa_ aA\n	<,,_><,,baa_> aA\n
+(-.\\d\\w{2,}|.a\\M)[[:digit:]_]A*A	p	_\nab B_-	_\nab B_-
+1?	w	aA b\nBA-	<,,>a<,,>A<,,> <,,>b<,,>\n<,,>B<,,>A<,,>-<,,>
+BB-*	n	Bbb_\nb1_ BB	Bbb_\nb1_ <,,BB>
+bB*|(?:b){2,}|(aa|\\D+)A	p	bAb	<b,,bA><,,b>
+b*(B)*	i	a\n_\nb 	<,,>a<,,>\n<,,>_<,,>\n<,,b><,,> <,,>
+aaa|\\S		1bABba	<,,1><,,b><,,A><,,B><,,b><,,a>
+(1||(b{2,})b\\S)+b|A	n	A B_ab-	<,,A> B_a<,,b>-
+\\Z	n	\nab ABb abB_	\nab ABb abB_<,,>
+((?:a\\n{0}.[a-z]|[\\w-])?.\\Z^)|(())1		\naB1aa aba	\naB<,,1>aa aba
+b		-BAA1 ba\na1 	-BAA1 <,,b>a\na1 
+_		ab	ab
+\\Y(b?(b{2}|\\-*)|\\s)+|[[:digit:]_]1{0}|B?\\x61b\\x61{1,2}	i	B -Aab1_1\nb	B <,,->A<,,>a<,,b><,,1><,,_><,,1>\nb
+( (b_))B(?:$\\-)+?(?: |\\n|b(b.){0,2}){2}?|-|b{0}?\\x61()		Ba	B<,,a>
+(b)[^]-]((b))\\w+	w	_baaba	_baaba
+Abb{0}a{2,}|(?:())?\\s{1,2}|Ba+	p	abbbab	abbbab
+\\s[a-][^a]|(\\Z{0}b|){0,2}\\Z		1b1 bAba b	!
+a	n	A-11bb-\nba	A-11bb-\nb<,,a>
+()*		11aa1aaa\nb	<,,>1<,,>1<,,>a<,,>a<,,>1<,,>a<,,>a<,,>a<,,>\n<,,>b<,,>
+A(?:^| |A(?:\\n\n{2}))* 		_a1b	_a1b
+\\A((bb)[ab]+){2,}|b{2,}_(?:B{0,2}-{2,}).{0,2}|B+\\W_{1,2}	i	-bb\n\nB_ b-A	-bb\n\nB_ b-A
+(.{2,})()A(\\Za-{2,})	p	1 B Aa-\nAbB	1 B Aa-\nAbB
+b{0}\\n	i	aba\naba	aba<,,\n>aba
+b{0,2}b?\\A|.+		abb-a1a\n1-aB	<,,abb-a1a\n1-aB>
+b| (?:).| -		abb	a<,,b><,,b>
+a(\\w\\d+){0}B	p	1 bb1\nb	1 bb1\nb
+\\Y[^a]a{0,2}A	n	bbaaABa_1baa	b<,,baaA>Ba_1baa
+abb?	i	\naaab	\naa<,,ab>
+-*aa{0}	p	\nAbAa- b	\nAbA<,,a>- b
+(_|(?:b[[:alpha:]1]|\\W{0}){0,2}\\y\\W1)A|[]a]{0}._	i	\nabBbab	\nabBbab
+a|b{2}|(?:)[\\s]{1,2}b{1,2}?([a-z]a\\n?)		  b aa-_-	  b <,,a><,,a>-_-
+\\W{1,2}|[[:alpha:]1]+^[ab]?|1	i	a Bb	a<,, >Bb
+(([^]-]?\\y|BB)b_|[A-b]{2})((bb)(?: {0,2})+? )bb	p	1aa-bbb_1 b-	1aa-bbb_1 b-
+[^ab] ? |[a-z]((b *|b1+b{1,2}|b\\S)1|\\Y(-Aa-))|a		a-aab\n aa	<,,a>-<,,a><,,a>b<,,\n ><,,a><,,a>
+Bb-		b\n\n	b\n\n
+([^ab]?A)?|_a{0,2}a|[[:digit:]_]*	n	BbBbbaba-	<,,>B<,,>b<,,>B<,,>b<,,>b<,,>a<,,>b<,,>a<,,>-<,,>
+(.{1,2}A)*\\S	i	Ab ababb_b B	<,,A><ba,,b abab><,,b><,,_><,,b> <,,B>
+a(_a?)|b|.A* ((?:-bB ))		 1aba_	 1a<,,b><_,,a_>
+ {1,2}		B 	B<,, >
+-	w	bb	bb
+((B\\s))[\\w-]|([[:digit:]_][ab]|\\n*_|A)|(?:-)a(?:)*	i	AbA	<,,A>b<,,A>
+(?: ?)	n	 b aA	<,, ><,,>b<,, ><,,>a<,,>A<,,>
+b	n	abB\nb-1_a	a<,,b>B\n<,,b>-1_a
+b+1|aa?|b[[:digit:]_]		1\nabb1\n_b 	1\n<,,a><,,bb1>\n_b 
+.[[:alpha:]1]\\A|B{2}|\\-{0,2}[]a]?	w	bBbbBa	<,,>b<,,>B<,,>b<,,>b<,,>B<,,a><,,>
+.|b{2,}[]a]	w	a_Bb	<,,a><,,_><,,B><,,b>
+\\d	w	\nb-aaa	\nb-aaa
+b{0}a{0,2}A*|(a|1{0,2}|\\Y){0}b{0}1+	p	Baaab11b1	<,,>B<,,aa><,,a><,,>b<,,11><,,>b<,,1><,,>
+A{0}	i	Bb\na\n1bba_\n	<,,>B<,,>b<,,>\n<,,>a<,,>\n<,,>1<,,>b<,,>b<,,>a<,,>_<,,>\n<,,>
+(?:)|[ab]{2,}	i	ab\n A_\nb_	<,,ab><,,>\n<,,> <,,>A<,,>_<,,>\n<,,>b<,,>_<,,>
+(1+a{2}Ab)	n	b	b
+()		Bb_B b1_1	<,,>B<,,>b<,,>_<,,>B<,,> <,,>b<,,>1<,,>_<,,>1<,,>
+bb{0,2}		bA b1	<,,b>A <,,b>1
+b|.	w	bba-_a_A 	<,,b><,,b><,,a><,,-><,,_><,,a><,,_><,,A><,, >
+\\-([^a]b{1,2})\\Wb*	w	 bbb 1ba	 bbb 1ba
+(?:_(A-{0}a||\\W {0})a)*1		B1bb	B<,,1>bb
+\\-a{2,}(?: \\x61{2,}?(?:)|)+?	p	Baba	Baba
+[a-z][ab]B?\\w|B		_aabb1b	_<,,aab>b1b
+([\\w-]{2})	p	b1ba1	<b1,,b1><ba,,ba>1
+[A-b]{1,2}?a[[:digit:]_]		ba1111-a\na\na	<,,ba1>111-a\na\na
+.	n	b	<,,b>
+[[:alpha:]1](?:_)*	w	 aa \na-a\n	 <,,a><,,a> \n<,,a>-<,,a>\n
+.-|b\\n{2,}	n	ab a	ab a
+b{2,}		b1b	b1b
+(b)		--_\n\n1ab	--_\n\n1a<b,,b>
+a|(b*\\s)?(?:a{2}|a|){2}	i	A -A1	<,,A>< ,, ><,,>-<,,A><,,>1<,,>
+A	p	-bB1Aab\n\n-	-bB1<,,A>ab\n\n-
+(?:)		b b1 --a	<,,>b<,,> <,,>b<,,>1<,,> <,,>-<,,>-<,,>a<,,>
+\\S{0}11{0,2}|a{2,}?	i	B_ab_aaBB	B_ab_<,,aa>BB
+a(?:|Bb)|.b(){1,2}		-1Bbb bb	-1<,,Bb>b<,, b>b
+ab		b_ab	b_<,,ab>
+\\S*([ab](a{1,2}|))bb|b	i	AB1_a_bbA\n_ 	A<,,B>1_a_<,,b><,,b>A\n_ 
+A{0}(1*_+ +)(?:([a-]||b{2,} ))_| {0,2}()|(?:.b*)		-	<,,-><,,>
+_|\n+\\D{1,2}?\\m|-\\x61((b\\s|b{0,2}a{1,2}a)\\x61)a		 a_b	 a<,,_>b
+\\x61{2,}|a	i	 a	 <,,a>
+()	p	a1AbBb_bB	<,,>a<,,>1<,,>A<,,>b<,,>B<,,>b<,,>_<,,>b<,,>B<,,>
+b\\n(b)	p	a _\n	a _\n
+(?:\\d|b [^]-]*b)+b(?:|-bb{1,2}B){2}		bbb\n	bbb\n
+\\wB+([]a]){0,2}[^ab]?|.?(?:A{0}(?:A[^ab])?B|.{1,2}b|)		a_ba\nbba-a	<,,a_b><,,a\nbb><,,a><,,-><,,a><,,>
+[\\s](1(b*))	w	a_a bab	a_a bab
+a?.(?:\\y\\D+(?:\\n?))-		 abbaabab-a	<,, abbaabab->a
+(?:.*)|(?:).([^]-]-{2,}(\\D[a-z]b+A|Bb|b){0}b)[^ab]|[a-][\\s]a	p	A_aA-	<,,A_aA-><,,>
+\\w()|\\Y1{0}[[:alpha:]1]	n	\n_1B	\n<,,_><,,1><,,B>
+(\\n(a[a-z]a\\w{2,})b(?:[^]-]))(\\W[[:alpha:]1])a*b{0}|([ab])		-_b_\nAAa	-_<,,b>_\nAA<,,a>
+(){2,}\\SB(\\d{2}1*b?)|b	w	A Aabbb aba1	A Aa<,,b><,,b><,,b> a<,,b>a1
+.\\W.*a|\\d(){2,}b		ab-a-	a<,,b-a>-
+b([^]-]{0,2})	w	b\nBabaBbBa B	<\nB,,b\nB>a<aB,,baB><Ba,,bBa> B
+(?:)[a-]|\\s|[\\s]?B\\M	i	_ba\n_-aa1	_b<,,a><,,\n>_<,,-><,,a><,,a>1
+a_[^a]	n	bb 1b_b\n\n\na	bb 1b_b\n\n\na
+\\n(\\m|b1b)?a{2,}a{0,2}	n	ba\n\n-1b	ba\n\n-1b
+((?:))([^a][^]-])+(?:())(?:)		B1Bba_aaabab	<,Bb,B1Bb>a<,_a,_a>aa<,ba,ba>b
+( .a(.-{2,}|\\sBa{2}1)|[^]-]+|(|a{2}[^ab]|bb)){0}b		ba_1b _-A	<,,b>a_1<,,b> _-A
+\\SB?\\x61[\\s]{1,2}		aa bbb\nba_A1	<,,aa >bbb\nba_A1
+a	p	a -_a\nBb1-	<,,a> -_<,,a>\nBb1-
+-	p	_\nb	_\nb
+\\w	n	B\na\n-BB	<,,B>\n<,,a>\n-<,,B><,,B>
+(?:B{1,2}[\\w-])?	p	aB1 aba_a	<,,>a<,,B1><,,> <,,>a<,,>b<,,>a<,,>_<,,>a<,,>
+((a)|(_\\W|)B){1,2}\\Z	i	 b b	 b <b,,b>
+-B[a-z]{0}	i	_aa ba1ab b	_aa ba1ab b
+_{1,2}|.[\\s]	i	a a	<,,a >a
+b\\n|[a-]		aab Aaa 	<,,a><,,a>b A<,,a><,,a> 
+bb*B| ?	i	b_bbbA-bbb_a	<,,>b<,,>_<,,bbb><,,>A<,,>-<,,bbb><,,>_<,,>a<,,>
+[A-b]{2}	i	1ba-bb-b	1<,,ba>-<,,bb>-b
+(|a|\\-)(a(a-|))[a-]+		aBaaB-ab1\n	aB<,a,aa>B-ab1\n
+([a-z](?:[ab]||A)[A-b]\\A){0}	i	bBBbBb-_	<,,>b<,,>B<,,>B<,,>b<,,>B<,,>b<,,>-<,,>_<,,>
+[\\w-]	i	-babb_aBA\n	<,,-><,,b><,,a><,,b><,,b><,,_><,,a><,,B><,,A>\n
+A{2,}|[^a]a.	w	Baaba\n\na b	<,,Baa><,,ba\n><,,\na >b
+()|\\w\\S+.|a		A	<,,>A<,,>
+(b)		ab	a<b,,b>
+a-{0}B{2,}	i	B1a A a\n1\n1a	B1a A a\n1\n1a
+(a[[:digit:]_]b*|(?: \n)+|\\s\\y)(\\-a{2,}[a-]b{2,}){0,2}	i	\nBaa	<\n,,\n>Baa
+[\\w-]([^ab]{0}){2,}.*	i	_	<,,_>
+\\-	p	-aba_ _b	<,,->aba_ _b
+(()?\\D){0,2}|B.	i	b	<b,,b><,,>
+b(aA{0}|.{0}|..*B)|b.\\-( ){1,2}|(A) {0}	i	B__Ba  	<__B,,B__B><,,a>  
+a {0,2}b+	w	ab1	<,,ab>1
+[^ab]{0,2}(?:){0,2}a|((?:_{0,2}b{1,2}){2})a{1,2}		a	<,,a>
+a{0,2}|(b|) (B(-))		_ab_bba	<,,>_<,,a><,,>b<,,>_<,,>b<,,>b<,,a><,,>
+A{1,2}|.(_[^a]{0})-|(?:)\\y(A)b{2,}		bbab-BaA-	bbab-Ba<,,A>-
+\\x61{0,2}?[[:digit:]_]{1,2}.	p	a_b\n-aa	<,,a_b>\n-aa
+[ab]+	w	b_\nBbbBab\nbB	<,,b>_\nB<,,bb>B<,,ab>\n<,,b>B
+.	w	1	<,,1>
+a.[a-]?b?|A?[^]-]\\x61{2}?a	p	B-b	B-b
+a{2}a-_|.		B_Bb1bbbBb	<,,B><,,_><,,B><,,b><,,1><,,b><,,b><,,b><,,B><,,b>
+(?:|a{2})\\w|\\wB(\\s{2})	p	bb-	<,,b><,,b>-
+[a-]{1,2}a|\\D?\\Ab?|B{2,}	p	a a1bBb1b	<,,>a a1bBb1b
+[^ab]{0,2}(B{1,2}ab{0,2}_|).{2}[^ab]	w	A1bbA_aa_\n-a	<,,A1bbA><,,_aa_>\n-a
+\\Sbb{0}?(?:(?:_{1,2}_)(?:[^]-][A-b])\\W)*	w	a\nbB	a\nbB
+(?:_b[a-z])A((?:){1,2}\\-)	n	_\nb	_\nb
+b*|b(?:1a)|b{2,}?1{0,2}		Aa_A\n\nb B-	<,,>A<,,>a<,,>_<,,>A<,,>\n<,,>\n<,,b><,,> <,,>B<,,>-<,,>
+A{0}B|[\\w-]| a	w	- bba 	<,,-> <,,b><,,b><,,a> 
+[a-z]_(?:.{2,}b?){0,2}|b\\n	i	b_-aba1 \nA	<,,b_-aba1 \nA>
+a*a{0}b*|\\s|([a-]?||)+	w	AaBBb\n\n _A	<,,>A<,,a><,,>B<,,>B<,,b><,,\n><,,\n><,, ><,,>_<,,>A<,,>
+_	n	BbBaB_a-bbb	BbBaB<,,_>a-bbb
+\\w(?:(|_{2,}- |\\Ya{0,2}))| {0,2}[^ab]\\y		\nB b  a\n_b	<,,\n><,,B><,, ><,,b><,,  ><,,a><,,\n><,,_><,,b>
+[^a][^]-]{2}	p	aaa aB\n_B1 	aaa<,, aB>\n<,,_B1> 
+(?:\\S\\W{0,2})*a?\\n{0}a|\\d|\\w([A-b]?$)*	p	ba	<,,ba>
+[[:digit:]_]+(\\D||\\n)(?:1)+		-b Ab	-b Ab
+[a-]{0}	n	b\nba1B-a	<,,>b<,,>\n<,,>b<,,>a<,,>1<,,>B<,,>-<,,>a<,,>
+\\y(?:(A{2,}bb)*\\m\\-)	w	abbAaA abb1A	abbAaA abb1A
+b{2}\\da[a-z]|-b.-|([^a]{1,2}(b) ?)	n	b-1aba  bb	b-1aba<  b,b,  b>b
+B?	w	b	<,,>b<,,>
+_(?:-(\\x61b?-|)){0}-?(.)|(\n{1,2}(?:b )|.{0}\\-)a	i	__	<,_,__>
+A?\\-+?		1aa-bBa-ab	1aa<,,->bBa<,,->ab
+\\w( (?:[^a]b{0,2}1+)(bba\n))\\w(?:1.+)|\\Wb\\w|\\x61?	w	BA	<,,>B<,,>A<,,>
+\nb|_(( a{2,})()| (.{1,2}\\d{2,}||_)|a)|(?:)	p	 aab_-a	<,,> <,,>a<,,>a<,,>b<,,>_<,,>-<,,>a<,,>
+ *		BAbA 	<,,>B<,,>A<,,>b<,,>A<,, ><,,>
+[a-z]B-	w	11 b\nBb	11 b\nBb
+[A-b]	n	a Baabba  bb	<,,a> <,,B><,,a><,,a><,,b><,,b><,,a>  <,,b><,,b>
+a|B[^]-]	n	 bB\naA1	 bB\n<,,a>A1
+[]a]()	p	a_-babaaBbbB	<,,a>_-b<,,a>b<,,a><,,a>BbbB
+aB{0,2}	p	b1b1bA_1ab	b1b1bA_1<,,a>b
+-.|1-\\n{2}	w	A_	A_
+ a\\y|-+(-)|\\d		 ba_bb\n_ A	 ba_bb\n_ A
+a	n	Aa bb Ba	A<,,a> bb B<,,a>
+\\x61\\D(_\\Wa{1,2}b){0,2}?	i	aaB_-aa_A	<,,aa>B_-<,,aa>_A
+.((aA.?)a{2}(_{2}b{1,2}A){1,2}(a|B[^a]b+))	n	1a- b 1-	1a- b 1-
+a|\\W((?:B +))1(?:\\Y1 B|a{0}b+b{2}|)|[[:alpha:]1]{2}(B)	w	1a\n\n-a1b	1<,,a>\n\n-<,,a>1b
+b		bab_\na\naa	<,,b>a<,,b>_\na\naa
+_{0,2}	p	b-bbbbab-bAa	<,,>b<,,>-<,,>b<,,>b<,,>b<,,>b<,,>a<,,>b<,,>-<,,>b<,,>A<,,>a<,,>
+(?:\\n(?:|a{1,2}B {2,}){0}|(?:\\Ya*|a1-)^A{0}(b.){0}|b*\\M)		A1aBa\na	A1aBa<,,\n>a<,,>
+_(()[\\s]*|[A-b][^]-]\\w[^ab]|([[:digit:]_])*)(_)*(( +))	n	 _A \n_aA A	 _A \n_aA A
+bB.*\\x61{0,2}		\nBA_	\nBA_
+(\\-|(?: )(?:1{1,2}\\w{2}?|\\w|1+?)|a*a)		A ababa	A< a,, a>b<a,,a>b<a,,a>
+.{0,2}?\\Z{0,2}_*?	n	A_Bb \nb	!
+(|([^]-]{2}.|Bb)b( |)[A-b]|\\y)|b\\M|[]a]		bb__	<,,>b<,,>b<,,>_<,,>_<,,>
+\\n|\\-((?:a)()a)\n[a-]|[A-b]{2}	n	1aaba	1<,,aa><,,ba>
+(|B{2,}(\\DB)){2,}b		b-	<,,b>-
+\\Wa	i	Baaa_aa_ 	Baaa_aa_ 
+b?b(?:(BB|)[a-z]-.)()	i	_ba-\nb1a 	_<,,ba-\n>b1a 
+b[^ab](?:ab-{1,2}(1?1|[\\w-]))|[\\w-]1|\\Y	i	A\n_1a-b-bb	A\n<,,_1><,,>a-b-b<,,>b
+(bB(|b |A{2,}?)[]a]||.{0}(B|bb){2}?)b	w	a11aaAb1bb\n	a11aaA<,,b>1<,,b><,,b>\n
+\\s	i	 1b	<,, >1b
+b?| (()*\\Wa{0}(?:b{0,2}_1{2}[^ab]))\\w{1,2}|\\S	p	b_Bba -a	<,,b><,,_><,,B><,,b><,,a><,,> <,,-><,,a><,,>
+[a-z]{0}		 1aa	<,,> <,,>1<,,>a<,,>a<,,>
+bBa_{0}	p	aB1B-	aB1B-
+-aa[a-]{2,}		a1a 	a1a 
+(?:|(?:.{2,}? \\A|A)|[\\w-]{0})	p	bBa1_	<,,>b<,,>B<,,>a<,,>1<,,>_<,,>
+.		A1	<,,A><,,1>
+(() (_A)[ab]|(b_{0}\\y|b_){0}( )|a[^ab])+	i	\nb_A	\nb_A
+(.{2,})[[:alpha:]1]{0,2}1(?:aB?()+b)	p	1	1
+.\\m	n	-a1b-a -	<,,->a1b<,,->a -
+(B|.)(?:(?:ba{0,2}[ab]_|-)a{1,2}|1)(?:(_)*)a{1,2}	n	a1a1-A\na	<a,,a1a>1-A\na
+.(a{1,2}?)(|)		BA\nab	BA<a,,\na>b
+b	w	_abaaBa1abbb	_a<,,b>aaBa1a<,,b><,,b><,,b>
+  {2,}A|a{0,2}	n	Aa	<,,>A<,,a><,,>
+()+A{0}(.(bb+|B. *)())	n	 aaB1baa_A	 a<,aB1,aB1>baa_A
+ 	i	Abb 11baa_aA	Abb<,, >11baa_aA
+b\\s(?:)|\\w|A{2}(?: {2})		1	<,,1>
+(){2}?|(?:b+?)|(.{0,2}?A|1.{0,2}){0}--_		\nbB1ABab-a\n	<,,>\n<,,b><,,>B<,,>1<,,>A<,,>B<,,>a<,,b><,,>-<,,>a<,,>\n<,,>
+A{2}|(b|B(?:\\d*1a|b|b\\d)(bA){0}){0,2}((\\W)(?:)1{0,2})	w	AbaAb A1 b 	AbaA<b,,b >A1<,, ><b,,b >
+(\\s|[\\w-][]a]|.{0,2})	p	_abbbaB\naAa	<_a,,_a><bb,,bb><ba,,ba><B,,B><\n,,\n><aA,,aA><a,,a><,,>
+ a{2,}		B 1-a-_\naa	B 1-a-_\naa
+b	w	a-b-	a-<,,b>-
+(?:A{0}.(1a{0,2}|1*)*|-.)	i	-ba ba_ a	<,,-b><,,a><,, ><,,b><,,a><,,_><,, ><,,a>
+[a-]*\\s+\n{2}?.?	i	Aaa-B 	Aaa-B 
+(?:b[A-b]){2,}_|(\\y_(_){2,}?){0}?a$*	p	\nA	!
+. {2}A{0}		b-B\n\nA\n\n 	b-B\n\nA\n\n 
+A{0}A[\\w-]		1_baaAaaa	1_baa<,,Aa>aa
+(.{0}|(1_|a1){2})		 ba	<,,> <,,>b<,,>a<,,>
+a	p	bB\nbbaa	bB\nbb<,,a><,,a>
+()(?:b)?	p	Bb1b aBb a-	<,,>B<,,b><,,>1<,,b><,,> <,,>a<,,>B<,,b><,,> <,,>a<,,>-<,,>
+b	w	aa1a AbA aa_	aa1a A<,,b>A aa_
+_[[:alpha:]1]		_aab11b_	<,,_a>ab11b_
+([^ab]{0,2}|a\\-{0}(?:A{1,2}b)+|\\d(?:abb-|b+))	n	a_ab \n1 ba	<,,>a<_,,_><,,>a<,,>b< ,, ><,,>\n<1 ,,1 ><,,>b<,,>a<,,>
+[a-]|(a?[ab])*b{0,2}	w	bAbbbAa	<b,,b><,,>A<b,,bbb><,,>A<,,a><,,>
+[\\w-]a{0,2}|.[\\s]|a{1,2}_	p	-	<,,->
+(){2,}\\-(_{1,2}[a-z]|()|_{2}[a-]B)+A	p	a_\nA_a- _a	a_\nA_a- _a
+(\\D{2,}|(?:\\mb){2,})\\y	w	b1Bb__ _bB	b1<Bb__ _bB,,Bb__ _bB>
+(aa){2,}([^ab]| {0,2} {1,2} \\M|\\D(\\y)\\n)A		1a\n-bb b__b	1a\n-bb b__b
+ \\n*|\\x61|[a-]	p	-aaa	<,,-><,,a><,,a><,,a>
+(?:_Aa)		bb \nBaaa	bb \nBaaa
+a		A-Aaa	A-A<,,a><,,a>
+b*	i	1	<,,>1<,,>
+-[[:digit:]_]([^]-]-*(B|\\D{0}a|a{1,2}B))		abbaabb1-	abbaabb1-
+a*(\\w)1*|.\\DA|\\n{0}1 {1,2}[^a]		 bbB1a1 	 <b,,b><b,,b><B,,B1><1,,a1> 
+\\W	i	1	1
+a.+\\w(B|\\s[a-z]b\\M|)		a1A1aBa\naA	<,,a1A1aBa\naA>
+.[a-z]?b\\s{0,2}|a-a(b*[[:digit:]_]_){0}	w	a__b bBBab\n	a_<,,_b >bB<,,Bab\n>
+B([^ab]1b)a(?:)	n	b-aaabaa ba 	b-aaabaa ba 
+[a-z]()ba|b		1a b	1a <,,b>
+[[:alpha:]1]b1-|aA|b?		Ba\n	<,,>B<,,>a<,,>\n<,,>
+a|((\\YbA+b){1,2}?|(A{2,}|b{0,2}b).\n{0,2}|.)\\s-[A-b]	i	 b_aBa	 b_<,,a>B<,,a>
+.+|[A-b]()\\x61*|A{0,2}	n	aa1\na\nb\nb	<,,aa1><,,>\n<,,a><,,>\n<,,b><,,>\n<,,b><,,>
+(b{2}|\\y){2,}-|a()(ba )[a-z]+	n	b\na ba	b\na ba
+b|.-{1,2}		bb \na-bbb	<,,b><,,b> \n<,,a-><,,b><,,b><,,b>
+([ab]{0}[[:digit:]_]|(?:1B)B|a{2}B{0,2}\\W)A{0}(\\Wa?b{0}){0}	w	b aa_ab	b aa<_,,_>ab
+((a_B[]a]{1,2})\\Z{0,2})(_[^a](?:|\\s+b|Ba- ))+(?:|\\-)*[^a]	i	\n_1-a\nA-b	!
+\\D{0}	i	baAbbb	<,,>b<,,>a<,,>A<,,>b<,,>b<,,>b<,,>
+-+(1b+){0,2}b	w	A	A
+(?:\\A)??|[\\s](?:(\\dba1|_1?){2,})\n{0,2}a		1a-Bb	<,,>1<,,>a<,,>-<,,>B<,,>b<,,>
+([^]-]{1,2}(ba{0} ?)a?|a{1,2}b+|(_a)*)\\x61(_{0,2}){2,}	w	 \n\nbA1a-b	 \n\nbA1<,,a>-b
+a.b|(?:[^]-]*1{0}){0}()	p	_b_	<,,>_<,,>b<,,>_<,,>
+(\\S)??1|[\\s]1{0,2}(b)(?:(a+b[a-z]).{1,2})	w	aa1a _	a<a,,a1>a _
+1\\S?[a-]|-{2,}?[^a]|a{2,}?(?:B\\x61)	w	abB	abB
+[a-]	p	 BAba	 BAb<,,a>
+B(b(?:.-b)\\w(-AB|\\S1-|b[^ab]A)+|b*(-aa?|b[^]-]|)AB|A)	w	b1Aab1BAb_	b1Aab1<A,,BA>b_
+\\D		Aaa	<,,A><,,a><,,a>
+\\W{0}.b	p	ababaa_b _A	<,,ab><,,ab>aa<,,_b> _A
+b	p	Aaabaaa_	Aaa<,,b>aaa_
+1{0}.		b\na_	<,,b><,,\n><,,a><,,_>
+\\wb[ab]?_		_B\nbA1A\naA 	_B\nbA1A\naA 
+a	p	A\naBbBa aa\n_	A\n<,,a>BbB<,,a> <,,a><,,a>\n_
+A.*	p	\naAaa	\na<,,Aaa>
+-\\W{0}a{0,2}	n	a1-AaA 	a1<,,->AaA 
+_{1,2}(?:[^ab])a	i	  ab	  ab
+\\S*	n	aa_baA	<,,aa_baA><,,>
+-?(b1*|(|\\S1|.{0}?\\w)){2,}?		BbA-ab\n1	<A,A,BbA><b,,-ab><,,>\n<1,1,1><,,>
+[a-z]|()*b{0,2}\\x61	n	 bBBa	 <,,b>BB<,,a>
+_[A-b]{2,}a{0}		A 	A 
+a		b_a b	b_<,,a> b
+([[:alpha:]1]{0,2}){0,2} |.|[a-z]b(?: |1{0}b|-{0,2})	n	\nabB	\n<,,ab><,,B>
+\\m*([^a](1|.|.A){0}|-){2}|a*\\ma{0}B		_	!
+a	w	aaab1baB1bb	<,,a><,,a><,,a>b1b<,,a>B1bb
+([[:alpha:]1]{2}|A{2}){0,2}[a-z]+\\S|a(?:(?:\\s[^ab]*)\\w)	p	__bA_Ab	__<,,bA>_Ab
+([\\s])		_aa_\n\n_b	_aa_<\n,,\n><\n,,\n>_b
+ \\S?(?:(\\x61){0,2})	n	_a	_a
+()	n	aa_bAA_	<,,>a<,,>a<,,>_<,,>b<,,>A<,,>A<,,>_<,,>
+\\-(^)(?:|[^]-]?|)|.1|_a\\S	i	b-aa_	b-aa_
+[a-z]|\\A.|\\M	w	 	<,, >
+b_*a{2}	n	-_baa_	-_<,,baa>_
+B|\\saA	n	_Ab_bb_b	_Ab_bb_b
+[^ab]{2,}|1(?:\\m|ba-1| (\\S^| ){1,2} _{0}?)	i	aaa\nb1	aaa\nb1
+[^a]*?\\w?a	n	11-	11-
+a|\\W{2,}[A-b]|(\\M(\\s\\D{1,2}|\\D?\\w))a{1,2}	i	a	<,,a>
+(^)|[^a](b? {0}){0,2}|_\\W{1,2}	i	-_	<,,-><,,_>
+\\d{0}[\\s]{0}(_{2,}(?:bB{2,})(B{1,2}-| {2}))*	p	b 1b	<,,>b<,,> <,,>1<,,>b<,,>
+[\\w-]b\\D	n	Aba\nbB	<,,Aba>\nbB
+.{2}	i	_a	<,,_a>
+ aa{2,}	n	-bBBa	-bBBa
+b{1,2}(B*)	p	_ b-- \nA 	_ <,,b>-- \nA 
+ a[]a][^ab]|aa^|[ab](?:|b)(a{2,})+B	n	1	1
+([^a]{0,2}|\n\\-{1,2}1)	n	Ab- bB- 	<Ab,,Ab><- ,,- ><bB,,bB><- ,,- ><,,>
+\\A		Aba A	<,,>Aba A
+[[:alpha:]1]+[\\s]|[^a]?b?	n	bbb	<,,bb><,,b><,,>
+a|1a	n	Ba	B<,,a>
+\\dA(?:_(?:[^]-]{2})(-?b)( {2})){0}|((?:|)(?:)|1)		aBa Aaa1	<,,>a<,,>B<,,>a<,,> <,,>A<,,>a<,,>a<,,1><,,>
+a*	n	a \n__bb aab	<,,a><,,> <,,>\n<,,>_<,,>_<,,>b<,,>b<,,> <,,aa><,,>b<,,>
+.\\w{0}|(b)*	n	baa -a-	<,,b><,,a><,,a><,, ><,,-><,,a><,,-><,,>
+\\waA{2}?		bababab1\nb_\n	bababab1\nb_\n
+a|\\x61		bba	bb<,,a>
+B*		_A_b- _aBB	<,,>_<,,>A<,,>_<,,>b<,,>-<,,> <,,>_<,,>a<,,BB><,,>
+-{0}	n	bb 11aA1bb	<,,>b<,,>b<,,> <,,>1<,,>1<,,>a<,,>A<,,>1<,,>b<,,>b<,,>
+.\\S{0,2}\\y|A	p	1	<,,1>
+[[:digit:]_]|B((-b)?\n\\m{2}1)|.[]a]*?[\\s]		B_1A-	!
+bb(?:\\D(?:a?a*))|((?:B )aB-|[^ab]b*A(\\Za B))		-bAbb Aaa	-bA<,,bb >Aaa
+.\\n{0,2}|b{2,}-\\-[^a]	n	aBaBa-b a  A	<,,a><,,B><,,a><,,B><,,a><,,-><,,b><,, ><,,a><,, ><,, ><,,A>
+(a*?)	w	AA-\n_baBA_ _	<,,>A<,,>A<,,>-<,,>\n<,,>_<,,>b<,,>a<,,>B<,,>A<,,>_<,,> <,,>_<,,>
+((?:|aab{2,})aa[A-b]{0}|-)		aa_b-b-1	<aa,,aa>_b<-,,->b<-,,->1
+.(?:\\d1?(?:a)|(?:\\x611*|  {2,}\\yB)){2}[[:alpha:]1]		aaabb-Abb	<,,aa><,,ab>b<,,-A><,,bb>
+a|\\m.	w	1bbb- _A	<,,1>bbb- <,,_>A
+[A-b]?|b\\n((\\s-)*a{2,}){0}_|(1*Ab(.\\s)|aA\n)*	i	b\nab_aB\n	<,,b><,,>\n<,,a><,,b><,,_><,,a><,,B><,,>\n<,,>
+[[:alpha:]1]*	p	Bbb-bA	<,,Bbb><,,>-<,,bA><,,>
+-()|a *	n	  b	  b
+B[]a]		bb   \na a	bb   \na a
+bb	p	B-_\nbba1b	B-_\n<,,bb>a1b
+ A\\w|1^a	n	\nBbA	\nBbA
+a{0,2}|[[:digit:]_]B{1,2}|\\W\\x61\\y	w	_b  bbb-Bba-	<,,>_<,,>b<,,> <,,> <,,>b<,,>b<,,>b<,,>-<,,>B<,,>b<,,a><,,>-<,,>
+(?:)?	n	\nAbbbaBB\n	<,,>\n<,,>A<,,>b<,,>b<,,>b<,,>a<,,>B<,,>B<,,>\n<,,>
+-?		B-_aaBBaA	<,,>B<,,-><,,>_<,,>a<,,>a<,,>B<,,>B<,,>a<,,>A<,,>
+b\\n	i	aaaaabbb_1	aaaaabbb_1
+((|a*?|[^a]{1,2}?))*?\\W*?|b{1,2}		aabb_	<_,_,aabb_><,,>
+(\\Sb?A[A-b])|(?:\\A){2}		ab-bB	<,,>ab-bB
+.([]a]A?b{2}\\D|( {1,2}\\S\\D|a{0})){2}(?:\\s+)		a1bB\n	a1b<,,B\n>
+B(?:)*|[A-b]{0}|(?:.){2,}\\-?a1		 b	<,,> <,,>b<,,>
+b	w	ab-_a 	a<,,b>-_a 
+\\n(?:\\DB(b{2,}| +)()|)+	i	\n1-_baABAb_	<,,\n>1-_baABAb_
+ba[^ab][[:alpha:]1]	i	  	  
+b		aa b_B	aa <,,b>_B
+.[^ab]|(-{0,2})?[\\w-]{2,}|_{1,2}-?.{0,2}1	n	 _baaba	<,, _><,,baaba>
+b| ??	n	-baA-b_bB	<,,>-<,,b><,,>a<,,>A<,,>-<,,b><,,>_<,,b><,,>B<,,>
+a+(-*?){2}?	p	\n 1abAaaA1	\n 1<,,a>bA<,,aa>A1
+[A-b]{0}?|(([a-z]1[^]-])\\Z){2,}A??(?:b)+	w	AbBa	<,,>A<,,>b<,,>B<,,>a<,,>
+a|-{2,}[a-]+	w	Abaab	Ab<,,a><,,a>b
+(1?())		a\naAa1Ab	<,,>a<,,>\n<,,>a<,,>A<,,>a<1,,1><,,>A<,,>b<,,>
+-[\\s][A-b]{0}(|(.| |a-)(a[A-b])\\w)|B*		1\nabBA1b1b	<,,>1<,,>\n<,,>a<,,>b<,,B><,,>A<,,>1<,,>b<,,>1<,,>b<,,>
+[a-z]{2}a*?11|_	n	bb_b-Aa -b1a	bb<,,_>b-Aa -b1a
+(?:b\\Wa{2,})1	p	a_-Baaa	a_-Baaa
+$[A-b]+		_b1b-a_ b	_b1b-a_ b
+\\s{2,}?a[[:alpha:]1]{0}?|-|\\na{0}?[[:digit:]_]?	i	BbA__1\nb 	BbA__1<,,\n>b 
+\\w|b_{0}	i	ab_ a\na1	<,,a><,,b><,,_> <,,a>\n<,,a><,,1>
+$		_a1B	_a1B<,,>
+1-Ab+|\\w|B{2,}A	n	1b11b	<,,1><,,b><,,1><,,1><,,b>
+B((\\wa){1,2}||)[[:alpha:]1]+a*|(\\M)*		\n1b- _aa11-	<,,>\n<,,>1<,,>b<,,>-<,,> <,,>_<,,>a<,,>a<,,>1<,,>1<,,>-<,,>
+b+?		-A___b1_-	-A___<,,b>1_-
+[a-]{0,2}A	i	\nbbBa-_	\nbbB<,,a>-_
+bb	i	bbB\n-	<,,bb>B\n-
+$ ()|_	n	BBBb bbaA	BBBb bbaA
+(a)\\W?((-B)\\w-(b?[^]-]{0,2}a )){2,}.	n	  -b\naaa	  -b\naaa
+a(b{0}1?){1,2}		1baa1A -ab_B	1b<,,a><,,a1>A -<,,a>b_B
+.		bB_-abb b	<,,b><,,B><,,_><,,-><,,a><,,b><,,b><,, ><,,b>
+\\y	p	abBaba	<,,>abBaba<,,>
+A{0}	p	 ba	<,,> <,,>b<,,>a<,,>
+(?:[[:alpha:]1]\\S{1,2}(a+ {0,2}-*)[ab])|\\Z		aB	aB<,,>
+\\x61\\Sb	n	_aab1ab\n-__	_<,,aab>1ab\n-__
+A{0}	w	-	<,,>-<,,>
+\\-(?:a)|a{2}a		b\naba--b Ba	b\naba--b Ba
+(\\s|-*){0,2}\\M(\\D)+b		AA \naabBb\nBA	AA<,B, \naabBb>\nBA
+[^ab]\\W	p	  bBbAa\nb_b	<,,  >bBbAa\nb_b
+(b{0}-)*|b	n	a	<,,>a<,,>
+(B.{2,}|b( a{2,}|[^ab] +[^]-]+A))a		bBb1bBa_b	b<Bb1bB,,Bb1bBa>_b
+\\Y\\x61	w	aBa	aB<,,a>
+((B{2,}|b{1,2} )+){2}		-\n1a a1-a	-\n1a a1-a
+(A(A *a{1,2}\\A|A|a\\D{1,2})(A|B)||(?:[A-b]{0}A)+()?\\-)[a-z]a		baa\naA\n \n1A	<,,ba>a\naA\n \n1A
+AB(?:B(?:\\s{2}a{1,2}a{2}[a-]?|bB{1,2}A.{0,2}|_)b)	p	\nBBb1\n	\nBBb1\n
+(|)	w	-\nA_a_bbbbb	<,,>-<,,>\n<,,>A<,,>_<,,>a<,,>_<,,>b<,,>b<,,>b<,,>b<,,>b<,,>
+1[^ab]{0}|((?:b)b(?:.{1,2} |\\D[^]-]){2}.)[a-z]		Aaa\n\nAba\n_B	Aaa\n\nAba\n_B
+b|(?:[^a])((b?)||a)1\n|-(?:(_*_)1-|b?[A-b]|1(?:|1b{0,2}|)*)		-Aa\n ba-	<,,-A>a\n <,,b>a-
+.{0,2}|-{0}|\\wba	i	 \nbb\nBaB\n	<,, \n><,,bb><,,\nB><,,aB><,,\n><,,>
+a?(b1|)		bb_bA	<,,>b<,,>b<,,>_<,,>b<,,>A<,,>
+a	i	_ 1\n _Aa-	_ 1\n _<,,A><,,a>-
+\\x61.		-BBaA	-BB<,,aA>
+((?:b{1,2})[^a])|[\\w-]	n	aaaa\n	<,,a><,,a><,,a><,,a>\n
+(?: |1(?:\\Mb+-))		-abBaaaa_	-abBaaaa_
+\\s{2}()B((Ab)?)	i	1a_B aB b-	1a_B aB b-
+_(\\n1A)(\\S{0}){2}A	w	Aab	Aab
+(B)-a|(A)		AaaaAAa_1_	<,A,A>aaa<,A,A><,A,A>a_1_
+[^ab]	i	a-a	a<,,->a
+.[[:digit:]_](?:\\w|)	w	a aa baab	a aa baab
+((?:[]a]a_.{2,}).*)\\-\\x61{1,2}	i	a_-a-b1a\n\na	a_-a-b1a\n\na
+[A-b]*b+	w	_b1 	<,,_b>1 
+$_.*|\\W|[ab]?1*	i	-ab_ ABa	<,,-><,,a><,,b><,,>_<,, ><,,A><,,B><,,a><,,>
+-(?:1\\n+.-)[ab]{2,}|_((A*\\wB?b|-)|a{0,2} AA{0,2}){0}	n	b_a 1\na1 B-	b<,,_>a 1\na1 B-
+(1\\D{2})*	i	1b1 ab  -__	<,,>1<,,>b<1 a,,1 a><,,>b<,,> <,,> <,,>-<,,>_<,,>_<,,>
+^	n	b-b\n1bbA	<,,>b-b\n<,,>1bbA
+a+?	w	b bbAB	b bbAB
+b	w	bab b1	<,,b>a<,,b> <,,b>1
+-a{0}(.(aa{2,})){2,}(a(?:\\W{1,2}|[\\w-]|-b{0}_+)A+?a)|\\Z	w	Ab-A A	Ab-A A<,,>
+a.b{0}(1+b\\n1|b\\A([[:alpha:]1]b{0,2})^|B{2,}(_{2})+ba)?	i	aba  b bb	<,,ab><,,a > b bb
+a		_a	_<,,a>
+$		a aA_-Bb1a_a	a aA_-Bb1a_a<,,>
+(?:[a-]{1,2}(?:))(\\s\\W)*b{0,2}	n	ab_AbBB1b	<,,ab>_AbBB1b
+(\n|)|\\n{2,}(?:[]a]|.{1,2})|A{0,2}1b(){1,2}		\n1aA 1 Aaaaa	<\n,,\n><,,>1<,,>a<,,>A<,,> <,,>1<,,> <,,>A<,,>a<,,>a<,,>a<,,>a<,,>
+\\n\\da|b	w	BaAb1	BaA<,,b>1
+(1||[A-b]){2,}(?:(|b{0,2}[A-b])B.1+|(?:a|)[^a]*)a$	n	B a	<,,B a>
+b\\W*[[:digit:]_]{0,2}\\w	i	 B-1	 <,,B-1>
+a	i	_a-aa bAA	_<,,a>-<,,a><,,a> b<,,A><,,A>
+\\-(?:B[^ab]B(b_)+)a-|(?:\\x61 ?)(?:.b|(?:| |\\Ab1-){0,2}\\Z|)b	n	-_a	-_a
+\\Z		abaa	abaa<,,>
+[^ab]+	w	 b babaA1b	<,, >b<,, >baba<,,A1>b
+(ab[a-z]|)a*A{2,}a|_|.	n	1B_A\nb-_bAb	<,,1><,,B><,,_><,,A>\n<,,b><,,-><,,_><,,b><,,A><,,b>
+\\S{1,2}-|(bA[[:alpha:]1]{0,2}|\\n*|(|\\D{0,2}$-B?|A)){1,2}\\-a*	w	 a-	 <,,a->
+(?:){2}(\\s[[:alpha:]1]{0})b?	p	bbA b  bAbbb	bbA< ,, b>< ,, >< ,, b>Abbb
+(\\Y)	i	aaB	a<,,>a<,,>B
+_		a\nAa	a\nAa
+a_{0}|()a.{0}b{2,}		Bb-ababB__b	Bb-<,,a>b<,,a>bB__b
+a|(\\D\n*|(| a{0,2}|\\WB)[^ab]{0}| ([^]-]))-{0,2}(.){0,2}b	p	1Aaa-b	1A<a,,aa-b>
+((?:)a)+a+?|[]a]{0}[^]-]	i	bbB\nb1b\nAab	<,,b><,,b><,,B><,,\n><,,b><,,1><,,b><,,\n><A,,Aa><,,b>
+\\Y|-.{1,2}|.{2,}\\s-	p	 -Aa_B_b	<,,> <,,-Aa><,,>_<,,>B<,,>_<,,>b
+(?:)b|-*|(\\m.)([\\w-]a+|\\s1-|)b	i	A-ba_-b	<,,>A<,,-><,,b><,,>a<,,>_<,,-><,,b><,,>
+\\s((?:a\\na{1,2}b|[a-]{0}-b*|1\\SB)_a).{1,2}|[^ab]aa[\\w-]|A		aB_a-aabb_	aB_a<,,-aab>b_
+B[\\s]|ba	i	Aa	Aa
+b{0,2}	n	a1Ba a1b	<,,>a<,,>1<,,>B<,,>a<,,> <,,>a<,,>1<,,b><,,>
+A{1,2}|b_.a	p	aaA1_BabbB	aa<,,A>1_BabbB
+-\\S|[a-]{1,2}|[ab]	i	Baabbb1aB	<,,B><,,aa><,,b><,,b><,,b>1<,,a><,,B>
+[A-b][^ab]	w	a1b\n_a_b	<,,a1><,,b\n>_<,,a_>b
+ +a|_|a{0}		b_a_	<,,>b<,,_><,,>a<,,_><,,>
+a		_\naaA_	_\n<,,a><,,a>A_
+a*	n	bA_ 	<,,>b<,,>A<,,>_<,,> <,,>
+\\D?	p	b1\n1	<,,b><,,>1<,,\n><,,>1<,,>
+1	n	AbAaa\naba1b	AbAaa\naba<,,1>b
+.		baa	<,,b><,,a><,,a>
+\\S	w	\n-Aab1	\n<,,-><,,A><,,a><,,b><,,1>
+b{0,2}(()_+\n){0}	w	aa	<,,>a<,,>a<,,>
+a\\s{2}(?:-b[^]-]_).|(b?.){0}.+b{2}		bba_aa \na	bba_aa \na
+A{0,2}	p	bb-bb1--  	<,,>b<,,>b<,,>-<,,>b<,,>b<,,>1<,,>-<,,>-<,,> <,,> <,,>
+(b+bb)		aa-aab1Ba\n	aa-aab1Ba\n
+^[\\s]	n	b_A_-abA11	b_A_-abA11
+b\\W*?(?:.[^ab]|b)	p	b \nBb_b-A	b \nBb_<,,b-A>
+(?:-1|(_{1,2}a{2}-|\\-?))(_(b+?B1)){0,2}?	p	b 1aBB\nb	<,,>b<,,> <,,>1<,,>a<,,>B<,,>B<,,>\n<,,>b<,,>
+(.b(?:b{2,})?|[a-]+(?:[ab]?)|(?:|\\Y\\nb?b|1Ba??\\d{0}?)b{0})	p	BAab	<,,>B<,,>A<ab,,ab><,,>
+B([a-]{2})-|((bb|_)b||A(-{1,2}1 _|1))*		B	<,,>B<,,>
+a?(?:(b)_){1,2}	p	\nAa\naa	\nAa\naa
+(?:\\d{2}[ab][^]-]+?(a[a-] ))[ab]*|a_??A*?b	w	bAAA-bb\nab	bAAA-bb\n<,,ab>
+[^ab]?a|[ab]{0,2}A+\\n	p	a b-BAb1B _a	<,,a> b-BAb1B <,,_a>
+a1[\\s]{1,2}b| | {0}\\x61\\w	w	abBBAa\n\nbb	<,,ab>BBAa\n\nbb
+((\\s))[a-]*a??[A-b]		b _\nABb_BA	b< , , _><\n,\n,\nA>Bb_BA
+[A-b](?:(Ab|.{1,2})|\\-)\\S{0,2}	p	ab-a B	<b-,,ab-a> B
+[A-b]	p	ba\nababa1\n	<,,b><,,a>\n<,,a><,,b><,,a><,,b><,,a>1\n
+(bb{2,})(([\\w-]b-1|| Aa\\s{2})[a-z])?[[:alpha:]1]|a	i	1 -Abb\naBb	1 -<,,A>bb\n<,,a>Bb
+((A[^]-]){1,2}(?:a))b|(?:(-_1{1,2})||)[ab]{0}(|){1,2}([ab]*)	w	baba_aaabaB	<,,baba><,,>_<,,aaaba><,,>B<,,>
+a{1,2}	n	A11_-BAba\nb	A11_-BAb<,,a>\nb
+a{2,}	n	-Bba	-Bba
+ b|a{2,}ba|(\\s)A	i	  a_a\n_A	 < ,, a>_a\n_A
+[\\w-]|\\A	n	a	<,,a>
+aB	n	 1A-A_	 1A-A_
+\\w[\\w-][^]-][^a]	i	A-Bb-ab-a_a 	<,,A-Bb>-a<,,b-a_>a 
+a		-Aba11a __Bb	-Ab<,,a>11<,,a> __Bb
+\\Ya	n	aab-	a<,,a>b-
+a(B{1,2}(|\\Z[\\s]|_{0} {1,2}[\\s]*))[\\w-]{2}|A|[[:alpha:]1]A	p	1a Baaa -b	1a Baaa -b
+\\S+?	w	aba111 	<,,a><,,b><,,a><,,1><,,1><,,1> 
+1		b	b
+a|a?a 		bABa	bAB<,,a>
+ ?		a	<,,>a<,,>
+b		-b_-	-<,,b>_-
+[[:alpha:]1]*|b{2}a(?:aa{0,2})+|a(\\SaB{2}\\n|\\W(?:-1|))		a1aaB1BBb_a	<,,a1aaB1BBb><,,>_<,,a><,,>
+a_?B{2,}| b{2,}	p	Bb 	Bb 
+\\d*1 |a?|_+		abB- Aaab\n	<,,a><,,>b<,,>B<,,>-<,,> <,,>A<,,a><,,a><,,>b<,,>\n<,,>
+1*|b	i	ba_A	<,,b><,,>a<,,>_<,,>A<,,>
+_{0,2}((\\-)||(b){2,}.(\\mA|1_[\\s])+){2}ba	n	\nbaa1-ab	\n<,,ba>a1-ab
+\\D{1,2}a(?:(\\x61-b[^a]|\\AB{2,} .|\\M){0}.(?:-|))|b	i	-_AA_bAa 	<,,-_AA><,,_bAa> 
+(b(b*\\d)(?:1{0,2})|)\\n{0}b	i	a1 a_b_aaAbA	a1 a_<,,b>_aaA<,,b>A
+[a-]\\D		b A-b\nBA	b A<,,-b>\nBA
+[\\s]\\A|(?:[A-b]?\\D+(-){2,}){0}b{1,2}		B-1a-	B-1a-
+(.{0}(a\\n1{1,2}b){0}\\-)[^]-]{1,2}		_	_
+_b*|(_)(()(?:1{1,2}[^]-]){2}a)[^]-]B|\\x61{2,}[^a]+		bB__1bbabab	bB<,,_><,,_>1bbabab
+[ab]([^a]{1,2}_1+[^a]?|){2}		a1	<,,a>1
+()	n	_ab baa-b	<,,>_<,,>a<,,>b<,,> <,,>b<,,>a<,,>a<,,>-<,,>b<,,>
+((){2,}\\-)1{0}?.[^ab]?|.|(a{0}?)a[a-]a	i	b b-B	<,,b><,, ><,,b><-,,-B>
+B*		bB	<,,>b<,,B><,,>
+bb{0}.	w	_b1aaAbb	_<,,b1>aaA<,,bb>
+a*[\\s][ab]+|b	i	bBAaBbA	<,,b><,,B>Aa<,,B><,,b>A
+a?|\\s|B[[:alpha:]1](?:[\\w-].{1,2}(?: | ) )-{2}		aBb_baa	<,,a><,,>B<,,>b<,,>_<,,>b<,,a><,,a><,,>
+([a-z]{0}-)*	p	1A1b_b	<,,>1<,,>A<,,>1<,,>b<,,>_<,,>b<,,>
+b|_*?|\\s.*A	n	A _ a\n	<,,>A<,,> <,,_><,,> <,,>a<,,>\n<,,>
+\\Y[\\s]?	n	 Bab- b	<,, >B<,,>a<,,>b-<,, >b
+B[]a]A{0}		bba	bba
+\\d{1,2}[[:alpha:]1]{1,2}		  AbBbbab	  AbBbbab
+_{1,2}[]a]*|b([^ab]{0}|\\n+\\WaA|(_?[ab]||.\\w*)A)*b{2}[]a]|a		b\nba-b	b\nb<,,a>-b
+(?:[\\w-](A*1){1,2}) 		\na_A _b\n	\na_A _b\n
+(?:a[a-]11{1,2}){0,2}(?:\\W-{2,}|)	p	bbb11 aA1-b	<,,>b<,,>b<,,>b<,,>1<,,>1<,,> <,,>a<,,>A<,,>1<,,>-<,,>b<,,>
+((aa.|-{0,2}Baa{0,2}|a-?).{0}|[[:alpha:]1]a|(b|aa_ |)*){2,}	n	1B_ bbb1	<,,>1<,,>B<,,>_<,,> <,,bbb><,,>1<,,>
+(\\MAba{1,2})_((b?b))b{0,2}|[^]-]{0}	w	bb -A1a b	<,,>b<,,>b<,,> <,,>-<,,>A<,,>1<,,>a<,,> <,,>b<,,>
+[ab]{1,2}[ab]	w	a a_ba-	a a_<,,ba>-
+ |a|(\\W|[^a]a(-a)|(?:A_{2,}_){1,2}a{2,})[a-][\\w-]	n	--a \naabaaab	<-,,--a><,, ><\n,,\naa>b<,,a><,,a><,,a>b
+\\D*(?:|.*|1){2}b{0,2}.		_-b_ bbab-	<,,_-b_ bbab->
+()*A|\\A{0,2}[A-b]* .?	w	 BAbB_b 	!
+(?:(1.  {0}||\\s1 B*).??(b{0} )+)\\-{2,}a|\\sa	n	ab -B a1a	ab -B<,, a>1a
+\\d.*		1Ba_  aa\n B	<,,1Ba_  aa\n B>
+b{0,2}b	n	bab- -b	<,,b>a<,,b>- -<,,b>
+\\Sa1		ab-ab1bb-a1	ab-ab1bb<,,-a1>
+\\-		a\n\na_ab	a\n\na_ab
+(?:){0}(){2,}[a-z]+	w	\n a	\n <,,a>
+[[:alpha:]1][^ab]		b-bB-	<,,b-><,,bB>-
+_(?:(a|\\s|b{0}A[ab]{2}[[:digit:]_])^)|_	p	1_\nba Aa-_	1<,,_>\nba Aa-<,,_>
+[[:digit:]_]{0,2}b+?(a{0}?\\x611)|(a[\\w-])()	n	aaaa B bA_b	<,aa,aa><,aa,aa> B bA_b
+a_(a{1,2}a|\\M\\Y{2}|(\\w))|(\\S)()|.{0}a{2}(\\n)[^]-]	p	1\n1B bb \na-_	!
+a		\nb-a1\n	\nb-<,,a>1\n
+B[^ab]+_|[^ab]^1b{1,2}|(_B)	n	B -aabBbAa-	B -aabBbAa-
+([^ab](a1*|1b){0,2}B?1)	w	b	b
+[A-b].{0,2}	w	ab	<,,ab>
+b?|[ab] b|_?[^ab]a	p	-bbbbaa	<,,>-<,,b><,,b><,,b><,,b><,,>a<,,>a<,,>
+a|b|_{1,2}-1[\\w-]	i	Ab\nbb\nba a\nb	<,,A><,,b>\n<,,b><,,b>\n<,,b><,,a> <,,a>\n<,,b>
+.+?\\m	n	\nb-A b\n\n1b-a	\n<,,b-><,,A >b\n\n<,,1b->a
+b(?:(?: 1a+a){2}b(1a[\\s]){2}[^ab]| {2}|-)|\\S|\\D{0}a	w	_b	<,,_><,,b>
+a\\x61b*	n	_aA1b	_<,,a>A1b
+(){1,2}(\nB{2}){0,2}?	i	 bAaba	<,,> <,,>b<,,>A<,,>a<,,>b<,,>a<,,>
+((\n{2}A.{0}1)a)|b( b)+ |.	i	-1b\n\n ab _b	<,,-><,,1><,,b><,,\n><,,\n><,, ><,,a><,,b><,, ><,,_><,,b>
+a\\n(?:(?:ab?a\\d*)|( +)*|)	w	ba\n\n	b<,,a\n>\n
+B{0,2}	n	ab_	<,,>a<,,>b<,,>_<,,>
+b|(\\y[A-b]{0,2}1B)1	i	_\n\n-ba_\nbbab	_\n\n-<,,b>a_\n<,,b><,,b>a<,,b>
+-a((B[\\s])1)	w	\nb 1AbBA	\nb 1AbBA
+\\d	p	 Bb_\nb_	 Bb_\nb_
+.{0}	p	1a	<,,>1<,,>a<,,>
+(?:bb??)(-{2}?)((_+-{1,2}))	n	AbBAbb\n	AbBAbb\n
+A?B|AB((?:A1|bb{2}AA|ba){1,2}B[[:alpha:]1]*)		 aB-a	 a<,,B>-a
+-[ab]\\W{1,2}[^ab]|(?:)+_{0}	i	b1	<,,>b<,,>1<,,>
+ba((?:)([[:digit:]_]-|b){0}|(?:[[:alpha:]1]*-|A1|){0,2}){2,}		abBaBa	abBaBa
+(\\m[]a])\\WA\\-{2}		bbBa1	bbBa1
+[A-b]1|b	n	baaB	<,,b>aaB
+[\\w-]a		a-a_a	a<,,-a><,,_a>
+A(?:)aB{0}		A\n11	A\n11
+\\M1[a-]	p	aa \nb	aa \nb
+(B|^)?- |.[a-]*|Aa()[^]-]{1,2}		-b\nBBb\nbaa	<,,-><,,b><,,\n><,,B><,,B><,,b><,,\n><,,baa>
+_.|-.{2}A|a\\S\\-(?:\\sA()+(a|a{2,}A{2,}))	p	b	b
+a|A{2,}|1{2}	p	-a_	-<,,a>_
+.	i	 ab-ba1	<,, ><,,a><,,b><,,-><,,b><,,a><,,1>
+[a-]{0}((A+)*).|(_{2,}|)a(?:-)		ab_\n\n\n1	<,,a><,,b><,,_><,,\n><,,\n><,,\n><,,1>
+\\n\\n\\S\\Y{0}?|(|[[:digit:]_]{2}?|(?:\\n))|_[^ab]	p	bbB	!
+(a+\\w{2,})	w	-aa_b	-<aa_b,,aa_b>
+b		 bBaa b	 <,,b>Baa <,,b>
+(?:|.\n.|aa- ){1,2}	p	a\n\nBBbb\nb--	<,,>a<,,>\n<,,>\n<,,>B<,,>B<,,>b<,,b\nb><,,>-<,,>-<,,>
+(b{0,2}(b?|1{0}))[[:alpha:]1](b)_{1,2}	p	B-_aba1 \n	B-_aba1 \n
+[^]-]|b\\D(?:){2,}|1{0,2}	p	abBbb-\nbb	<,,a><,,bB><,,bb><,,>-<,,>\n<,,bb><,,>
+B	i	1- b	1- <,,b>
+()_{2}_|.- 	w	-a	-a
+\\s{2}		babB bb	babB bb
+bB?[ab]|[^]-]{2,}	n	Ab - a_a_\nab	<,,Ab >-<,, a_a_>\n<,,ab>
+(.)	p	_\nb-_b	<_,,_>\n<b,,b><-,,-><_,,_><b,,b>
+aa		b1B1aaabb ab	b1B1<,,aa>abb ab
+B*|.{2}((a||.)[^ab]){0,2}1*b?	p	a1	<,,a1><,,>
+()+_+([[:alpha:]1])|[[:digit:]_]		bBAb-a_B\n	bBAb-a<,B,_B>\n
+1\\n{0,2}|(?:bb{2}A{1,2}(?:-{2}?B1||BB{0,2}Ab{2}){2}){0}		b_-bab_	<,,>b<,,>_<,,>-<,,>b<,,>a<,,>b<,,>_<,,>
+a	i	1aa-a_AA	1<,,a><,,a>-<,,a>_<,,A><,,A>
+()|\\-(?:.{2,}[\\s]|^a\\s+\\w{1,2}){2}b{1,2}		1-b	<,,>1<,,>-<,,>b<,,>
+a		_11	_11
+1b[^]-]		A1b\nab	A<,,1b\n>ab
+ (\\n)1a|_	w	aaaBBBBbB	aaaBBBBbB
+\\-\\Da|a		aBA1aaa_b	<,,a>BA1<,,a><,,a><,,a>_b
+B{0}[]a]1{2,}\\Y|[[:alpha:]1]{1,2}|a?	n	-BB	<,,>-<,,BB><,,>
+\\x61(b{2})*a[a-z]|()*?()(?:[[:alpha:]1]*){0}	p	ab-B-a\nbb	<,,>a<,,>b<,,>-<,,>B<,,>-<,,>a<,,>\n<,,>b<,,>b<,,>
+-+\\S+b|(\\s{0}a*)a{2}( |a)[a-z]|\\s	w	aB 1a-a-aaa	aB<,, >1a-a-aaa
+\\Y(?:1|()|[\\w-] (-_{2}Bb|b+)+)|.b.{2,}		B1bbaa	B<,,1bbaa>
+\\x61b{0,2}[A-b]|-{2,}	w	Ab	<,,A><,,b>
+(\\n)\\S|\\da|(||[A-b]{2})+(_{2,}|a{1,2})\\W		1	1
+a.		_abb_	_<,,ab>b_
+[]a]|a\\n(?:( \\d1){1,2})a|a	i	aaa_ba- b	<,,a><,,a><,,a>_b<,,a>- b
+ {1,2}\\w{2,}()a?|.|()aA?((_B{0}) {1,2}b)*	p	bba ab	<,,b><,,b><,,a><,, ab>
+a|a| 	i	  1_A	<,, ><,, >1_<,,A>
+()		bbab	<,,>b<,,>b<,,>a<,,>b<,,>
+\\y\\w[^a].	n	bb 1 1b	<,,bb ><,,1 1>b
+b[a-]	n	aaBbBba1ba	aaBbB<,,ba>1<,,ba>
+a	i	 aabBa_aa\na	 <,,a><,,a>bB<,,a>_<,,a><,,a>\n<,,a>
+[\\w-]|a*[\\w-][\\w-][^ab]{0,2}		_aa-1a	<,,_a><,,a-1><,,a>
+.{0}((\\-|\\-\\Y)(Ba)([A-b]1+)\\m|a{2})[^a]\\y|1	p	aaBa_1_aA 1	aaBa_<,,1>_aA <,,1>
+1		1	<,,1>
+()b{2}	w	bbaabb\n	<,,bb>aa<,,bb>\n
+a{2,}_ (_+1{0})	w	 -_b-\nA	 -_b-\nA
+ +|bA[a-]{2,}B|a{0,2}	w	abAA-	<,,a><,,>b<,,>A<,,>A<,,>-<,,>
+B(?:$)[\\w-](b?\\m[^a]|a)*|\\n?		b\nB_b_\nbbb	<,,>b<,,\n><,,>B<,,>_<,,>b<,,>_<,,\n><,,>b<,,>b<,,>b<,,>
+_|b{0,2}	w	bbbbbb	<,,bb><,,bb><,,bb><,,>
+.|\\y	p	1B-b	<,,1><,,B><,,-><,,b><,,>
+ (?:\\WB[a-]|())	n	a \n b_abbb	a<,, >\n<,, >b_abbb
+[^a]|A{1,2}	w	_b_111a_	<,,_><,,b><,,_><,,1><,,1><,,1>a<,,_>
+[[:alpha:]1]{1,2}(?:([^]-]a[]a]-|.|\\m )1-{2}?[a-]{0}){2,}b		_A	_A
+(?:)[A-b](A_)*([^]-]a{0}b*([a-]{0}A{0}|B+a^)+|(b+\\mA[]a])|)	w	aaAbBb-bbaa	<,a,aa><,b,Ab><,b,Bb>-<,b,bb><,a,aa>
+(( [[:digit:]_]+[^]-])\\-){0,2}(?:.{1,2})|b*a|b		Babab-1	<,,Ba><,,ba><,,b-><,,1>
+\\w{0}|(a)|$	p	-aAB	<,,>-<a,,a><,,>A<,,>B<,,>
+a|[[:digit:]_]	p	a1-abB 	<,,a><,,1>-<,,a>bB 
+\\s|-.|^	i	\n	<,,\n>
+([[:alpha:]1]*||1{1,2})A-(_{2})	n	a1abb-1A	a1abb-1A
+b		abab-a	a<,,b>a<,,b>-a
+ 	w	abB-a1b- bb1	abB-a1b-<,, >bb1
+\\w*(?:)| *(-{2}\\AB+)[]a]?b	i	\n1b-	<,,>\n<,,1b><,,>-<,,>
+[\\s]a|\\s|[[:alpha:]1].{2,}[ab]{1,2}		bBb1Bbb_aa-	<,,bBb1Bbb_aa>-
+\\n*1		ba1BaaBa1b__	ba<,,1>BaaBa<,,1>b__
+\\W{0}|.{0}?b-	w	  -bAba	<,,> <,,> <,,>-<,,>b<,,>A<,,>b<,,>a<,,>
+[a-z][\\w-]{1,2}?|[a-]{1,2}\\w{2,}[\\w-]|(1*(?:)\n)bB{2,} ?		bb 1abbb\n b_	<,,bb> 1<,,abbb>\n <,,b_>
+-(a||.(a-))\\M|(\\M|b)?.(a)-|(b)((a{0} |AAb)A-|b{2}b{0,2}){0}	n	 bb	 <,,b><,,b>
+(b{0,2}|)(\\-)	w	- 	<,-,-> 
+\\x61(\\x61(-{0,2})){0,2}|[\\s]BaA+|b	n	abB_b\n_aaA-	<,,a><,,b>B_<,,b>\n_<a,,aa>A-
+.|a	p	aB\nBB	<,,a><,,B>\n<,,B><,,B>
+ 	p	1_bb	1_bb
+a{1,2}?[a-z]|-([ab](1.*)|a\\w{0,2}a{2,}?A{0})[[:digit:]_]{0}	p	bbab-ab_ 	bb<,,ab>-<,,ab>_ 
+-{0,2}[^ab]	w	--aB	<,,-->a<,,B>
+b	w	_b bB1aB	_<,,b> <,,b>B1aB
+((  {0,2}B+A+)A|_?.(|-|){0}|(?:.a\\S|\\Z[ab]))	i	bA _1Bb	<b,,b><A,,A>< ,, ><_1,,_1><B,,B><b,,b>
+.{1,2}	n	aA-\n 1bbbab	<,,aA><,,->\n<,, 1><,,bb><,,ba><,,b>
+b*_{0,2}\\D{2}	p	bb BABb	<,,bb B><,,AB>b
+\\y[^ab]?b(a(|A\\wB)a\\m||(b{0,2}||bb)-\\D*)		b1  aBb1 	<,,b>1  aBb1 
+.(?:)|()|(\\n(aa{0})|-1+a{1,2})+(.)	w	A	<,,A><,,>
+(([\\s]|b__{1,2})(|b_)){1,2}-*		bbABBa\na ba1	bbABBa<\n,\n,\n>a< , , >ba1
+-+|Aa*(_)		-bb_bb\n1- 	<,,->bb_bb\n1<,,-> 
+-b{0,2}	p	baaA1-a	baaA1<,,->a
+(?:B|[a-z].){0,2}|.		bA1b1_	<,,bA><,,1><,,b1><,,_><,,>
+\\S$		A	<,,A>
+[^]-]{2}( ?){2}1{0,2}[a-]		ab-aab 	<,,ab->aab 
+()^		bb-b_1a	<,,>bb-b_1a
+B	n	a-_a1baabaab	a-_a1baabaab
+()+?(?:(?:\\y-?)+[^]-]{0,2}B){2}|\\S	p	-aaa\n	<,,-><,,a><,,a><,,a>\n
+b|(a(|_b |a){0,2}){0,2}a(_ ||)		b_\nb_	<,,b>_\n<,,b>_
+[\\w-]	i	a\n1baa\nb_aA	<,,a>\n<,,1><,,b><,,a><,,a>\n<,,b><,,_><,,a><,,A>
+(  (?:\\W{0,2}[a-]){2}?-|a1{0})		bb_1aba11a-1	bb_1<a,,a>b<a,,a>11<a,,a>-1
+.{2}		1b__a	<,,1b><,,__>a
+[A-b]{0,2}b(A|(?:[]a]{0}A)A()( )|())|1[A-b]|A\n	n	aa 11 bb-BAb	aa 11 <,,bb>-<,,BAb>
+a?A? |B-		-\na1a	-\na1a
+([ab])|a$_A		a_a 	<a,,a>_<a,,a> 
+(B{2}|( )(?:b_)a).(a|B)|.\\W(?:(-|.|b )*)|.{0,2}-\\Db		BaAa 	BaA<,,a >
+[\\w-]{2}?.|[a-z]A{1,2}	n	aaa1a	<,,aaa>1a
+\\w{2,}\\A		ab\n\nAbB	ab\n\nAbB
+ a(?:[^a][a-z]||b)	n	b1\n1b\nbbbb	b1\n1b\nbbbb
+b?(()|\\-(b{0,2}ba\\d{0}) ){0}|[^a]a	p	 b\n1 ba	<,,> <,,b><,,>\n<,,>1<,,> <,,ba><,,>
+b(?:|b?\\D-{0}|[[:alpha:]1]{2,}?bBb{2})	n	 bbB1_B	 <,,bbB>1_B
+1{0,2}[\\w-]+		a-ba babaa	<,,a-ba> <,,babaa>
+a	p	ba	b<,,a>
+-| 	i	bA-a-a	bA<,,->a<,,->a
+()	n	b	<,,>b<,,>
+([\\s]*(a*_BB{2})(?:1* {1,2}b)[ab]|B{1,2}-)[[:digit:]_]a|\\s		\na1b	<,,\n>a1b
+\\-1b|B?	n	a	<,,>a<,,>
+b[a-z](|)*B		bBAa\n-\n	bBAa\n-\n
+b((1+\\m)).?|(.)	w	Abb	<,,A><,,b><,,b>
+\\x61{0,2}	w	_a _aB\n aBB	<,,>_<,,a><,,> <,,>_<,,a><,,>B<,,>\n<,,> <,,a><,,>B<,,>B<,,>
+A-1|a{2}b+()?A{0}	p	_Aab\n_aabA	_Aab\n_<,,aab>A
+[^]-]?(a.{0} .)|_|(\\S)(?:[^ab]a{2})?(a|a(a)[^]-]\\w){1,2}		BbAbaa	BbA<,b,baa>
+-{0}|b	n	Bbbba\n-	<,,>B<,,b><,,b><,,b><,,>a<,,>\n<,,>-<,,>
+a{2}_( Ba)B	w	ab---a	ab---a
+a{0,2}(?:-b(\\M)|(a{2,})(?:b?B))	n	AbBb-BaBB 	AbBb-BaBB 
+[]a]{1,2}\\Y	i	-b\nab _1 bBB	-b\n<,,a>b _1 bBB
+a*bA		aab	aab
+_{2,}.(A\\n*)[a-]		1_ b-b\n 	1_ b-b\n 
+1\\s*(?:|(?:a[\\s]a)bB{2}|a{0,2}\\-){0,2}	p	b1 aab\n-_	b<,,1 >aab\n-_
+\\ma(?:b[^]-]||(?:b{2,}){0,2}?(b)[ab])(?:b[ab]{2})|_b		\nAb_a_bA aB	\nAb_a<,,_b>A aB
+A{0}\\W	n	a1a_1b1 bbb	a1a_1b1<,, >bbb
+1(.){0}?_{2}		b	b
+(\\w.{2,}\\m)	w	a babBA aA	<a babBA ,,a babBA >aA
+[A-b]ba|(b(aa{2,})(ab{0}b?b)[^a]{0,2}||[ab]_){2}	p	\naBbb	<,,>\n<,,>a<,,>B<,,>b<,,>b<,,>
+[^]-]|[A-b]^(|b{1,2} (?: ).{1,2}?|)|b\\w{0}1([a-]+|)??		1\n1 bbbbb	<,,1><,,\n><,,1><,, ><,,b><,,b><,,b><,,b><,,b>
+\\s+		 1a_a	<,, >1a_a
+.[[:digit:]_](?:)	w	b-babB-a ab_	b-babB-a a<,,b_>
+_1\na	n	Aa_ -\n bb__	Aa_ -\n bb__
+\\wb-+1+		_aaa bBbBb	_aaa bBbBb
+\\d((A \\s.)*?(?:)|- ?){0,2}a	w	b	b
+_?		_ -ba	<,,_><,,> <,,>-<,,>b<,,>a<,,>
+a	p	aa\nba	<,,a><,,a>\nb<,,a>
+a((?:[a-]A|b[a-z])??(?:1a-{0})|)		-a_\naa_A\n	-<,,a>_\n<,,a><,,a>_A\n
+(())?(?:B[\\w-]bA)	i	\n1B \nab	\n1B \nab
+(?:)	n	a_b	<,,>a<,,>_<,,>b<,,>
+(a|(b\\n)b){0,2}		Aaa	<,,>A<a,,aa><,,>
+(?:|\\n(?:\\S*B*\\-|B1$|\\S?[a-]))\\x61[^ab]{0}	n	 ab1	 <,,a>b1
+\\n(?:){1,2}		 b-b 1b\n	 b-b 1b<,,\n>
+A(_aa|\\M(_+1\\Z){0})(1)|a{2}\\d|.{1,2}		1a_a_\n1	<,,1a><,,_a><,,_\n><,,1>
+[^a]		-a\n1a-abab-	<,,->a<,,\n><,,1>a<,,->a<,,b>a<,,b><,,->
+(( )+)		A\nB\nA_	A\nB\nA_
+\\D(\\W){2,}((.{2}A)|B)(.)	p	 baaA \n\n-	 baaA \n\n-
+-\\Z{1,2}[A-b]	w	aab b __a\n	!
+b*(?:)*|B|[\\w-] 	n	aabb_b\nb\nAb	<,,>a<,,>a<,,bb><,,>_<,,b><,,>\n<,,b><,,>\n<,,>A<,,b><,,>
+[^]-]{0}	i	\nB-A	<,,>\n<,,>B<,,>-<,,>A<,,>
+(?:.)*_.\\S	p	\nabbb_ _aa1	\n<,,abbb_ _aa>1
+b{1,2}a	p	\nBb-Bba	\nBb-B<,,ba>
+a|_\\s+?ba	w	 aa	 <,,a><,,a>
+[A-b]|a{2}	n	aa_	<,,aa><,,_>
+b(|[\\s]\\W[[:digit:]_][\\w-]|\\S\\mb){2}		-a-bb -	-a-<,,b><,,b> -
+a?\\d+()*|[]a]|-\\w	i	b-11b1aa1	b<,,-1><,,1>b<,,1><,,a><,,a1>
+b{2,}	n	A- _-b   	A- _-b   
+\\n(?: {0,2}(\\D{2}[a-]{0,2})())		A 	A 
+\\W	p	_b\n_baa1b	_b<,,\n>_baa1b
+((?:){0}1|a[^]-]|)b|.		a	<,,a>
+(?:([ab])*-|\\D\\y1[^]-]|())+[A-b]	n	aa-_aBba  	<,,aa-_><,,a><,,B><,,b><,,a>  
+.	w	a-\nAbBb	<,,a><,,-><,,\n><,,A><,,b><,,B><,,b>
+._[]a]	p	_\n	_\n
+b	w	_b A b	_<,,b> A <,,b>
+$*|[]a]*B{1,2}		Ab __b  b	!
+B{0}\\x61.		A-aB	A-<,,aB>
+b(.\n|1(1[a-]\n[a-]|){1,2})(a1|){2}()	w	b1-B_--\nb	<1,,b1>-B_--\nb
+b{2}\\Za{0,2}(?: {0,2}?(?:[^a])a){0,2}|[[:alpha:]1]\\x61	n	Baab	<,,Ba>ab
+.|(?:_{0,2}(?:-{0,2}.{0}a?b{2})|)([^a](.1|a{0}. )+)*	w	abbbabaA	<,,abb><,,b><,,a><,,b><,,a><,,A><,,>
+\\M{0}b(A_+\\Wa| {1,2}\n{1,2}\\d{0}a){0,2}	i	a a	!
+b	w	1aaB1bbaa A	1aaB1<,,b><,,b>aa A
+(?:A+\\s(\\W?){0,2}a|\\-A{0,2}[]a]\\s)b{2,}(){0,2}\\x61	n	_- b	_- b
+.	i	bb1	<,,b><,,b><,,1>
+.B{0}	w	aBa1b	<,,a><,,B><,,a><,,1><,,b>
+(?:B)a\\Z(?:Bb{0})|(?:()){2,}B	i	abb\nbBAbb_ab	a<,,b><,,b>\n<,,b><,,B>A<,,b><,,b>_a<,,b>
+[a-z]+\\s{1,2}		bb_abAa	bb_abAa
+(A(?:|A|[^ab]*)a|(\\D*?|A\\-bA|a{0,2}[a-z]\\S\\n)A)+^{2,}?		 	!
+(){2,}	w	baa	<,,>b<,,>a<,,>a<,,>
+[]a]		-_baAaa A-1	-_b<,,a>A<,,a><,,a> A-1
+B\\x61\\dA|(?:[ab])1|.()\\n*(\\y{2,}(a*?)*|.A)	p	Bb 1a  	!
+a((a+)b)	p	B\na	B\na
+b	n	a--_b bbbA_	a--_<,,b> <,,b><,,b><,,b>A_
+(){2,}		aa ba_bab_	<,,>a<,,>a<,,> <,,>b<,,>a<,,>_<,,>b<,,>a<,,>b<,,>_<,,>
+.[a-]?		AaBb	<,,Aa><,,B><,,b>
+\\-(\\d{2}).		_1 \n	_1 \n
+\\y{0}.{2,}a\\D	w	Aa\nabb\n	!
+_[a-]_()| |[^]-]\\M	w	-a-_\nba	-<,,a>-<,,_>\nb<,,a>
+b{0}.{2}|\\Y*b|\\D	p	b_bb_a\n	!
+.(|(?:- {0,2}a|b_aa)(ba {1,2})|(b[^ab])b*\\x61b*)?(A*)	i	a\n\nb	<,,a><,,\n><,,\n><,,b>
+[A-b]{0,2}|(?:(a1{2,}|-{1,2}\\yaa*)( +)B)|-^.		bb ba	<,,bb><,,> <,,ba><,,>
+(A|[a-z][A-b][a-]b{2,}){0,2}\\x61?	p	---B	<,,>-<,,>-<,,>-<,,>B<,,>
+[]a]\\s		aBa-bbba-AA	aBa-bbba-AA
+.a_{2}-|(\\x61*)	p	b	<,,>b<,,>
+(?:\\n|a)[a-z]	i	babb_BBA1	b<,,ab>b_BBA1
+[\\w-]|(?:b[[:alpha:]1])A{1,2}.?	p	a1_baa_	<,,a><,,1><,,_><,,b><,,a><,,a><,,_>
+([a-]{0}(_-{2,}-{0,2}\\m)_+\\w+){2}b-|\\Y(?:-b{0}|A)|a?	n	1b1a aa	<,,>1<,,>b<,,>1<,,a><,,> <,,a><,,a><,,>
+b[\\s]{0,2}|b()1{0}_|ba		aaaBAB\n-aa	aaaBAB\n-aa
+(-{0,2}A(-b|\\d{2,})|)*\\SB	p	 	 
+[a-]*|a+\\S{0}-*?b		Bbab1\na	<,,>B<,,>b<,,ab><,,>1<,,>\n<,,a><,,>
+-{2,}|b\n{1,2}|a	n	1b _a\n-	1b _<,,a>\n-
+ 1--|b{0,2}.|(A.|\\dbA(b[A-b])|\\S (-))[[:alpha:]1]b*		\naab	<,,\n><,,a><,,a><,,b>
+(b\\wb|(\\d|\\n_{1,2}){0}(B^))b|(B*1|\\x61{1,2}b)+	p	aa B-aa	aa B-aa
+a		-a	-<,,a>
+(?:.A{0}|(?:A{0,2}\\W+)(b))1{0}-B*		aa 1-1a	aa <,,1->1a
+b??\\Sa\\x61	i	-aa-b -A	<,,-aa>-b -A
+\\-+(|(?:a_{1,2} )_){2,}	w	b_-a	b_<,,->a
+[\\w-]	p	ab	<,,a><,,b>
+([]a]{0,2}(abB\\S?|b{2,}|\\Z)|[A-b]{1,2}(\\mA){2})\\W	p	bb-b_\nA	<bb,bb,bb->b_\nA
+(\nb)?(?:(?:B|A)){0}.	n	bbb	<,,b><,,b><,,b>
+\\W(.a+)A|1		-bba\nB	-bba\nB
+(?:a()(|a+)-|a*)b+b|(?:\\n(?:_|bA?_^|\\x61))-|[^]-]{1,2}[a-z]?		1-bab\n	<,,1>-<,,bab><,,\n>
+(_|[\\w-]-a)1	i	aAB	aAB
+\\M(B{0})?(B{1,2}|-{2,})|\\A|B[a-]{0,2}[a-z]		 bbB1a-aa	<,,> bbB1a-aa
+b*(_[ab])+?		 BabaA_aa_	 BabaA<_a,,_a>a_
+(a)*|(a(|A+)|\\Z)|(?:(?:ba))	p	bb	<,,>b<,,>b<,,>
+a(?:-??b+?|)		A- 1b1\naa\na	A- 1b1\n<,,a><,,a>\n<,,a>
+((?:b|a)(a{0,2}|bB|A\\S)(?:[a-z]ab| |B?\\w)){2,}|\\-[a-z]	n	ab1ba\n	a<ba,,b1ba>\n
+\\S[ab]b|a?b(B{0}.*|\\na\\w{0}\\-|a(Aab{2,}){0,2})	i	_ba	_<a,,ba>
+(-{0,2}(a{2})a_|(?:b| |ab)){2,}|A(?:|(a|-+b))a	p	_baba-bbb	_<ab,,bab>a-<b,,bbb>
+(?:|( aB{0,2})[\\w-]b){0}	i	-bb 1-1	<,,>-<,,>b<,,>b<,,> <,,>1<,,>-<,,>1<,,>
+([^]-]([^a]b*.a|_+B|)(b_{1,2}bB)*){2}(aa|)(\\d+a?)b|[a-] +1+	i	bAa Aa   1 	bAa A<,,a   1> 
+\\s_.*[A-b]	n	bababb\nA	bababb\nA
+((1{2,}\\Da|-_|){0}b{1,2}){1,2}	w	 baAB-_	 <b,,b>aAB-_
+a\\waA|[ab]a?|(?:\\wBb)	n	1	1
+(|)	p	aa	<,,>a<,,>a<,,>
+()_		bb _b\nA__	bb <,,_>b\nA<,,_><,,_>
+A1bb		_ 1ab-B a_b\n	_ 1ab-B a_b\n
+\\s{0}|a	n	\nbaa	<,,>\n<,,>b<,,a><,,a><,,>
+[a-z]{2,}|1|a{0}B{0,2}\\d	n	ba__1B--_ \n-	<,,ba>__<,,1>B--_ \n-
+a	i	b_ab	b_<,,a>b
+((?:).)??		_abA bbab_	<,,>_<,,>a<,,>b<,,>A<,,> <,,>b<,,>b<,,>a<,,>b<,,>_<,,>
+ ?|[^]-](a| {1,2}(B*){2,}b+b|)	w	__\n-aabb1b \n	<,,_><,,_><,,\n><,,>-<a,,aa><,,b><,,b><,,1><,,b><,, ><,,\n><,,>
+b	p	_a1	_a1
+(?:(|a?A)b)((){2}|a*\\W{2})?b| *(\\W+A)|A		aA	a<,,A>
+a{0,2}(?:(?:._{0,2}A{2,}|_{2,})(b\\x61{0}||b[a-z]).|)	p	  	<,,> <,,> <,,>
+^(1*)|_??b|aa(-\\Z)	n	aa	<,,>aa
+a{0}[^ab]	i	aaa-aa A	aaa<,,->aa<,, >A
+ab+[^a]B{2,}|(A{0})B{0}a{1,2}[a-z]		aababbabB	<,,aab><,,ab>b<,,ab>B
+.?	n	b\nb_b\n-b11	<,,b><,,>\n<,,b><,,_><,,b><,,>\n<,,-><,,b><,,1><,,1><,,>
+.?(a{2,}. b)a	n	Bb ba1BbB	Bb ba1BbB
+b{1,2}a		- BbBaabaBa 	- BbBaa<,,ba>Ba 
+\\s{2}_|aa _		bb1bbAbb	bb1bbAbb
+A{1,2}((-b. ||a[\\s]{2,})*.*)(a{0,2}){2}|-(\\s[\\s](aa)|b{0})a		b\n abbbbb	b\n abbbbb
+\\D	p	aa1	<,,a><,,a>1
+a[ab]\\x61*		A_-	A_-
+a{0}?(|(?:|A)|\\x61*?B{2,}){1,2}?(b)	i	BAAbAA_1a	<,B,B><A,b,AAb>AA_1a
+a.{2}	i	ab\nA	<,,ab\n>A
+.\\w		aab-aa bB\nA	<,,aa>b<,,-a>a<,, b>B<,,\nA>
+(?:[ab].{0,2}?)|\\d-{2,}	i	b	<,,b>
+.	p	ab_-a-ba_ A	<,,a><,,b><,,_><,,-><,,a><,,-><,,b><,,a><,,_><,, ><,,A>
+[[:alpha:]1]|(^A|.)|A		A	<,,A>
+(b){1,2}(|a(.|b_[a-]b?)a{2,}|(?:|)\\A)b{2}-	w	BB-BaaA	BB-BaaA
+B{0,2}?()a*?A	i	_bbaABb_b	_<,,bba><,,A>Bb_b
+\\x61		aA-BBbaab	<,,a>A-BBb<,,a><,,a>b
+b|b(a(?:\\w|Ba|a+ {0,2}1){2}a)a	p	b-bb_b	<,,b>-<,,b><,,b>_<,,b>
+A{0}	n	b	<,,>b<,,>
+a[[:alpha:]1]b{0,2}	i	b\n-1Aa\n	b\n-1<,,Aa>\n
+  |[^a]((\\n||[\\s]{1,2}) ()){1,2}|.{2}	p	AbbbabA1baa	<,,Ab><,,bb><,,ab><,,A1><,,ba>a
+(\n+[a-]{2}\\n|(| [[:alpha:]1])?B{0}){0,2}1*	n	bbaBaa\n _	<,,>b<,,>b<,,>a<,,>B<,,>a<,,>a<,,>\n<,,> <,,>_<,,>
+(a1{2}(-))|B		-b\na-bBBaa1_	-b\na-b<,,B><,,B>aa1_
+a{0,2}(b?).\\D	n	1_	<,,1_>
+-[[:alpha:]1]{0}|ba?-b|[]a]+(_|[^]-]-)	w	A1b1- BBA-bb	A1b1<,,-> BBA<,,->bb
+()|[a-z]?(Ab){0,2}	w	a1Baa-B-aa	<,,a><,,>1<,,>B<,,a><,,a><,,>-<,,>B<,,>-<,,a><,,a><,,>
+_	n	_bbaAba-	<,,_>bbaAba-
+\\w+(){0,2}|\\w*(1{2}A)\\w		b1A1aA	<,,b1A1aA>
+\\x61|b|(|BaA.+){1,2}1{2}\\S	w	aa1b	<,,a><,,a>1<,,b>
+b[\\s]B{2}b*|b{0}.* |1*b	p	abaAaba-a1	a<,,b>aAa<,,b>a-a1
+b{2}?|bA\\db	w	ab a_	ab a_
+(?:^|([^]-]{2}?){1,2}a|\\s*.[^a]{1,2})[A-b]\\w|\\mB|[^]-]??[a-]		a_b	<,,a_>b
+1\\y|[^a]|b(||(?: .A{0,2}\\x61?)\\W{2,}1)[\\w-]	n	b-	<,,b->
+ (\\Z)+1( ){0}		bBB1b	bBB1b
+ a|b|\\w{2}		 babba	 <,,ba><,,bb>a
+a |[\\s]A{1,2}\\w{1,2}?A{1,2}	i	--\nBa	--\nBa
+a(?:([^a])A|[A-b]b)\\w{2,}| [\\w-]*|(?:(?:a\\Y))\\D+	n	a	a
+(?:-*\\y1){0}.b{0,2}\\S	p	a--aa-	<,,a-><,,-a><,,a->
+\\x61{2}a..|b|\\-		ab_B	a<,,b>_B
+a(?:(?:))B{0,2}a		1_aa-_a\nAa	1_<,,aa>-_a\nAa
+(.|_B1[]a]{2,}?|(a )b)\\W		a_a1\naAab	a_a<1,,1\n>aAab
+([\\s]\\w|_a{2}|){1,2}	i	bbbBb_a 	<,,>b<,,>b<,,>b<,,>B<,,>b<,,>_<,,>a<,,> <,,>
+([^]-]{0}_\\n?|(?:B+.*-){2,}?)\\d	p	ab_bbBBbbB	ab_bbBBbbB
+\\w?a{0}((-|.*){0,2}a|(?:A+b+b{0,2})|)(?:(B{2,}) a){0}	n	Bbb   1A 	<,,B><,,b><,,b><,,> <,,> <,,> <,,1><,,A><,,> <,,>
+\\D	w	-bbb	<,,-><,,b><,,b><,,b>
+b(_{1,2}\\S?){1,2}		\n_b 1_	\n_b 1_
+\\M	n	1aba	1aba<,,>
+\\w(?:bAb){0,2}[^]-]B|[a-z]?(.||){1,2}a?		abBBA\n-B1aa	<,,abB><A,,BA><-,,\n-><1,,B1a><,,a><,,>
+.(?:1{0,2}A{0,2})		A	<,,A>
+\\s		__\n\n_-b\nA\nBB	__<,,\n><,,\n>_-b<,,\n>A<,,\n>BB
+b{2}(?: \\s{2}.b){0}?		Bbab	Bbab
+[[:alpha:]1]		bBB_ BA1aa	<,,b><,,B><,,B>_ <,,B><,,A><,,1><,,a><,,a>
+.*[a-](?:a+\\-{0,2}|B\\-)a|a	i	 aab 	 <,,a><,,a>b 
+[\\s](?:A|(\\-+)?\\x61).|(?:(baa.))a{0,2}|b	p	Aab	Aa<,,b>
+(b+){0,2}(){0,2}bB		ABBbaB bBaB	ABBbaB <,,bB>aB
+B	n	 abB_ b\nBbb	 ab<,,B>_ b\n<,,B>bb
+aa|[[:alpha:]1]\\A\\Z	w	bbaabA_aa	bb<,,aa>bA_<,,aa>
+.{2}(){0,2}|.(?:_{0}b{0,2}){0}[^a]+|\\D(\\d)(?:)	n	A1\n 1	<,,A1>\n<,, 1>
+a{2,}1b|b{2}\\S*a?|\\D	p	a1 	<,,a>1<,, >
+((?:b||\\D)|B(b|1{2}[ab]*|)|1)(?:(b|-{2}|a_ba)*(B|B\\y*))?	i	 aa	!
+()*|\\D|bA?((?:b)a|)a	p	bB-Baaaaab	<,,b><,,B><,,-><,,B><,,a><,,a><,,a><,,a><,,a><,,b><,,>
+(?:([ab]aa||))a|([ab]\n(1{1,2} )b)\\d1[^ab]		_\nbA Baaaab	_\nbA B<aaa,,aaaa>b
+\\Z		BAa	BAa<,,>
+\\D	n	1A - 1a	1<,,A><,, ><,,-><,, >1<,,a>
+b{2,}?\\mb|(a)*(a)b		aaB1aba	aaB1<,a,ab>a
+a(?:(?:|A|)){1,2}	p	A\nbBb\nA  a	A\nbBb\nA  <,,a>
+B?b	n	baa_b1	<,,b>aa_<,,b>1
+b	n	abb\n_b 1\nb	a<,,b><,,b>\n_<,,b> 1\n<,,b>
+ab(A(b{2}|.aA?_|-)*Ba)_	i	abaBaba\nb	abaBaba\nb
+\\D|a|Aa	i	A_1B\n\nb-\n 	<,,A><,,_>1<,,B><,,\n><,,\n><,,b><,,-><,,\n><,, >
+ |(.b)?^ 	i	bbaa 	bbaa<,, >
+()-{0,2}	i	- bbab1-B	<,,-><,,> <,,>b<,,>b<,,>a<,,>b<,,>1<,,-><,,>B<,,>
+B{2,}.*\\n(?:[[:alpha:]1]([a-z]$A{0,2})._)|()b+	n	ab AbA-Bb1Aa	a<,,b> A<,,b>A-B<,,b>1Aa
+([A-b]_(?:._{0}| |[\\w-]+-{0}1{1,2}B*){0})[^ab][]a]b|.	w	bbb\n\n	<,,b><,,b><,,b><,,\n><,,\n>
+b|.\\x61(|a)[A-b]| [A-b]		bAba1aA	<,,b>A<,,b>a<,,1aA>
+[^]-]b?.		abb\nA	<,,abb><,,\nA>
+AbA??|a??A	i	---	---
+a		b1B1baA\nb1b	b1B1b<,,a>A\nb1b
+(a)		aaA	<a,,a><a,,a>A
+a|b|a{2}a_	n	bAbbbb\n-aA 	<,,b>A<,,b><,,b><,,b><,,b>\n-<,,a>A 
+(?:\\m|[a-z].)	i	1\n\n\nBB  b B	<,,>1\n\n\n<,,BB>  <,,b ><,,>B
+.B{0}([^a]\\-|b\\y(1\\s+|)*)	i	_bBAB_ab \n11	_bBAB_<b,,ab> \n11
+((\\W\\m)([^]-]??-){0,2}(ba{0,2}\\d|b{2}b|_){1,2}?)|_|b		B\n\n1aa1 -	B\n\n1aa1 -
+[\\w-]*?\\x61b?a		b_-aaa 	<,,b_-a><,,a><,,a> 
+.	n	Aa\nb_abA1AB	<,,A><,,a>\n<,,b><,,_><,,a><,,b><,,A><,,1><,,A><,,B>
+(?:\\d|$)+a{0}\\Y|(?:A[\\w-]{0,2}|)(a|bbb?)|a	p	 baba	 b<a,,a>b<a,,a>
+[^ab](.{2,}(?:Bb){0,2} {2})	i	-\n_\nab  b	<\n_\nab  ,,-\n_\nab  >b
+(?:(?:--|a{0,2})|b+|)		1a	<,,>1<,,a><,,>
+\\D(?:b(?:a)a)|b	n	- bba	- <,,b><,,b>a
+bb(A\\A(?:||[^a]b{2}b).){1,2}		bBb_b11aAb	bBb_b11aAb
+(?:)[a-z]A*|a(bb(ba)?)( )-|[[:alpha:]1]((){0})?	n	1b\nb_b\n babA	<,,1><,,b>\n<,,b>_<,,b>\n <,,b><,,a><,,bA>
+a*\\w+a[[:digit:]_]|[ab]\\-+\\S|_Ab(b(A_)+)		aaaaa abbb	aaaaa abbb
+a		b-1	b-1
+(b{2}? {0})[\\s]+?|\\w*?|((\\-|_ {0}\\mb)*(aB1 {0}))b??-{2,}		bb	<,,bb><,,>
+((B)A-)*	i	baB a	<,,>b<,,>a<,,>B<,,> <,,>a<,,>
+()(-\\D\\w\\w)-[[:alpha:]1]|[^]-]	p	 b  B\n\n \n	<,, ><,,b><,, ><,, ><,,B>\n\n<,, >\n
+\\A		bab_bb-aaB	<,,>bab_bb-aaB
+a|a((?:_b{0,2}){0}(\\d{1,2}1|a{0,2}b{0}b){0}){2}		Ab-aaaaBBa	Ab-<,,a><,,a><,,a><,,a>BB<,,a>
+b	n	baa_-B1	<,,b>aa_-B1
+\\D+b\\S\\x61		a	a
+((b+){0}a)a	w	b-	b-
+\\D(.{0,2}b|a|a(?:a){2,}.+B){0}\\Wb	i	A-Bb1bb-\n	<,,A-B>b1bb-\n
+\\wb{2}[]a]|_b{2}Bb	i	AbaBbab-bA\n	Ab<,,aBba>b-bA\n
+.?|^	w	a-bBb1-a\nb b	<,,a><,,-><,,b><,,B><,,b><,,1><,,-><,,a><,,\n><,,b><,, ><,,b><,,>
+a{0,2}	p	 \n-A1bAb	<,,> <,,>\n<,,>-<,,>A<,,>1<,,>b<,,>A<,,>b<,,>
+a|ba		bba_A11 ab	b<,,ba>_A11 <,,a>b
+[^]-]	w	_aa-ba	<,,_><,,a><,,a>-<,,b><,,a>
+(?:[ab]){0,2}a{2}(_*[A-b][[:digit:]_]{0,2}|([a-]1){0}\\Z|b)	n	_ABabbaa	_ABa<,,bbaa>
+b|1(b*B|\na)()	i	_Aba	_A<,,b>a
+(|\\w*a{2,}B |a+(?:1{2}AB).b+)	w	a\n\naa	<,,>a<,,>\n<,,>\n<,,>a<,,>a<,,>
+[\\s]| {0}	w	\n	<,,\n><,,>
+_	i	bA_a_aaa	bA<,,_>a<,,_>aaa
+(?:)\\s{0,2}(\\nA|bb{0}|\\x61\\d_{0,2}b)	i	B	<B,,B>
+\\s		b_1bab _a	b_1bab<,, >_a
+(?:a\\D{1,2}(B{2,}B+AA)-)?(?:b{2}_?(\\S{0}?1{0}?|_{0}) *)b1{2}	i	B_b11Aba	B_b11Aba
+11{2}_[\\w-]|\\s*|-{1,2}[a-]		aBB-B1bb1A	<,,>a<,,>B<,,>B<,,>-<,,>B<,,>1<,,>b<,,>b<,,>1<,,>A<,,>
+_|..(b|_a{1,2}$.){0}|.1 {2,}		 aAbbbBa\n_	<,, a><,,Ab><,,bb><,,Ba><,,\n_>
+(\\Y(|\\Y[a-z])(a)-)\\Y		-bAab_1	-bAab_1
+A|a-|B.b*		aa---_	a<,,a->--_
+((_{1,2})\\d|)|(|)|(b_)?[a-z][a-z]		ab	<,,ab><,,>
+[\\w-]		1 A1aaa	<,,1> <,,A><,,1><,,a><,,a><,,a>
+b	n	1a1a-ba-_	1a1a-<,,b>a-_
+.[A-b]|.?|$		b1b\n	<,,b><,,1b><,,\n><,,>
+b	p	a  bA1-b\n	a  <,,b>A1-<,,b>\n
+A.{1,2}|A[^a]	p	\n_aaAbA-1-b	\n_aa<,,AbA>-1-b
+a|\\Z((1\\s\\w)|b+(a )+A){0}|_[\\w-]{2,}?	p	 A B_	 A B_<,,>
+a*((?:-|a|-)[]a]{0})?	i	ab1Ba\n_	<,,a><,,>b<,,>1<,,>B<,,a><,,>\n<,,>_<,,>
+(?:|\\-{0,2})	p	1b-	<,,>1<,,>b<,,-><,,>
+\\y\\M(?:||){2}	i	-b_ab b	-b_ab<,,> b<,,>
+.?(a\\x61+-)(\\-*B*b.)(?:A*\\W{2,}|\n*B{2,})|((|1){2}){2}a	n	\n\n\na\n	\n\n\n<,,a>\n
+((Bab?)(?:)|Aa|(aB{2})?){2}(?:\\D)		a-abb-\n	<,,a><,,-><,,a><,,b><,,b><,,-><,,\n>
+(\\M^|b(b{0}Ab{2,}))?b_{2,}b	p	bb\nb	bb\nb
+-*	p	_bb aa \na 	<,,>_<,,>b<,,>b<,,> <,,>a<,,>a<,,> <,,>\n<,,>a<,,> <,,>
+(?:bb*).	i	a1 baaba	a1 <,,ba>a<,,ba>
+A *a+ {0}|(^)|()	w	_	<,,>_<,,>
+\\s(?:b)?.|()1?1	p	bba -a_1	bba<,, ->a_<,,1>
+a|-{2}B\\-		-bBbaA1A\n	-bBb<,,a>A1A\n
+\\W{0}?(\\D[A-b]*?)	w	abAab\n	<a,,a><b,,b><A,,A><a,,a><b,,b><\n,,\n>
+(?:b*){2,}[[:digit:]_]{1,2}b-{1,2}|Ab{1,2}|\\Z		aa_b	aa_b<,,>
+(-a([\\w-])|[^ab]|[ab]{1,2}\\m {1,2}(?:\\Y)).a	i	abaBabaA	abaBabaA
+a?\\W{0}|(?:\\s){0}	p	 aa-1bbaab	<,,> <,,a><,,a><,,>-<,,>1<,,>b<,,>b<,,a><,,a><,,>b<,,>
+[\\w-]{2,}\\x61{0}	n	1b	<,,1b>
+(?:a\\w){1,2}.+A		bBa_-b	bBa_-b
+A1{1,2} 		 aaaaa	 aaaaa
+(.)?	p	bAabAB	<b,,b><A,,A><a,,a><b,,b><A,,A><B,,B><,,>
+a?(-)(?:)B*|[a-z]?[ab]{1,2}		-1BB\n	<-,,->1BB\n
+\\x61[^]-]{0}.(b){0}	p	aabB\n	<,,aa>bB\n
+\\Sb+	n	1 1Aa-bb	1 1Aa<,,-bb>
+\\D{0}\\x61		aa\n-ab_	<,,a><,,a>\n-<,,a>b_
+A([^a]+A(?:1{2}|))($[^ab])[]a]|-?	i	bB \nbaB_\n1a 	<,,>b<,,>B<,,> <,,>\n<,,>b<,,>a<,,>B<,,>_<,,>\n<,,>1<,,>a<,,> <,,>
+\\nA?	i	\nB BB b 	<,,\n>B BB b 
+b(?: {1,2})((\\d1{2})[^ab]|a{2}(?:1.a)ba|.{1,2}A)(\\W{1,2})+		bBA	bBA
+_[\\s]{0,2}\\x61a|((?:))|(?:)* B*		aa1A1	<,,>a<,,>a<,,>1<,,>A<,,>1<,,>
+b[a-]+	i	bA	<,,bA>
+(A{2,}||(a{2}b*)[]a])a\\Aa{1,2}|-(b\\-||B)	w	a b -bbaa	a b <,,->bbaa
+\\S(\\s_)ba	i	bbb-babAa1a	bbb-babAa1a
+-_{1,2}		--BBAABab-_	--BBAABab<,,-_>
+A		\na-aaa a\naAB	\na-aaa a\na<,,A>B
+(.)	n	baaA\nB	<b,,b><a,,a><a,,a><A,,A>\n<B,,B>
+_	p	Bb_b B -\nb\n	Bb<,,_>b B -\nb\n
+(\\Y){0,2}(?:()Ab {2})*$		aABaa-	aABaa-<,,>
+(\\D|aa_\\W)[a-z]?b*	n	bbbAb1aaa-bB	<b,,bbb><A,,Ab>1<a,,aa><a,,a><-,,-b><B,,B>
+_a(.+.A ?||(A|b-\\Mb))($)|\\S	n	ab__b\n	<,,a><,,b><,,_><,,_><,,b>\n
+a-{0,2}(|b |b)(|(\\s{1,2}|AA*_))|$	n	-_\n\n\n	-_<,,>\n<,,>\n<,,>\n<,,>
+[[:alpha:]1]+a1{2,}\\-?|a1	p	a_-1	a_-1
+(.{2,})b	i	_AB	<_A,,_AB>
+a{0,2}A.([]a]|\\d{0,2}(a[^]-]{0,2}|){2,}|(){1,2}aA)		a b 1aa\nb1 	a b 1aa\nb1 
+(?:(1 )-+b_){0}a.|b+()	p	 ba	 <,,b>a
+(a{2}([^a]|_1?.?b{2,}|b\\w)(1)?(?:1){0,2})+|.|\\s{2}a\\d	i	ba_b	<,,b><,,a><,,_><,,b>
+a|(?:A{2,}|A(?:.[[:alpha:]1])()|\\S{1,2}\\-){2,}a|- B{0}b		 a-1-a	 <,,a-1-a>
+().	i	bbAa aa	<,,b><,,b><,,A><,,a><,, ><,,a><,,a>
+[\\w-]		bAa--A	<,,b><,,A><,,a><,,-><,,-><,,A>
+a	w	ababb_1\nB	<,,a>b<,,a>bb_1\nB
+ {0}A |( B)\\A	n	A 1\nb_	<,,A >1\nb_
+_\\W*|[\\s]{1,2}b		\n_bb_a Baa	\n<,,_>bb<,,_>a Baa
+a	p	bBbb_bBaaba 	bBbb_bB<,,a><,,a>b<,,a> 
+a(?:b+){0,2}|.(?:)	p	bb1 -a	<,,b><,,b><,,1><,, ><,,-><,,a>
+((?: )[A-b]{0}?)*a	w	Aaab	A<,,a><,,a>b
+.A{1,2}B.?	w	b_aba-b	b_aba-b
+(b{2})+[^a]{2,}_	p	-1a\naB1-1aa	-1a\naB1-1aa
+(\\D){0,2}\\d(_.?(b)){1,2}-{0,2}		A- AAab_B\n-	A- AAab_B\n-
+(?:(){0,2})a	n	-aAAbaaBa\nB	-<,,a>AAb<,,a><,,a>B<,,a>\nB
+\\Db{2}?|\\d|\\S(a?b{0}b??)	n	b1a-bb-b\n\nb	<,,b><a,,1a><,,-bb><b,,-b>\n\n<,,b>
+((\\n)b{1,2}){2,}?a|B+(1{0,2})	n	BA	<,,B>A
+.[\\w-]{0,2}	n	\naba- 	\n<,,aba><,,-><,, >
+.{0,2}B{0}((-|A-{0,2}|B*)|\\d{0,2}b.{0,2}.)?		b1bb\n_a 1Aa	<bb\n_,,b1bb\n_><,,a ><,,1A><,,a><,,>
+a*		B	<,,>B<,,>
+.\\S{1,2}?	i	Bb\nAbb-	<,,Bb><,,\nA><,,bb>-
+-{0}[a-]a{1,2} 	w	BaB1ba	BaB1ba
+B{2}|(?:b(\\D+b.a){1,2}ba{2})-*	i	A bBB_	A <,,bB>B_
+ba{1,2}?|\\w{2,}	p	b	b
+-{0,2}(?:-{0}([[:digit:]_])-\\W|.){2,}_{1,2}	i	ab_a\n_	<,,ab_a\n_>
+a		A--b-ab	A--b-<,,a>b
+(?:_[a-])a[^ab]b{1,2}?|.+(|[^]-]|[A-b](?:_))[a-z]_{2,}|(a.)	w	\nbb\nb1	\nbb\nb1
+1[A-b]bb		-_abba_ 	-_abba_ 
+a(1){0,2}?[A-b]|a{0,2}[^ab]?(){2,}?b		1-a \n_ab\nba 	1-a \n_<,,ab><,,\nb>a 
+[\\s]{0}		aAb	<,,>a<,,>A<,,>b<,,>
+(())a{0} 	i	 aa-a11 Aa 	<,, >aa-a11<,, >Aa<,, >
+ B{0}?\\-		 1AbbAa1B 	 1AbbAa1B 
+(?:[]a]| [^a](?:_+A{0,2}| ))		_Ba-	_B<,,a>-
+a[[:digit:]_][ab]	p	abaAba_bba	abaAb<,,a_b>ba
+a((1)[^]-]||(?:|.|\\W)1+?()[a-])\\d1		b\n	b\n
+((\\w+[^ab]{2,}|b ){0,2}(?:a{0}.{0}|\\w))a-\\d	w	bab__ \nbabA	bab__ \nbabA
+a|ab\\Db*|a[]a]{2}(?:|[^a]*(?:b-{2,}Bb){1,2})	i	a_aa	<,,a>_<,,a><,,a>
+\\S	w	bb_	<,,b><,,b><,,_>
+b1|1[A-b]bb|\\M	i	ba	ba<,,>
+(\\d.*(1a||[ab])|a+)()*.		a ab\nbb	<a,,a ><a,,ab>\nbb
+(?:\\s|1{0}[A-b]){2,}.[\\s]\\w	i	\nb	\nb
+(b{0}\\S)\\x61a(_{2}(a{0,2}\\x61))+	w	aaba aAaa b	aaba aAaa b
+.	n	aa_a-a_aba-1	<,,a><,,a><,,_><,,a><,,-><,,a><,,_><,,a><,,b><,,a><,,-><,,1>
+1[^]-]{1,2}b	w	A_	A_
+^((|b ?)|[^a]ab{2}?)|.a{0}?( {0} {1,2}a{2}?\\-)|bA		_a- B 	<,,>_a- B 
+-{0}(?:\\Y)b		-Bb\n1bb1a_a	-B<,,b>\n1<,,b><,,b>1a_a
+[ab]+(?:)|b{2}B((.*\\n|b?_\\w.{2,})?)		Aa\n\nAa1a\n 	A<,,a>\n\nA<,,a>1<,,a>\n 
+[^]-]{2}?a\\M 	p	b_a	b_a
+(B\\d[\\w-]$+)*([ab]{0}|-{2}a{1,2}|_\\m)\\M	n	aab_Abaa-A_	!
+Bb	w	 Bb-_	 <,,Bb>-_
+[\\w-]{2}b	n	bab abb	<,,bab> <,,abb>
+[A-b]{0}	p	Aaaab_BBb\n\n	<,,>A<,,>a<,,>a<,,>a<,,>b<,,>_<,,>B<,,>B<,,>b<,,>\n<,,>\n<,,>
+(?:(a{0,2}){2,}[a-z]{0,2})|1{1,2}_|a+_(){1,2}		b1-aa-a-b  	<,,b><,,>1<,,>-<,,aa><,,>-<,,a><,,>-<,,b><,,> <,,> <,,>
+A		Ba-ba	Ba-ba
+\\M	i	_A_Aaa	_A_Aaa<,,>
+-(b{2,}[^a]?||\\S)|(?:)aA{0,2}	p	a  	<,,a>  
+b1{0}[\\s]	p	1\naAb _	1\naA<,,b >_
+\\S	n	b	<,,b>
+A*|[^]-](?:[ab]{0}^)+b{2,} 		b_A1 A Aa_	<,,>b<,,>_<,,A><,,>1<,,> <,,A><,,> <,,A><,,>a<,,>_<,,>
+-|\na_{2}(( {2,}b){2}a[a-]{2,})|[[:alpha:]1].*([^ab]{0})	p	 Baa1aA_	 <,,Baa1aA_>
+B.	i	bb - bbBa	<,,bb> - <,,bb><,,Ba>
+\\m	w	baba	<,,>baba
+b\\-{0,2}	w	BB_aaaaba-	BB_aaaa<,,b>a-
+\\x61*		baaA_-Bb 	<,,>b<,,aa><,,>A<,,>_<,,>-<,,>B<,,>b<,,> <,,>
+^((?:)\\s{2,}?_|(?:_)+a|A\\x61){1,2}	n	a	a
+(1{1,2}?B{2,}B*-+?)(|(){2,}aB)|(BBa)\\W\\-*|b	w	Bbbb	B<,,b><,,b><,,b>
+(?:)1[^a]*|b{1,2}b[A-b]{0,2}.{2}|\\W_(?:\\M|\\S*|b){1,2}	n	aa_b a1  1_	aa_b a<,,1  1_>
+[^]-]{2}		_\nb1B\na_a	<,,_\n><,,b1><,,B\n><,,a_>a
+ \\d{0}a+		A\na_A1AbbA__	A\na_A1AbbA__
+(?:[\\w-]b)\\W|1+\\w+	w	bA _1bb	bA _<,,1bb>
+(_{0}){0}(())B(?:(?:._{2}){2,}|)|([A-b])\\n_	w	_a B1_-	_a <,,B>1_-
+b_{2}[]a]+\\S	n	1a\n_ababa1bb	1a\n_ababa1bb
+b_{2}		 _a	 _a
+1*	i	bb_A1	<,,>b<,,>b<,,>_<,,>A<,,1><,,>
+A{2}[\\w-]	n	abbAaa	abbAaa
+(?:(1*|.{0}?a*?){1,2}?[^ab]\\ya)\\D\\m|-		_ -aB a_a	_ <,,->aB a_a
+b{0,2}(?:B*)	n	a_- a_	<,,>a<,,>_<,,>-<,,> <,,>a<,,>_<,,>
+\nb	w	BaA\nbb	BaA<,,\nb>b
+[\\w-]{2,}(?:(_{2,}\\S\\x61{0})A)\\w		aBaaa_baAaB-	aBaaa_baAaB-
+(?:B+|(?:|AB?|1))? 	w	b_baaBA bBaa	b_baaB<,,A >bBaa
+\\w(?:b(_|B\\-|) {0,2}|(|A*[A-b]{0}|1b*?){2}[^]-]-\\W|){2,}?a	i	__a	_<,,_a>
+\\S|\\D	n	-a-_a	<,,-><,,a><,,-><,,_><,,a>
+(?:)a-A|[^]-]|a{0,2}.{2,}[\\w-]	i	baaab 	<,,baaab><,, >
+(?:.|\\s*([\\w-]|\\D{0} {1,2}){2,}|b{0,2})	p	Bb-b-b-	<-,,Bb-b-b-><,,>
+^|b{2}|bb?a{2}		AaAabbBBa	<,,>AaAa<,,bb>BBa
+(B| |[[:alpha:]1]?)	w	b\nba_b_1B	<b,,b><,,>\n<b,,b><a,,a><,,>_<b,,b><,,>_<1,,1><B,,B><,,>
+(.*[a-z]{1,2}A[]a])	i	_\n	_\n
+(b{0,2}(b{0}b{1,2}| |B{0,2})a\\S|_\\m){2}\\s[ab]|[^]-]		-_bAabb	-<,,_><,,b><,,A><,,a><,,b><,,b>
+-+\\-b?_*|(){2}([a-z]{0}){0,2}(a)|-[a-]		a11	<,,a>11
+(a)(?:a{0,2}B-|(B- {0,2}|[a-]-{0}ab)_*)		B1	B1
+(\\x61-\\S*)[ab]A	p	Ab_aba 	Ab_aba 
+\\x61\\n((?:_B))?	i	_Ba-a\n1 aa1b	_Ba-<,,a\n>1 aa1b
+((?:a)(?:b{2} +|b|_. )){0,2}\\s{1,2}	n	\nB_baBbB	<,,\n>B_baBbB
+ab|b{2,}-1{2,}(B{2,}\\W)|ab		1baABa\n1ab	1baABa\n1<,,ab>
+(?:(?:a|a.|\\D)b)[a-z]\\s\\x61		1B_a AaA	1B_a AaA
+(\\x61+[\\s]|\\A+(a{2,}b*){0}a+\\m|(){2,}b{2})\\y|-*.|ba	p	\n1	!
+_		\nbA_1\naaBaAa	\nbA<,,_>1\naaBaAa
+a		-ba	-b<,,a>
+aa(a|\\S\\n{1,2}?\n{0}?([^ab]){0,2}|a\\n).	w	1ab\naa\n\n-a	1ab\naa\n\n-a
+(?:.|a{0}[^]-]-) [a-]		-ab A1 aa	-ab A<,,1 a>a
+.|(b+?(?:_.|1{0} {2,}_+|--)Bb)(|(1*a+?1|a{0,2}?b)a)|BA?\\m	w	aBaAa	<,,a><,,B><,,a><,,A><,,a>
+[^ab]|_B[[:alpha:]1]|B.{0,2}.[A-b]{0,2}	w	bbaAab\nbb	bba<,,A>ab<,,\n>bb
+[^ab][[:alpha:]1]	i	\nb- -aB\n	<,,\nb>- <,,-a>B\n
+\\w?a[^ab]|A{2}_b|(a|[^]-]|_{0})	p	 aabA\n	< ,, ><a,,a><a,,a><b,,b><A,,A><,,>\n<,,>
+b\\-|[ab]*(a|(|b{0})) |.[\\s]1b	w	1b bb	1<,,b >bb
+_|.	n	abba_Ab\nB\n B	<,,a><,,b><,,b><,,a><,,_><,,A><,,b>\n<,,B>\n<,, ><,,B>
+(?:(?:)b{0,2}(?: \\n.{2}a*)b|(a)*)	p	1	<,,>1<,,>
+(){2,}|_.|1b_	n	a-\n-\nb1bBA	<,,>a<,,>-<,,>\n<,,>-<,,>\n<,,>b<,,>1<,,>b<,,>B<,,>A<,,>
+b.(-){0}?	p	aaBa1\nbB	aaBa1\n<,,bB>
+[A-b]{2,}[\\w-]{2,}	n	-bbbaab1	-<,,bbbaab1>
+((Aa.1)-)|(?:\\Y)		ab bb-b	a<,,>b b<,,>b-b
+a		Aaa	A<,,a><,,a>
+b([A-b]\\x61)|(?:){0,2}|\\-*(?:[A-b](b)|-)[\\s]{2}	w	b11b_	<,,>b<,,>1<,,>1<,,>b<,,>_<,,>
+[^ab]{2}?|(ba{0,2})B+		 b	 b
+(?:Ba|a{1,2})	w	baa	b<,,aa>
+b|A((?: _).+?)(?:b\\n+|(A{2}_){2}.) |ba	p	\nABBbAa\n_1a	\nABB<,,b>Aa\n_1a
+(1(1[]a]{1,2}){0})1[]a]b	w	Aa	Aa
+[^a]{0,2}\nb	n	a\n\nb 	a\n<,,\nb> 
+[a-]{2}(.(?:_+b||\\d{1,2}Aa-){2,}|)	w	\nB_ \n	\nB_ \n
+(?:b\\S(){2}\\s{2,}|(.B)[^ab]*)bA+|a\\D	p	aaa_	<,,aa><,,a_>
+b?\\w\\n		aa\n\n-babba	a<,,a\n>\n-babba
+(?:|1[^]-]{0}-*(abb{2,}|-))B\\S|[]a]	i	BB	<,,BB>
+B{2}\n|b|b		\nBb- --	\nB<,,b>- --
+\\Z.{0}	i	A _bb_A	A _bb_A<,,>
+-b{1,2}([a-z])\\A|(?:b-|[a-z]*a)[[:alpha:]1]| \\D\\s\\d		bb Aab	bb A<,,ab>
+b|[a-]{2,}aa|b(B+(a|A|b?[^]-]){0,2}|(a)|-\\d{0,2})a[^a]		Abab	A<,,b>a<,,b>
+(\\x61b\\s)[]a]*|a+.b{2,}	p	a-bbb aaAa	<,,a-bbb> aaAa
+[A-b]*b	w	-aa\nA bb  b	-aa\nA <,,bb>  <,,b>
+b	p	Aaa\n-Ba1bA1 	Aaa\n-Ba1<,,b>A1 
+\\s*?b	i	a\na 1bA_	a\na 1<,,b>A_
+(?:-*)?b{0,2}	p	 	<,,> <,,>
+[A-b](_\\s(?:){2,})		\n--AaabAa_	\n--AaabAa_
+b|\\-(ba)	p	a1Bb_baaba	a1B<,,b>_<,,b>aa<,,b>a
+\\M	n	 Ba\n 1ab-1	 Ba<,,>\n 1ab<,,>-1<,,>
+-\\y|\\W(|a{0}?(A_.{1,2}?))? -	w	-a1a	<,,->a1a
+(.(b\\y|-b|ba*b{1,2})|b)((?:Ab))([^]-]-)	i	aBb\nbaaA-b 	aBb\nbaaA-b 
+ba_{2}?[a-z]|(-){2,}(\\S?1)|[^]-](.(|-?|\\na)1)	w	\nB-B bB1aa_a	\nB-B <,,bB1>aa_a
+ba+|(b+.)[A-b]	p	bb111\n1aBba	bb111\n1aB<,,ba>
+()		1 bb- 1_1ba-	<,,>1<,,> <,,>b<,,>b<,,>-<,,> <,,>1<,,>_<,,>1<,,>b<,,>a<,,>-<,,>
+.Bb		bb	bb
+.{0,2}\\AB		AB bb_aB	AB bb_aB
+\\-(1(bA ))\\W*	w	ba_a-B\n	ba_a-B\n
+((_|a\\W.a)(?:1+?b)\\s{2,}?)(|1(?:)\\W+)a(||)	i	b	b
+b1(?:A.1{0})	n	AA1bbb_bbba	AA1bbb_bbba
+(b(?:a{0})a\\s{2,})|\\m|1	i	b_bb_	<,,>b_bb_
+_	p	a\n_BbBbB	a\n<,,_>BbBbB
+[]a]|b|((|aB|b) )aa\\s	p	abaBB	<,,a><,,b><,,a>BB
+(){0}b|\\W\\S(?:b{0}b){1,2}		a\nb-a1B	a\n<,,b>-a1B
+ (?:[^]-])a?		ba bbB	ba<,, b>bB
+aB|.b|\n{2}		ab	<,,ab>
+b{0,2}[[:digit:]_][a-z]	w	b1_bbaA-	b1<,,_b>baA-
+_		1	1
+(\\x61(.[^]-]{0}))[^ab] |.{0}[^]-]_|.1{0}.		b_Aaa-ba-	<,,b_><,,Aa><,,a-><,,ba>-
+[a-z]*b\\n?.		_aAb\n a-1A-	_aA<,,b\n >a-1A-
+(?:A)*\\y	w	___-b1 Aa11	<,,>___<,,>-<,,>b1<,,> <,,>Aa11<,,>
+_?[\\w-]{2}	w	_babbbaBbAb 	<,,_ba><,,bb><,,ba><,,Bb><,,Ab> 
+1*().|(?:[[:alpha:]1]_){0}b[a-][a-z]	n	 a _ba \nA-	<,, ><,,a><,, ><,,_><,,b><,,a><,, >\n<,,A><,,->
+b(.)|1		bB	<B,,bB>
+a|$A|[A-b]+a	w	aa  aaBa-a-	<,,aa>  <,,aaBa>-<,,a>-
+.()	w	aA	<,,a><,,A>
+a|[ab]{0}a{2,}(b*\\s_( B)*|(a|_bb)\n{2,})1{2,}|b_{2,}A{0}.		\n1a\n1aa\n ba	\n1<,,a>\n1<,,a><,,a>\n b<,,a>
+aB*|(?:)*| ? {0,2}B{1,2}		B-ab\na	<,,B><,,>-<,,a><,,>b<,,>\n<,,a><,,>
+(?:(__[A-b]|[^ab]{0}?)B{0,2}){0}?-?(| |)	n	babbaba-_ba	<,,>b<,,>a<,,>b<,,>b<,,>a<,,>b<,,>a<,,-><,,>_<,,>b<,,>a<,,>
+[ab]+		B1bBaBa-Ab1b	B1<,,b>B<,,a>B<,,a>-A<,,b>1<,,b>
+ b+|-+B+.|\\S{0,2}1	p	_ABbb-1_b	_ABb<,,b-1>_b
+(?:(1)[ab]?)|(?:)	w	\na\nbA-	<,,>\n<,,>a<,,>\n<,,>b<,,>A<,,>-<,,>
+.A?(?:(?:[a-])?)|\\S[^a]|(?:.{2,}[^ab]-{2}(?:1\\x61|-.|.))b		bA-_bbaa	<,,bA-><,,_b><,,ba><,,a>
+([A-b] \\n){2,}		aAb-	aAb-
+aA|B-\\D*|B\\S((?:b?\\Z)B[a-]{0}?)	i	Aab  Ab_ 	<,,Aa>b  Ab_ 
+(?:a{0}?[^a]*|B*a*)|a|(?: )(?:b(_{0}|A[\\s]{0,2}?|_+?)|-a)	n	_	<,,_><,,>
+_[^ab]b	n	aa\n	aa\n
+ |b*-|(?:[^ab])* 	n	bba1b 	bba1b<,, >
+[[:digit:]_]		 aa_\nA	 aa<,,_>\nA
+_ 1{0}?	i	\nbbBba	\nbbBba
+ |.|((A ab){2,}||(_*[\\w-]||A{1,2}))+	p	b--Abaa\nA  b	<,,b--Abaa><,,>\n<,,A><,, ><,, ><,,b><,,>
+1b{0,2}		-Baa_ba-1a	-Baa_ba-<,,1>a
+\\w|_b\\-\\w{1,2}|[ab]\\YA{0}?	p	a	<,,a>
+[\\s]{1,2}((\\W{0,2})\\A)+.{1,2}|\\Aa{2}|b*((?:)B){0}a*_*	p	aBBaabaa	<,,a><,,>B<,,>B<,,aa><,,baa><,,>
+\\W|a*[a-z]|B((?:a?|A )[a-z]+.)( ?A)		\nBb1- b\n aa 	<,,\n>B<,,b>1<,,-><,, ><,,b><,,\n><,, ><,,aa><,, >
+1bAa|\\m	i	b\n b  _	<,,>b\n <,,>b  <,,>_
+A\\s([\\w-]{0,2})	w	1A\nA_\nba-a1b	1<A_,,A\nA_>\nba-a1b
+\\Y\\s|b?B*.		   A_BbaAb	<,, ><,, ><,, ><,,A><,,_><,,Bb><,,a><,,A><,,b>
+[ab]*|\\y	i	1-1\n	<,,>1<,,>-<,,>1<,,>\n<,,>
+(?:(\\w?^)).(?:.1\\d{2})|[]a]	i	ba1Bab	b<,,a>1B<,,a>b
+(?:a{0})b{2,}[^]-]a	p	aab b_ 	aab b_ 
+[[:alpha:]1]*b-*? {2,}		_ \n-b-ba	_ \n-b-ba
+b?		ab1 b1-a1bb	<,,>a<,,b><,,>1<,,> <,,b><,,>1<,,>-<,,>a<,,>1<,,b><,,b><,,>
+b[ab].{1,2}	w	baa1	<,,baa1>
+A_|(a{1,2}[^ab](?:\\w{0}?-)|)*.+	w	a_\n_BBBaa_	<,,a_\n_BBBaa_>
+^\\mA|b{2}?--*|\\s[a-z][ab]*-		bb	bb
+b{2}([\\s]){0}	w	b-b-_bbB	b-b-_<,,bb>B
+a*1		bb-b	bb-b
+[^a](){2}b|bA|.b{0}[\\s]		\nb	<,,\nb>
+\\y(?:[^a][^ab]{0})1		B\n\nbb1	B\n\nbb1
+\\s{0}		1ab	<,,>1<,,>a<,,>b<,,>
+(?:|[a-]{2,}|[^a]{0})	i	 _ab_aab	<,,> <,,>_<,,>a<,,>b<,,>_<,,aa><,,>b<,,>
+(-(?:-{1,2})*\\s)?_1*?		a\n_aaa_a	a\n<,,_>aaa<,,_>a
+1 *|b\\n (?:(B{2,} {0}B?)?)?|(a{0}|aa|\\d){0,2}a?-.{1,2}	i	 aabbb	 aabbb
+.+		bA	<,,bA>
+\\-.?	i	ba_1aBbAaa	ba_1aBbAaa
+\\x61?| A?(a*|(|)(a*\\w)\\x61-|b(b{1,2}ab)(\\- a-|))[^a]|a{2}	i	\na\n 	<,,>\n<,,a><,,>\n<,,> <,,>
+a	p	BbbA	BbbA
+.(){2}		B_ 	<,,B><,,_><,, >
+_b(|[^ab] )|B{0,2}	i	b	<,,b><,,>
+_-		\n bA\n aa	\n bA\n aa
+[a-]{1,2}\n[^]-]a|[a-z]+()|1{2,}?a{0}?\\D*	i	aaB_-b	<,,aaB>_-<,,b>
+ a|a{0}	p	11b	<,,>1<,,>1<,,>b<,,>
+A^	n	aAbbbA\nA\n1 	aAbbbA\nA\n1 
+b	i	bba-1 _bBaba	<,,b><,,b>a-1 _<,,b><,,B>a<,,b>a
+(a|.{0}-)	p	\n\naB\n	\n\n<a,,a>B\n
+[ab]?\\M1	n	a\n-ab-B	a\n-ab-B
+b.[a-]	n	bA_aabbab 	bA_aa<,,bba>b 
+1*		 11_1\naa_1	<,,> <,,11><,,>_<,,1><,,>\n<,,>a<,,>a<,,>_<,,1><,,>
+\\W{0,2}1{2,}(?:b(a\\m_).*([^]-]\\s {2}1*|)){0,2}a	n	1b	1b
+(){2,}?\\D{2,}_{0,2}|((-|b)a|.{1,2}).(?:\\x61)\\m	w	1Aa	1<,,Aa>
+b?A|\\w(?:b)bA|b	n	 aa 	 aa 
+a{2,} . 	n	 bBb_A_-bA 	 bBb_A_-bA 
+b+(?:\\y){0,2}_ ?		 ab_b	 a<,,b_>b
+a\\-{0,2}a|[]a]|[^]-]a.	n	bbA\nbaab_1Ab	bbA\n<,,baa>b_1Ab
+(\\-{0}a(?:_1?B{0,2}|bb{1,2}|[A-b])B)|1{0}?	n	ba	<,,>b<,,>a<,,>
+(b)|b\\M\\D\\-	p	\nbbab	\n<b,,b><b,,b>a<b,,b>
+_{2,}?[^a]_{2}?		Bb11B\n 	Bb11B\n 
+(|B?A|() {0}\\d[[:alpha:]1]{2,}){2}?\\s{2,}?[\\w-]\\y		- ab-bb\n	- ab-bb\n
+\\d{0}		bAa	<,,>b<,,>A<,,>a<,,>
+\\s{0,2}	p	1a	<,,>1<,,>a<,,>
+(|)|a.(\\W(b|b*a{1,2})\\m){2,}	i	Aaa-1	<,,>A<,,>a<,,>a<,,>-<,,>1<,,>
+(|.([^a]B{0})|1*(?:[^ab]?a{0}a))(|(?:_{2,})+)+_|()		baa\n_ab_ B\nb	<,,>b<,,>a<a\n,\n,a\n_><ab,b,ab_><,,> <,,>B<,,>\n<,,>b<,,>
+(?:[a-z])	p	-ba	-<,,b><,,a>
+\\m[]a]{2}?((\\-|b1|-.+?))|.??		 aBa\n1B	<,, ><,,a><,,B><,,a><,,\n><,,1><,,B><,,>
+(?:(1.1{1,2}a*)\\-a{2}B*|(a{1,2}\\nA|-B\\-a?)a){2}|\\d{1,2}.?	i	1a   ababaaA	<,,1a>   ababaaA
+.(?:(?:_-{1,2}?[\\w-])[A-b]{0,2})|a		b-Abbabab	b-Abb<,,a>b<,,a>b
+((b{0}a |a-{2}\\Db*)?.{2}|)-A(?:(aab?B))|(-{0})|B{2,}	n	ba--Ba\nb1	<,,>b<,,>a<,,>-<,,>-<,,>B<,,>a<,,>\n<,,>b<,,>1<,,>
+(?:)	p	\n	<,,>\n<,,>
+.	w	_1b-\nbab_ b	<,,_><,,1><,,b><,,-><,,\n><,,b><,,a><,,b><,,_><,, ><,,b>
+\\W{1,2}	w	B -Bb	B<,, ->Bb
+[^]-]{0,2}A\\d(.(?:|-b){0,2}[^a]){1,2}		_	_
+B1b|(?:B{0,2} |(?:a\n)[a-]_)\\s*a+|\\W?b		Bba\n  	B<,,b>a\n  
+.+(|b|(\\n1{2,})?b)a		baba--	<,,baba>--
+.	n	bbbb b	<,,b><,,b><,,b><,,b><,, ><,,b>
+(.)b{0}|- A|. {2,}		-	<-,,->
+[a-].	w	ba1_baB-	b<,,a1>_b<,,aB>-
+-baB{1,2}|()+1	p	 1\nabb-A	 <,,1>\nabb-A
+\\D(.{2,})+b	w	_b1	_b1
+(?:|b)|\\s[a-]{2,}	w	bAaaaB	<,,b><,,>A<,,>a<,,>a<,,>a<,,>B<,,>
+\\-{0}(?:[A-b]\\W*[^a](?:Aa|[ab]{0}_b{1,2}_{0,2}?)*?)	n	-a-	-<,,a->
+\\W|\\--|(Bb{2}-)(1)B(1b|_?a{0})?	i	aA	aA
+b	n	B_a-Bb1-	B_a-B<,,b>1-
+(?:||)(?:(?:ab)+(b-|.*a|b-A\\S{0}){2,}B{2,})B	w	ab1\nBaabB\n	ab1\nBaabB\n
+ ?|A? |.((\\x61)*)a	i	b1 1baAA_\nbb	<,,>b<,,>1<,, ><,,>1<aA,A,baAA><,,>_<,,>\n<,,>b<,,>b<,,>
+\\-*	w	aab_b\na\nbb\n 	<,,>a<,,>a<,,>b<,,>_<,,>b<,,>\n<,,>a<,,>\n<,,>b<,,>b<,,>\n<,,> <,,>
+[[:digit:]_]{1,2}	p	 a_AA-1	 a<,,_>AA-<,,1>
+(){0,2}	p	1	<,,>1<,,>
+[^]-]_?()((?:[^ab]a)?(a_{2}|1\\W{2,}b{0,2}-)){0}	i	aBa	<,,a><,,B><,,a>
+(-(ab{0}).a|-*_{0}\\x61{0,2}).*b{2,}		aaba\n-b bbb	<aa,,aaba\n-b bbb>
+B.|(\\d*(?:b{2,}bB||b + *)|(a)){2,}[\\w-]|.{0}a{2,}	p	--	<,,-><,,->
+(?: )*-(?:_(b{0}|_|-A)\\W*(?:a))*|\\Y +B|a		a-bb-a\n-BaA	<,,a><,,->bb<,,-><,,a>\n<,,->B<,,a>A
+a		abAb\nbA\nBb1A	<,,a>bAb\nbA\nBb1A
+_[\\s](?:(){0}1{0})	n	 _\n_b	 <,,_\n>_b
+(?:(\\S{0}?1|.-{0}|)?)[^]-]|( {1,2}bb(1))[[:digit:]_][ab]{0}		aB 1bAA\nb	<a,,aB>< ,, 1><b,,bA><A,,A\n><,,b>
+(A)?(?:)(B(_1.[a-z]){0}){2,} +|b	n	bb1b1b_	<,,b><,,b>1<,,b>1<,,b>_
+(?:)Bb[[:digit:]_]*?		_ab	_ab
+b[\\s]?|b+|\\Z		 ab\nab\nb	 a<,,b\n>a<,,b\n><,,b><,,>
+.+	i	\nbBbaA_	<,,\nbBbaA_>
+\\W1|((?:\\x61[\\w-]){0}B(-|__){0,2})a(?:\\x61 )a{0,2}		\n	\n
+b	n	babb_\n_	<,,b>a<,,b><,,b>_\n_
+-		Bb1aba-1bBb	Bb1aba<,,->1bBb
+a{0}|\\W{0,2}a	i	b\naBb	<,,>b<,,\na><,,>B<,,>b<,,>
+.b{0,2}b	p	Bb	<,,Bb>
+.\\y\\-?|1		a\nbabb-_\nba	<,,a><,,\n>bab<,,b-><,,_><,,\n>b<,,a>
+_\\W|b*\\d(([\\s]|1{0,2}b))	w	 aAbaa_-a\n	 aAbaa<,,_->a\n
+1+(?:)|[]a]?(?:( {2,}a|.1)(b^){2})|a{2,}( {2,}) 	p	a1_	a<,,1>_
+((?:Bb ?)|(b{1,2})(b +a{2}1|b)\\-{0}-{1,2})|B{2,}[a-z]		-BaAa	-BaAa
+-+?a(?:1{0}|[A-b])?_*	n	\n _abb 	\n _abb 
+1[a-z]+	i	1b ab1a	<,,1b> ab<,,1a>
+((?: a|_+[]a])A|)|\\s(([[:alpha:]1]b+\\m){0,2}|(?:\\x61) )+|B		bba\n	<,,>b<,,>b<,,>a<,,\n><,,>
+B*b\\n{0,2}b		\n_ b_ BabBbb	\n_ b_ Bab<,,Bbb>
+b(?:.){2}\n|\\D(\\S)	i	bAa\na_b_	<,,bAa\n><_,,a_><_,,b_>
+a|_[]a]{0,2}	n	a	<,,a>
+(1(\\D)+|-(a.{1,2} {1,2})B|\\W(A{1,2}Baa*))A		a	a
+(A{1,2})|a		b_bbB\nBa	b_bbB\nB<,,a>
+b	i	bb b-a	<,,b><,,b> <,,b>-a
+[\\s]b(a.\\S)|[]a]|\\d{0,2}a{0,2}\\Z\\-		abbB	<,,a>bbB
+\\S{2}|[ab]a|b?\\x61	i	aB\na	<,,aB>\n<,,a>
+1??		_abB	<,,>_<,,>a<,,>b<,,>B<,,>
+.|[ab]{2}		\n bb	<,,\n><,, ><,,bb>
+b{2}A{0}	p	  	  
+1	n	aaab1	aaab<,,1>
+[^ab]?.{0}|1{2}	w	BaB	<,,B><,,>a<,,B><,,>
+(.{2}){1,2}b +a	n	aaa1	aaa1
+a{1,2}b?	p	-	-
+A(?:a()?(bB){0})	w	aAab	a<,,Aa>b
+.*	w	a	<,,a><,,>
+()+ +-B		1A  	1A  
+.(^|$(\\sa?a{0,2}B??){0})	w	\n	<,,\n>
+[a-z]B(?:b{2,}b{0})1		-11	-11
+[]a]{0,2}(?:1\\n){0}a{2,}(()|[\\w-]){2,}	w	Bb	Bb
+(B.|b{1,2}b{1,2}a)b{2}(\\x61(-))| {0}	n	_BbBaBBba	<,,>_<,,>B<,,>b<,,>B<,,>a<,,>B<,,>B<,,>b<,,>a<,,>
+b+[[:digit:]_]{2,}(\\n+b){2}|A\\n??B{1,2}|(?:|\\x61{2}).{2,}1	p	B-1	<,,B-1>
+b	p	a_AaabAbba b	a_Aaa<,,b>A<,,b><,,b>a <,,b>
+ba{0}?|_B|a {0,2}?		ab_bAaba\n	<,,a><,,b>_<,,b>A<,,a><,,b><,,a>\n
+(?:\\S)(|)\\D		a-_ Bbb	<,,a-><,,_ ><,,Bb>b
+b*1{0,2}	i	__bb\na_b Baa	<,,>_<,,>_<,,bb><,,>\n<,,>a<,,>_<,,b><,,> <,,B><,,>a<,,>a<,,>
+()(b+?(){1,2}?)?	i	aba	<,,>a<,b,b><,,>a<,,>
+Bb{2}	n	b _Bbb	b _<,,Bbb>
+\\s*\\s|1*		 abaa_ba\nab-	<,, ><,,>a<,,>b<,,>a<,,>a<,,>_<,,>b<,,>a<,,\n><,,>a<,,>b<,,>-<,,>
+\\S-*	i	BaA-a a\n	<,,B><,,a><,,A-><,,a> <,,a>\n
+\\Y{0}		Aba a\n  \nB	!
+(\\M){0,2}b(?:ba{1,2}|[^a](?:)a{0})	w	abb1ba aba	a<,,bb>1ba aba
+()|\\d([[:digit:]_][]a]b-)+\\S{2,}	p	aB 	<,,>a<,,>B<,,> <,,>
+B+?\\M		Ba1\n 	Ba1\n 
+(1(?:bB){2,}(A){2,}a)?\\Wa	i	A aA_abAb	A<,, a>A_abAb
+\\-{2}\\n{1,2}?-|[ab]{0}|(?:\\x61+ )A	n	-bA1aBb-baA_	<,,>-<,,>b<,,>A<,,>1<,,>a<,,>B<,,>b<,,>-<,,>b<,,>a<,,>A<,,>_<,,>
+ab|(\\d+)[a-]b{2}|[\\w-]		BaaB_b	<,,B><,,a><,,a><,,B><,,_><,,b>
+(.)(-)A{0}	w	bB-b1aB 	b<B,-,B->b1aB 
+\\D{2,}?b	i	aaabAa1a	<,,aaab>Aa1a
+((?:\\x61 -{2,}a)*[^]-]*)[^ab](?:|b{0,2})	n	ba\n-_a	ba\n<,,-><,,_>a
+-((.?a)|.*|){2}|b1?\\W?		B Bb bA\n	B B<,,b ><,,b>A\n
+(a)	i	bbaa-_ba a	bb<a,,a><a,,a>-_b<a,,a> <a,,a>
+b((. [^ab]{2,}b)[ab]. ){1,2}	i	A-\n	A-\n
+(?:a{0} (|Aa{0,2}?|b )-{0,2}|| ){2}[ab]*.|(?:)b		\n	<,,\n>
+-|aa{0}1\\S*|b{1,2}.	p	-b	<,,->b
+[^a][\\s]b		bbb b1a_a	bb<,,b b>1a_a
+a	w	-ABa	-AB<,,a>
+B{1,2}[a-]\\na|A	i	b Aa-B	b <,,A><,,a>-B
+(?: {2}(b+|){2}()a{2,})*\\D*	i	b1\n	<,,b><,,>1<,,\n><,,>
+b{1,2}a{2,}|\\w{0,2}	w	A\nbaB 	<,,A><,,>\n<,,ba><,,B><,,> <,,>
+.((.{0}a)(-[\\w-])*){0,2}|  +([^a])a		a1	<,,a><,,1>
+(?:\\s*|.*|bA_)+\\S{0,2}	p	 b	<,, b><,,>
+\\A.	p	 \naa--	<,, >\naa--
+ 1|-{0}	w	\nbbaABAB	<,,>\n<,,>b<,,>b<,,>a<,,>A<,,>B<,,>A<,,>B<,,>
+[ab]|A{1,2}|(\\d[a-z]{2,}|[ab]+)B	p	b	<,,b>
+b_[ab]\n|-b\\W|b?		-	<,,>-<,,>
+.+(( {0,2}b{0,2}|_{0}?\\sb{0}?)B*)		b	<,,b>
+([^]-]B|-^*(a+b)B?|\n{0,2})-\\n[]a]	n	-  	!
+a{0,2}([\\w-]+ {0}?) 		Ba1b\n	Ba1b\n
+(1?B){0,2}	w	_b	<,,>_<,,>b<,,>
+(?:.|-(b_)|())(?:b[^a]{2}){0,2}	n	A-aA1bbba	<,,A><,,-><,,a><,,A><,,1bbb><,,a><,,>
+b+a{2,}?	w	aB_b-	aB_b-
+ |.-|\\d1a_	p	  b\n 	<,, ><,, >b\n<,, >
+(?:)[^a]a		b1Ba1ba	b1<,,Ba>1<,,ba>
+a((b+))	p	\n_	\n_
+bAa((?:ba)*)	p	aa1	aa1
+\\d?(?:b+|[^a])a(?:Aa\\s{1,2})	p	\nB1baAa	\nB1baAa
+()	w	a-aa\naBb\nA-b	<,,>a<,,>-<,,>a<,,>a<,,>\n<,,>a<,,>B<,,>b<,,>\n<,,>A<,,>-<,,>b<,,>
+B\\s1|(?:B*)|[a-z]	w	B-B-aab\nb	<,,B><,,>-<,,B><,,>-<,,a><,,a><,,b><,,>\n<,,b><,,>
+(?:a)a{0}b		aabb_Ab\na_	a<,,ab>b_Ab\na_
+(\\n)	n	bb\n	bb<\n,,\n>
+b. ( +_|\\n.{2}|)	p	b-b ab1 1	b-b a<,,b1 >1
+_		_b	<,,_>b
+a{2,}(a)b(){2}?		 b-b1Bbaaab	 b-b1Bb<a,,aaab>
+b_??(?:){1,2}	w	\naAb 1_ b	\naA<,,b> 1_ <,,b>
+b*aa?|a\\DaA{0,2}	w	b-1a1A1\nbAa	b-1<,,a>1A1\nbA<,,a>
+b_	w	aba_ b	aba_ b
+A()[[:alpha:]1]*		\na-1ab1bBb	\na-1ab1bBb
+-.(?:-a([\\w-]{0}|bB1B|a))\\S{2,}|\\S(a{0}([A-b]1)b{2}.|\\d{0})	i	b\nbb1a-	<,,b>\n<,,b><,,b><,,1><,,a><,,->
+\\d{1,2}		_aaB- bb	_aaB- bb
+b	i	b_1	<,,b>_1
+-?a()	i	\n1AabA1b1A	\n1<,,A><,,a>b<,,A>1b1<,,A>
+.{1,2}|b{2}(|)	p	b1Ba_a_1a	<,,b1><,,Ba><,,_a><,,_1><,,a>
+(?:a\\x61()*)|(?:\\A)|.{0}		Ba1a\nAAaA B1	<,,>B<,,>a<,,>1<,,>a<,,>\n<,,>A<,,>A<,,>a<,,>A<,,> <,,>B<,,>1<,,>
+.b|.[^]-]{0} +A{0,2}	w	Ba-aB1b-aB	Ba-aB<,,1b>-aB
+\\sB{2}\\S		-a bBb1b	-a bBb1b
+(?:(?:|_|a\\W)+) \\Z|(A(?:||1{0,2}))\\D[ab]*|((A+| ?|)( A)*Ab)-		A-aB1aAaaa	<A,,A-a>B1a<A,,Aaaa>
+\\D((_+){0,2})*?		-	<,,->
+a		-aaAB-	-<,,a><,,a>AB-
+(?:(?:Aa{1,2})\\D|a+\\s)[^ab]\\d		a1b\nb	a1b\nb
+[^ab]()?	w	\n	<,,\n>
+[ab]|\\WA(\\D|\\n\\W{2}B{2,}[[:alpha:]1]{1,2}|A)	p	aAba1--1bbBa	<,,a>A<,,b><,,a>1--1<,,b><,,b>B<,,a>
+(a(\\-_|.|)?.+|(aA{2}b|-b\\-{2,}|A\\A.-*)*){0,2}		aa\nba_ B 1	<aa\nba_ B 1,a,aa\nba_ B 1><,,>
+[^ab]{0}\\S+(_( )a |)a*|1		aaa\nb	<,,aaa>\n<,,b>
+[a-z](?:( *A|b{0,2})(A{0,2}1){2,}1{1,2}){1,2}.(-1*B_)	w	B1aaaAaaaA	B1aaaAaaaA
+bb?|(?:.b|b)?[^ab]*[\\s]{2}B|a(B ?)[\\w-]\\x61{1,2}	w	Ab\n 	A<,,b>\n 
+(| ?)A|(?:1-A{1,2}|| {2,})*B{1,2}	w	Aa\nBa	<,,A>a\n<,,B>a
+a(?:( |)|.?\\d (AB)|\\w\\n)_|.|((?:b? [\\s]b))1	w	b\n-bbab\n	<,,b><,,\n><,,-><,,b><,,b><,,a><,,b><,,\n>
+[^ab]|\\-\\-.{0}	w	b\naAaa aab	b<,,\n>a<,,A>aa<,, >aab
+ba*(A{0}){2}		aa\n a1baaab	aa\n a1<,,baaa><,,b>
+([a-]?)1_\\x61{0,2}|(.+$1{0})		b1_A	<,b1_A,b1_A>
+(b[A-b]|b(a_1B{1,2}|B[^ab]A|1+a-)|[ab])|(\\S)\\D	i	a_	<,,a_>
+1{1,2}?|a|b		a-aBAbaa_bb1	<,,a>-<,,a>BA<,,b><,,a><,,a>_<,,b><,,b><,,1>
+_\\-	w	-Abaa 1-	-Abaa 1-
+_{0,2}Ab	n	bbaAba	bba<,,Ab>a
+\\s(1)*[[:alpha:]1]{2,}	p	1\n--	1\n--
+(([\\s]))	n	bb1	bb1
+Aa\\n	p	bbbBA\nabb_	bbbBA\nabb_
+.b	p	1bBbbb-\na-	<,,1b><,,Bb><,,bb>-\na-
+\n		baaa\nB_-	baaa<,,\n>B_-
+[^ab]{2,}\\x61*|_{1,2}		Ba_1a\nbb	Ba<,,_1a>\nbb
+(Aa{2}){2}b	n	-bbab	-bbab
+([A-b][ab])|\\D	n	AAa	<,,A><Aa,,Aa>
+A{0,2}|[a-].(?:( {2})\\m)b{1,2}		\naab-\nBaa\n-1	<,,>\n<,,>a<,,>a<,,>b<,,>-<,,>\n<,,>B<,,>a<,,>a<,,>\n<,,>-<,,>1<,,>
+B+\\-|^A[\\w-]|b{1,2}\\w	i	Aba_bab1	<,,Ab>a_<,,ba><,,b1>
+-()		\n\n b--1aB	\n\n b<,,-><,,->1aB
+ {0,2}?		aaa1Aabb	<,,>a<,,>a<,,>a<,,>1<,,>A<,,>a<,,>b<,,>b<,,>
+ A{0,2}?|_b	n	b\n	b\n
+b{0}\\M|b+$(?:(?:\\x61B*1b|$|1a\\w)b\\d{0}b)	i	bB\nbBab-	bB<,,>\nbBab<,,>-
+^?|(.a(?:.a)[^]-])*a{2,}?\\D{2}?	i	B1aBbbbAa-a	!
+_	p	__aa	<,,_><,,_>aa
+(?:b-|(?:ab){1,2}_|(_{0}a{2}A ))*b	w	AbAb_baAab -	A<,,b>A<,,b>_<,,b>aAa<,,b> -
+_(?:)		B1-	B1-
+.b|a(?:[\\s]{0}\\Wa){0,2}[[:alpha:]1]|B		bA1bbaa1	bA<,,1b>b<,,aa>1
+(.b|^b|()\\x61+_)|\\wAa|b	w	b1abaAa\naa	<b,,b>1<ab,,ab><,,aAa>\naa
+a	i	b_ abaab- _	b_ <,,a>b<,,a><,,a>b- _
+b(|1{0}\\-\\s|(_|))	w	ba-b	<,,b>a-<,,b>
+(?:){2,}\n{2,}A{1,2}|\\n_| 1([]a]{2,}b|b\\m)	w	b-A\n	b-A\n
+[^a](?:)	i	baa -	<,,b>aa<,, ><,,->
+(B(?:\\x61{2}__?A)aa?)|[ab]{1,2}a--|[a-z][A-b]		b\nBBaa_a-	b\nBB<,,aa>_a-
+(\\S\n)*a|b{2,}[a-z]		1ba-bab1bB	1b<,,a>-b<,,a>b1bB
+[^]-](?:)_{0,2}B*		-\nb -bb	-<,,\n><,,b><,, >-<,,b><,,b>
+\\-{0,2}	p	\nb_baA	<,,>\n<,,>b<,,>_<,,>b<,,>a<,,>A<,,>
+a|\\S?b(?:()(B|)[^]-][^ab])|^bb	n	Ab_B1Bba\n1	<,,Ab_B>1Bb<,,a>\n1
+\\y(_*?(?:-b{0,2}?)+){2,}[\\s]{2,}\\s	n	\n_A 1ABb	\n_A 1ABb
+b		bbbab- 	<,,b><,,b><,,b>a<,,b>- 
+(A{0,2}(bB){0,2}A.+){0,2}|b{2}|\\w{1,2}	n	__\n	<,,__><,,>\n<,,>
+a|\\d|\\Da((\\x61*)(?:B){0}){0}b{2}	w	\n\nba a_bA\nA	\n\nb<,,a> <,,a>_bA\nA
+(|\\yb{0}-*[a-z]|b)b|(?:1a){2,}[a-z]|-(?:A*)a	p	_\nba-bBbbb	_\n<,,b>a-<,,b>B<b,,bb><,,b>
+a 	p	\nb _\nb aaB 	\nb _\nb aaB 
+b{2,}[[:alpha:]1]{0,2} a	w	bbbAb	bbbAb
+(?:a)[\\s]|a|A{0}b{2}b {1,2}		bba1bAb	bb<,,a>1bAb
+a*b*		1	<,,>1<,,>
+[a-z]?	p	-_Ab1baAb_1b	<,,>-<,,>_<,,>A<,,b><,,>1<,,b><,,a><,,>A<,,b><,,>_<,,>1<,,b><,,>

@@ -23,6 +23,7 @@ The dialect follows PostgreSQL where the two could differ. Types are strict: `1 
 - `ORDER BY … NULLS FIRST`, `LIMIT`, `OFFSET`, `FETCH FIRST n ROWS ONLY`
 - `= ANY (SELECT …)`, `> ALL (SELECT …)` and the like
 - `CASE`, `CAST` and `::`, `LIKE`, `BETWEEN`, `IS DISTINCT FROM`
+- `~`, `~*`, `!~` and `!~*` for [regular expressions](decisions/0011-regular-expressions.md), and `regexp_replace`, `regexp_substr`, `regexp_count`, `regexp_instr` and `regexp_like`, with the syntax and the choices of PostgreSQL. `\1` inside a pattern and looking ahead or behind are not there.
 - `EXPLAIN` and `EXPLAIN ANALYZE`
 - `SUGGEST INDEXES FOR` a query, an update or a removal, which is [Quarry's own](decisions/0010-suggested-indexes.md)
 

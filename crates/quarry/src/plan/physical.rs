@@ -18,6 +18,8 @@ use crate::catalog::COMPUTED;
 use crate::catalog::Index;
 use crate::codec::prefix_end;
 use crate::exec::eval::like_prefix;
+use crate::exec::func::Function;
+use crate::regex;
 use crate::sql::ast::BinaryOp;
 use crate::storage::btree::Shape;
 use crate::storage::txn::Txn;
@@ -1030,12 +1032,19 @@ impl<'a> Planner<'a> {
             false
         });
         if low.is_none() && high.is_none() {
-            // LIKE 'abc%' is the range from 'abc' to 'abd'.
+            // LIKE 'abc%' is the range from 'abc' to 'abd', and so is ~ '^abc'.
             let prefix = left.iter().enumerate().find_map(|(i, condition)| match condition {
                 Scalar::Like { expr, pattern, ignore_case: false } => match (&**expr, &**pattern) {
                     (Scalar::Column(c), Scalar::Const(Value::Text(p))) if *c == id => {
                         let (prefix, whole) = like_prefix(p);
                         (!prefix.is_empty()).then_some((i, prefix, whole))
+                    }
+                    _ => None,
+                },
+                Scalar::Call(Function::RegexpLike, args) => match &args[..] {
+                    [Scalar::Column(c), Scalar::Const(Value::Text(p))] if *c == id => {
+                        let prefix = regex::prefix(p);
+                        (!prefix.is_empty()).then_some((i, prefix, false))
                     }
                     _ => None,
                 },

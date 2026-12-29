@@ -50,9 +50,13 @@ cargo run --release -p compare --example logic -- /tmp/logic/test
 
 The first run found one wrong answer. `nullif(53, avg(x)) / 71` was divided as a real number, because `nullif` took the type of both arguments instead of the first. It also showed what was missing: descending indexes, `VARCHAR(30)`, `max(ALL x)`, and joins of more than 30 tables.
 
-## Calculations against PostgreSQL
+## Random work against PostgreSQL
 
-SQLite has no decimal numbers, times or intervals, so it cannot judge them. [`tools/against_postgres.py`](../tools/against_postgres.py) sends random calculations to PostgreSQL and to Quarry's server and compares the text of the answers, digit by digit: divisions with their number of decimal places, a month after January 31, a third of an interval, week 53, patterns of `to_char`. **Of 150,000 calculations all agree**, apart from the 0.4% that need more than the 28 digits that Quarry keeps.
+SQLite has no decimal numbers, times, intervals, regular expressions or `MERGE`, so it cannot judge them. [`tools/against_postgres.py`](../tools/against_postgres.py) sends random calculations to PostgreSQL and to Quarry's server and compares the text of the answers, digit by digit: divisions with their number of decimal places, a month after January 31, a third of an interval, week 53, patterns of `to_char`. **Of 150,000 calculations all agree**, apart from the 0.4% that need more than the 28 digits that Quarry keeps.
+
+With `--patterns` it sends random regular expressions with random texts instead, and compares every match and every group. 80,000 patterns with six texts each agree. 1,500 answers from PostgreSQL are kept in [`regex.txt`](../crates/quarry/tests/regex.txt), so every CI run checks them without a server.
+
+[`tools/merge_against_postgres.py`](../tools/merge_against_postgres.py) runs random `MERGE` statements in both and compares the count, the errors and the table that is left. 5,000 of 5,000 agree.
 
 The first run showed what was not there yet, such as `DY` in a pattern, and that `max` of 0.50 and 0.5 keeps the later one.
 

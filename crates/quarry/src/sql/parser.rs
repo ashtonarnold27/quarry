@@ -126,6 +126,11 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
     }
 }
 
+/// The operators for regular expressions, whether they ask for a match, and
+/// whether they ignore case.
+const MATCHES: [(&str, bool, bool); 4] =
+    [("~", true, false), ("~*", true, true), ("!~", false, false), ("!~*", false, true)];
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     at: usize,
@@ -1334,6 +1339,9 @@ impl<'a> Parser<'a> {
         if self.is_symbol("^") {
             return Some(POWER);
         }
+        if MATCHES.iter().any(|(symbol, ..)| self.is_symbol(symbol)) {
+            return Some(COMPARISON);
+        }
         const WORDS: [&str; 5] = ["is", "in", "like", "ilike", "between"];
         let after_not = usize::from(self.is_word("not"));
         let found = WORDS.iter().any(|word| self.word_at(after_not, word));
@@ -1367,6 +1375,19 @@ impl<'a> Parser<'a> {
             }
             let right = Box::new(self.binding(precedence + 1)?);
             return Ok(ExprKind::Binary { op, left, right });
+        }
+        if let Some((_, matches, ignore_case)) = MATCHES.iter().find(|m| self.take_symbol(m.0)) {
+            let mut args = vec![*left, self.binding(COMPARISON + 1)?];
+            if *ignore_case {
+                let kind = ExprKind::Literal(Value::text("i"));
+                args.push(Expr { kind, span: self.last });
+            }
+            let call = ExprKind::Call(Box::new(Call::new(Ident::new("regexp_like"), args)));
+            if *matches {
+                return Ok(call);
+            }
+            let expr = Box::new(Expr { kind: call, span: self.last });
+            return Ok(ExprKind::Unary { op: UnaryOp::Not, expr });
         }
         if self.take_symbol("^") {
             let right = self.binding(precedence + 1)?;

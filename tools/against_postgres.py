@@ -1,4 +1,5 @@
-"""Compares calculations with decimal numbers, times and intervals with PostgreSQL.
+"""Compares calculations with decimal numbers, times and intervals with PostgreSQL,
+or, with --patterns, regular expressions.
 
 Needs psql and a PostgreSQL server that may be written to by nobody else:
 
@@ -107,6 +108,42 @@ def query():
     return f"select to_char({moment(1)}::timestamp, '{random.choice(PATTERNS)}')"
 
 
+SETS = ["[ab]", "[^a]", "[a-z]", "[[:alpha:]1]", "[]a]", "[^]-]", "[a-]", "[\\w-]", "[A-b]", ".", "\\d", "\\w", "\\s", "\\D", "\\W"]
+PLACES = ["^", "$", "\\m", "\\M", "\\y", "\\Y", "\\A", "\\Z"]
+
+
+def pattern(depth, lazy):
+    def atom():
+        kind = random.random()
+        if depth and kind < 0.3:
+            return f"{random.choice(['(', '(', '(?:'])}{pattern(depth - 1, lazy)})"
+        return random.choice(random.choice(["aabbAB1_ -", "aabbAB1_ -", SETS]))
+
+    def branch():
+        text = ""
+        for _ in range(random.randint(0, 4)):
+            if random.random() < 0.05:
+                text += random.choice(PLACES)
+                continue
+            text += atom()
+            if random.random() < 0.35:
+                text += random.choice(["*", "+", "?", "{2}", "{1,2}", "{0,2}", "{2,}", "{0}"])
+                text += random.choice(["", "?"]) if lazy else ""
+        return text
+
+    return "|".join(branch() for _ in range(random.choice([1, 1, 1, 2, 3])))
+
+
+def match():
+    text = "".join(random.choice("ababAB1_ -\n") for _ in range(random.randrange(12))).replace("\n", "' || chr(10) || '")
+    regex = pattern(2, random.random() < 0.3)
+    options = random.choice(["", "", "", "i", "n", "p", "w"])
+    replaced = f"regexp_replace(t, p, '<\\1,\\2,\\&>', '{options}g')"
+    found = f"coalesce(regexp_substr(t, p, 1, 2, '{options}', 1), 'NULL')"
+    values = f"(values (cast('{text}' as text), cast('{regex}' as text))) as v (t, p)"
+    return f"select replace({replaced} || {found} || regexp_count(t, p, 2, '{options}'), chr(10), '/') from {values}"
+
+
 def answers(port, queries):
     script = "".join(f"\\echo ==\n{query};\n" for query in queries)
     command = ["psql", "-h", "127.0.0.1", "-p", str(port), "-U", "postgres", "-XAtq"]
@@ -120,9 +157,10 @@ def main():
     options.add_argument("--quarry", type=int, default=5433)
     options.add_argument("--count", type=int, default=20000)
     options.add_argument("--seed", type=int, default=1)
+    options.add_argument("--patterns", action="store_true")
     options = options.parse_args()
     random.seed(options.seed)
-    queries = [query() for _ in range(options.count)]
+    queries = [match() if options.patterns else query() for _ in range(options.count)]
     agree = refused = long = 0
     differ = []
     for query_, theirs, ours in zip(queries, answers(options.postgres, queries), answers(options.quarry, queries)):
