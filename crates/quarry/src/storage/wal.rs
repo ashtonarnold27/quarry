@@ -76,7 +76,8 @@ impl Wal {
         if header[..8] == *MAGIC && ![0, VERSION].contains(&version) {
             fail!(Corrupt, "the log has format {version}, and this engine reads {VERSION}");
         }
-        let mut wal = Self { file, salt: 0, chain: 0, frames: 0, length, index: FastMap::default() };
+        let mut wal =
+            Self { file, salt: 0, chain: 0, frames: 0, length, index: FastMap::default() };
         let found = u32::from_le_bytes(header[24..28].try_into().expect("four bytes"));
         if got < HEADER || found != checksum(0, &header[..24]) || &header[..8] != MAGIC {
             // The log is empty, or the power failed while it was starting
