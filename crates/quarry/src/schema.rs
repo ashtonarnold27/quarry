@@ -158,14 +158,7 @@ fn create_index(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateIndex) 
     }
     catalog.check_free(name)?;
     let table = catalog.table_mut(&definition.table)?;
-    let mut columns = Vec::new();
-    for column in &definition.columns {
-        let ordinal = table.column(column)?;
-        if columns.contains(&ordinal) {
-            return Err(err!(Name, "column {column} is named twice").at(column.span));
-        }
-        columns.push(ordinal);
-    }
+    let columns = table.index_columns(&definition.columns, definition.filter.is_some())?;
     let filter = Index::filter(table, definition.filter.as_ref())?;
     let index = Index {
         name: name.name.clone(),
@@ -317,6 +310,7 @@ fn add_column(
     // Old rows are not rewritten. They are read with the default value.
     let mut new = Table::from_definition(&definition, table.root)?;
     new.indexes.clone_from(&table.indexes);
+    new.computed.clone_from(&table.computed);
     let default = &new.columns[new.columns.len() - 1].default;
     let is_empty = {
         let mut cursor = table.tree().cursor();
@@ -393,11 +387,12 @@ fn drop_column(
     let mut new = Table::from_definition(&definition, table.root)?;
     for index in &table.indexes {
         let mut index = (**index).clone();
-        index.columns.iter_mut().filter(|c| **c > at).for_each(|c| *c -= 1);
         // Finds the places anew, or that the column is missing.
-        index.filter = match Index::filter(&new, index.filter.as_ref().map(|f| &f.expr)) {
-            Ok(filter) => filter,
-            Err(_) => return used_by_index(&index),
+        let filter = Index::filter(&new, index.filter.as_ref().map(|f| &f.expr));
+        let exprs: Vec<_> = index.columns.iter().map(|&c| table.source(c)).collect();
+        (index.filter, index.columns) = match (filter, new.index_columns(&exprs, false)) {
+            (Ok(filter), Ok(columns)) => (filter, columns),
+            _ => return used_by_index(&index),
         };
         new.indexes.push(Arc::new(index));
     }
@@ -529,6 +524,11 @@ fn rename(
         catalog::save_table(txn, &new)?;
         for index in &table.indexes {
             let mut index = Index { table: new.name.clone(), ..(**index).clone() };
+            let mut exprs: Vec<_> = index.columns.iter().map(|&c| table.source(c)).collect();
+            if own {
+                exprs.iter_mut().for_each(|expr| rename_in(expr, in_expr));
+            }
+            index.columns = new.index_columns(&exprs, false)?;
             if own && let Some(filter) = &index.filter {
                 let mut expr = filter.expr.clone();
                 rename_in(&mut expr, in_expr);

@@ -466,7 +466,16 @@ impl<'a> Parser<'a> {
         let name = self.name("an index name")?;
         self.expect_word("on")?;
         let table = self.name("a table name")?;
-        let columns = self.names()?;
+        self.expect_symbol("(")?;
+        let mut columns = Vec::new();
+        loop {
+            columns.push(self.expr()?);
+            self.take_word("asc");
+            if !self.take_symbol(",") {
+                break;
+            }
+        }
+        self.expect_symbol(")")?;
         let filter = self.filter()?;
         let index = CreateIndex { name, table, columns, filter, unique, if_not_exists };
         Ok(Statement::CreateIndex(index))

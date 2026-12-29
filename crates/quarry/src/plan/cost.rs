@@ -45,7 +45,7 @@ pub struct Estimator<'a> {
 impl Estimator<'_> {
     fn stats(&self, id: ColId) -> Option<&ColumnStats> {
         let origin = self.columns.get(id).origin.as_ref()?;
-        origin.table.stats.as_ref()?.columns.get(origin.ordinal)
+        origin.table.stats.as_ref()?.of(&origin.table, origin.ordinal)
     }
 
     /// The number of different values in a column of the whole table.
@@ -232,7 +232,7 @@ impl Estimator<'_> {
         match expr {
             Scalar::Column(id) => {
                 let origin = self.columns.get(*id).origin.as_ref();
-                if origin.is_some_and(|o| o.table.columns[o.ordinal].not_null) {
+                if origin.is_some_and(|o| o.table.at(o.ordinal).not_null) {
                     return 0.0;
                 }
                 self.stats(*id).map_or(EQUAL_GUESS, |s| s.nulls)

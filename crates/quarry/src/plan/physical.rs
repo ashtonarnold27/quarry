@@ -14,6 +14,7 @@ use super::partial::{covers, parts_of};
 use super::rules::{RuleOptions, Step, equal_to, implied, optimize};
 use super::scalar::{Scalar, SubqueryKind};
 use super::*;
+use crate::catalog::COMPUTED;
 use crate::catalog::Index;
 use crate::codec::prefix_end;
 use crate::exec::eval::like_prefix;
@@ -356,6 +357,15 @@ impl Order {
         Self { keys, fixed }
     }
 
+    /// The order after a projection, which may give a column another id.
+    fn through(&self, exprs: &[(ColId, Scalar)]) -> Self {
+        let find = |id: &ColId| {
+            exprs.iter().find(|(_, expr)| *expr == Scalar::Column(*id)).map(|(id, _)| *id)
+        };
+        let keys = self.keys.iter().map_while(|(id, falls)| Some((find(id)?, *falls)));
+        Self { keys: keys.collect(), fixed: self.fixed.iter().filter_map(find).collect() }
+    }
+
     /// Whether this order is at least as useful as another.
     fn covers(&self, other: &Self) -> bool {
         self.keys.starts_with(&other.keys) && other.fixed.iter().all(|id| self.fixed.contains(id))
@@ -516,8 +526,18 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-            // Sorting by a computed column cannot use an index, but one that is
-            // passed through keeps its id, so there is nothing to do.
+            // A column may get another id here.
+            Logical::Project { exprs, .. } => {
+                for (id, expr) in exprs {
+                    if let Scalar::Column(from) = expr {
+                        for wanted in [&mut self.interesting, &mut self.falling] {
+                            if wanted.contains(id) {
+                                wanted.insert(*from);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         plan.inputs().iter().for_each(|input| self.find_interesting(input));
@@ -662,12 +682,7 @@ impl<'a> Planner<'a> {
                 let project = |input: &Plan| {
                     let op = Op::Project { input: input.clone(), exprs: exprs.clone() };
                     let cost = input.cost + input.rows * each + once;
-                    let passed: Vec<_> = exprs
-                        .iter()
-                        .filter(|(id, e)| *e == Scalar::Column(*id))
-                        .map(|(id, _)| *id)
-                        .collect();
-                    let order = input.order.keep(&passed);
+                    let order = input.order.through(exprs);
                     make(op, columns.clone(), input.rows, input.startup + once, cost, order)
                 };
                 self.plans(input)?.iter().map(project).collect()
@@ -1937,7 +1952,7 @@ fn sorted(input: &Plan, keys: &[SortKey], limit: Option<u64>) -> Plan {
 /// How well the rows of a table follow the order of an index, from 0 to 1.
 fn closeness(table: &Table, index: &Index, shape: Shape) -> f64 {
     let Some(stats) = &table.stats else { return 0.0 };
-    let Some(first) = stats.columns.get(index.columns[0]) else { return 0.0 };
+    let Some(first) = stats.of(table, index.columns[0]) else { return 0.0 };
     // Within a value of the first column the second one gives the order, and
     // nobody knows how that fits. It does not matter if they share a page.
     let alike = shape.entries / first.distinct.max(1.0);
@@ -2040,7 +2055,9 @@ impl Physical {
     /// Whether a scan below can drop rows by the values of a column.
     fn can_sieve(&self, id: ColId) -> bool {
         match &self.op {
-            Op::Scan(access) => access.columns.iter().any(|(_, own)| *own == id),
+            Op::Scan(access) => {
+                access.columns.iter().any(|(ordinal, own)| *own == id && *ordinal < COMPUTED)
+            }
             _ => self.source(id).is_some_and(|i| self.inputs()[i].can_sieve(id)),
         }
     }
@@ -2253,7 +2270,7 @@ impl Access {
 
 impl KeyRange {
     fn show(&self, table: &Table, key: &[usize], columns: &Columns) -> String {
-        let name = |i: usize| &table.columns[key[i]].name;
+        let name = |i: usize| &table.at(key[i]).name;
         let equal = self.equal.iter().enumerate();
         let mut parts: Vec<_> =
             equal.map(|(i, e)| format!("{} = {}", name(i), e.show(columns))).collect();

@@ -4,10 +4,11 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::eval::like_bytes;
+use super::eval::{NoEnv, like_bytes};
 use super::sieve::Sieve;
 use super::{Ctx, Operator};
-use crate::catalog::{Index, Table};
+use crate::catalog::{COMPUTED, Index, Table};
+use crate::change::compact;
 use crate::codec::{
     Raw, check_columns, decode_key, encode_key, key_rowid, prefix_end, rowid_key, skip_key,
 };
@@ -182,7 +183,7 @@ impl Repeats {
         }
         let mut end = 0;
         for &ordinal in &index.columns[..self.columns] {
-            skip_key(key, &mut end, table.columns[ordinal].ty)?;
+            skip_key(key, &mut end, table.at(ordinal).ty)?;
         }
         let last = self.last.get_or_insert_default();
         last.clear();
@@ -206,8 +207,10 @@ pub struct Reader {
     pub ranges: Option<Vec<KeyRange>>,
     pub covering: bool,
     pub reverse: bool,
-    /// The columns to read, in the order of the table.
+    /// The columns to read, in the order of the table. Computed ones are last.
     pub wanted: Vec<usize>,
+    /// How to compute those, unless the index has them.
+    computed: Option<Compute>,
     pub with_rowid: bool,
     /// Conditions on columns that are looked at before the row is made, in the
     /// order of the table.
@@ -223,9 +226,51 @@ pub struct Reader {
     rows: Cursor,
 }
 
+/// Columns that are computed from a record.
+struct Compute {
+    exprs: Vec<Scalar>,
+    /// The columns that the expressions need. Their slots lead here.
+    from: Vec<usize>,
+    scratch: Row,
+}
+
+impl Compute {
+    fn of(access: &Access) -> Option<Self> {
+        let computed = access.columns.iter().filter_map(|(i, _)| i.checked_sub(COMPUTED));
+        let mut exprs: Vec<_> = computed.map(|i| access.table.computed[i].expr.clone()).collect();
+        if exprs.is_empty() || access.covering {
+            return None;
+        }
+        let from = compact(exprs.iter_mut());
+        Some(Self { exprs, from, scratch: Vec::new() })
+    }
+}
+
+/// Appends the wanted columns of a record to `out`.
+fn read_columns(
+    table: &Table,
+    rowid: i64,
+    record: &[u8],
+    wanted: &[usize],
+    computed: &mut Option<Compute>,
+    out: &mut Row,
+) -> Result<()> {
+    let Some(Compute { exprs, from, scratch }) = computed else {
+        return table.decode_some(rowid, record, wanted, out);
+    };
+    table.decode_some(rowid, record, &wanted[..wanted.len() - exprs.len()], out)?;
+    scratch.clear();
+    table.decode_some(rowid, record, from, scratch)?;
+    for expr in exprs {
+        out.push(expr.eval(scratch, &NoEnv)?);
+    }
+    Ok(())
+}
+
 impl Reader {
     pub fn new(access: &Access, ranges: Option<Vec<KeyRange>>) -> Self {
         Self {
+            computed: Compute::of(access),
             table: access.table.clone(),
             index: access.index.clone(),
             ranges,
@@ -287,7 +332,7 @@ impl Reader {
         };
         ctx.jumped(keys.len());
         if let Some(index) = &jumper.index {
-            let is_date = self.table.columns[index.columns[0]].ty == Type::Date;
+            let is_date = self.table.at(index.columns[0]).ty == Type::Date;
             self.open.extend(keys.into_iter().map(|key| {
                 let value = if is_date { Value::Date(key as i32) } else { Value::Integer(key) };
                 let mut start = Vec::new();
@@ -354,7 +399,8 @@ impl Reader {
                     let record = entry.value(ctx.txn)?;
                     found = passes_tests(&self.table, &self.tests, rowid, &record)?;
                     if found {
-                        self.table.decode_some(rowid, &record, &self.wanted, out)?;
+                        let (table, wanted) = (&self.table, &self.wanted);
+                        read_columns(table, rowid, &record, wanted, &mut self.computed, out)?;
                         out.extend(self.with_rowid.then_some(Value::Integer(rowid)));
                     }
                 }
@@ -386,7 +432,8 @@ impl Reader {
                         let record = record.value(ctx.txn)?;
                         found = passes_tests(&self.table, &self.tests, rowid, &record)?;
                         if found {
-                            self.table.decode_some(rowid, &record, &self.wanted, out)?;
+                            let (table, wanted) = (&self.table, &self.wanted);
+                            read_columns(table, rowid, &record, wanted, &mut self.computed, out)?;
                         }
                     }
                     if found {
@@ -445,7 +492,7 @@ fn from_key(
     out.resize(base + wanted.len(), Value::Null);
     let mut at = 0;
     for &ordinal in &index.columns {
-        let value = decode_key(key, &mut at, table.columns[ordinal].ty)?;
+        let value = decode_key(key, &mut at, table.at(ordinal).ty)?;
         if let Some(slot) = wanted.iter().position(|w| *w == ordinal) {
             out[base + slot] = value;
         }

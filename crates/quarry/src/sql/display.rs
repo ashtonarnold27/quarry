@@ -454,8 +454,16 @@ impl Display for Statement {
                 let unique = if index.unique { "UNIQUE " } else { "" };
                 let maybe = if index.if_not_exists { "IF NOT EXISTS " } else { "" };
                 let (name, table) = (&index.name, &index.table);
-                write!(f, "CREATE {unique}INDEX {maybe}{name} ON {table}")?;
-                columns(f, &index.columns)?;
+                write!(f, "CREATE {unique}INDEX {maybe}{name} ON {table} (")?;
+                for (i, expr) in index.columns.iter().enumerate() {
+                    f.write_str(if i == 0 { "" } else { ", " })?;
+                    // PostgreSQL wants brackets round anything but a call.
+                    match expr.kind {
+                        ExprKind::Column { .. } | ExprKind::Call { .. } => write!(f, "{expr}")?,
+                        _ => write!(f, "({expr})")?,
+                    }
+                }
+                f.write_str(")")?;
                 tail(f, index.filter.as_ref(), &[])
             }
             Self::CreateView(view) => {

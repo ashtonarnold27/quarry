@@ -4,6 +4,7 @@
 //! created the object, so there is no second format to keep up to date: opening
 //! a database parses its own definitions.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ pub struct Table {
     pub checks: Vec<Expr>,
     pub foreign_keys: Vec<ForeignKey>,
     pub indexes: Vec<Arc<Index>>,
+    /// What its indexes hold besides columns.
+    pub computed: Vec<Computed>,
     pub stats: Option<Arc<TableStats>>,
     pub definition: CreateTable,
 }
@@ -51,11 +54,27 @@ pub struct ForeignKey {
     pub on_delete: OnDelete,
 }
 
+/// From this number on, columns are not stored but computed from others, for
+/// the sake of an index: `CREATE INDEX … ON people (lower(name))`.
+pub const COMPUTED: usize = 1 << 24;
+
+#[derive(Clone, Debug)]
+pub struct Computed {
+    /// Its name is the expression as text.
+    pub column: Column,
+    pub source: Expr,
+    /// The same over the places of a row.
+    pub expr: Scalar,
+    /// Whether a row of nothing but `NULL` gives `NULL`, as if it was stored.
+    pub is_strict: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Index {
     pub name: String,
     pub table: String,
     pub root: PageId,
+    /// Places in the table, or from [`COMPUTED`] on in [`Table::computed`].
     pub columns: Vec<usize>,
     /// A partial index has only the rows that this is true for.
     pub filter: Option<Arc<IndexFilter>>,
@@ -119,6 +138,7 @@ impl Table {
             checks: Vec::new(),
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
+            computed: Vec::new(),
             stats: None,
             definition: definition.clone(),
         };
@@ -263,8 +283,94 @@ impl Table {
     }
 
     pub fn column_names(&self, columns: &[usize]) -> String {
-        let names: Vec<_> = columns.iter().map(|&i| self.columns[i].name.as_str()).collect();
+        let names: Vec<_> = columns.iter().map(|&i| self.at(i).name.as_str()).collect();
         names.join(", ")
+    }
+
+    /// A column that is stored or computed.
+    pub fn at(&self, ordinal: usize) -> &Column {
+        match ordinal.checked_sub(COMPUTED) {
+            Some(i) => &self.computed[i].column,
+            None => &self.columns[ordinal],
+        }
+    }
+
+    /// What to write in `CREATE INDEX` for a column.
+    pub fn source(&self, ordinal: usize) -> Expr {
+        match ordinal.checked_sub(COMPUTED) {
+            Some(i) => self.computed[i].source.clone(),
+            None => {
+                let name = Ident::new(&self.columns[ordinal].name);
+                let span = name.span;
+                Expr { kind: ExprKind::Column { table: None, name }, span }
+            }
+        }
+    }
+
+    /// The value of a column that is stored or computed.
+    pub fn value<'a>(&self, row: &'a [Value], ordinal: usize) -> Result<Cow<'a, Value>> {
+        Ok(match ordinal.checked_sub(COMPUTED) {
+            Some(i) => Cow::Owned(self.computed[i].expr.eval(row, &NoEnv)?),
+            None => Cow::Borrowed(&row[ordinal]),
+        })
+    }
+
+    /// Whether two rows have the same values in an index.
+    pub fn same_values(&self, index: &Index, a: &[Value], b: &[Value]) -> Result<bool> {
+        for &column in &index.columns {
+            if self.value(a, column)? != self.value(b, column)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The computed columns that an index has. Others were left by an index
+    /// that is gone, and may fail now.
+    pub fn computed_in_use(&self) -> Vec<usize> {
+        let mut used: Vec<_> =
+            self.indexes.iter().flat_map(|i| i.columns.iter().copied()).collect();
+        used.retain(|ordinal| *ordinal >= COMPUTED);
+        used.sort_unstable();
+        used.dedup();
+        used
+    }
+
+    /// The columns of a new index. Expressions become computed columns.
+    pub fn index_columns(&mut self, exprs: &[Expr], partial: bool) -> Result<Vec<usize>> {
+        let mut columns = Vec::new();
+        for expr in exprs {
+            let ordinal = match &expr.kind {
+                ExprKind::Column { table: None, name } => self.column(name)?,
+                _ => self.computed_column(expr, partial)?,
+            };
+            if columns.contains(&ordinal) {
+                let name = &self.at(ordinal).name;
+                return Err(err!(Name, "column {name} is named twice").at(expr.span));
+            }
+            columns.push(ordinal);
+        }
+        Ok(columns)
+    }
+
+    fn computed_column(&mut self, source: &Expr, partial: bool) -> Result<usize> {
+        let (expr, ty) = crate::plan::bind::index_expr(self, source)?;
+        if let Scalar::Slot(slot) = expr {
+            return Ok(slot);
+        }
+        if partial && expr.can_fail() {
+            let error = err!(Unsupported, "{source} can fail for a row that is not in the index");
+            return Err(error.at(source.span).hint("leave out the WHERE, or index a column"));
+        }
+        let name = source.to_string();
+        if let Some(i) = self.computed.iter().position(|c| c.expr == expr) {
+            return Ok(COMPUTED + i);
+        }
+        let nothing = vec![Value::Null; self.columns.len()];
+        let is_strict = expr.eval(&nothing, &NoEnv).is_ok_and(|value| value.is_null());
+        let column = Column { name, ty, not_null: false, default: Value::Null };
+        self.computed.push(Computed { column, source: source.clone(), expr, is_strict });
+        Ok(COMPUTED + self.computed.len() - 1)
     }
 }
 
@@ -372,11 +478,12 @@ impl Catalog {
             ("index", [Value::Integer(root), Value::Boolean(automatic), Value::Text(sql)]) => {
                 if let Statement::CreateIndex(definition) = parse_one(sql)? {
                     let table = self.table_mut(&definition.table)?;
+                    let partial = definition.filter.is_some();
                     let index = Index {
                         name: name.into(),
                         table: table.name.clone(),
                         root: *root as PageId,
-                        columns: table.columns(&definition.columns)?,
+                        columns: table.index_columns(&definition.columns, partial)?,
                         filter: Index::filter(table, definition.filter.as_ref())?,
                         unique: definition.unique,
                         automatic: *automatic,
@@ -468,7 +575,7 @@ pub fn save_table(txn: &mut Txn, table: &Table) -> Result<()> {
 }
 
 pub fn save_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
-    let columns = index.columns.iter().map(|&i| Ident::new(&table.columns[i].name));
+    let columns = index.columns.iter().map(|&i| table.source(i));
     let sql = Statement::CreateIndex(CreateIndex {
         name: Ident::new(&index.name),
         table: Ident::new(&table.name),

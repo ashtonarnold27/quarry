@@ -15,6 +15,7 @@ use super::relational::*;
 use super::sieve::Sieve;
 use super::window::{Call, Window};
 use super::{BoxedOperator, Ctx, Event, OpStats, Probe, RunOptions, SubPlanKind, SubPlanState};
+use crate::catalog::COMPUTED;
 use crate::error::Result;
 use crate::plan::physical::{KeyRange, Op, Plan, QueryPlan};
 use crate::plan::{Aggregate, ColId, JoinType, Scalar, SortKey, SubqueryKind};
@@ -100,6 +101,11 @@ struct Builder<'p> {
     sieves: Vec<(ColId, Rc<Sieve>)>,
 }
 
+/// The column of a slot, if it can be found in a record.
+fn stored(reader: &Reader, slot: usize) -> Option<usize> {
+    reader.wanted.get(slot).copied().filter(|ordinal| *ordinal < COMPUTED)
+}
+
 impl Builder<'_> {
     fn build(&mut self, plan: &Plan, number: &mut usize) -> BoxedOperator {
         let id = *number;
@@ -110,7 +116,7 @@ impl Builder<'_> {
                 let mut reader = Reader::new(access, ranges);
                 let mut filter = self.resolve_all(&access.filter, &plan.columns);
                 if !access.covering {
-                    reader.tests = take_tests(&mut filter, |slot| reader.wanted.get(slot).copied());
+                    reader.tests = take_tests(&mut filter, |slot| stored(&reader, slot));
                 }
                 for (ordinal, id) in &access.columns {
                     let own = self.sieves.iter().filter(|(other, _)| other == id);
@@ -195,7 +201,7 @@ impl Builder<'_> {
                 let mut filter = self.resolve_all(&right.filter, &both);
                 if !right.covering {
                     let own = |slot: usize| slot.checked_sub(left.columns.len());
-                    let ordinal = |slot| reader.wanted.get(own(slot)?).copied();
+                    let ordinal = |slot| stored(&reader, own(slot)?);
                     reader.tests = take_tests(&mut filter, ordinal);
                     reader.tests.sort_by_key(|(ordinal, _)| *ordinal);
                 }

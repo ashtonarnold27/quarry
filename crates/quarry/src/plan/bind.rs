@@ -106,24 +106,58 @@ pub fn bind_constant(expr: &Expr, params: &[Value]) -> Result<Scalar> {
     Ok(scalar)
 }
 
-/// Binds the `WHERE` of an index, over the places of a row.
-pub fn index_filter(table: &Table, expr: &Expr) -> Result<Vec<Scalar>> {
+/// Binds something in an index, which sees one row of its table.
+fn in_index<T>(
+    table: &Table,
+    expr: &Expr,
+    bind: impl FnOnce(&mut Binder, &Scope) -> Result<Scalar>,
+    then: impl FnOnce(Scalar, &Columns) -> Result<T>,
+    parts: impl FnOnce(&mut T) -> &mut [Scalar],
+) -> Result<T> {
     let catalog = Catalog::default();
     let mut binder = Binder::new(&catalog, &[]);
     let (bound, _) = binder.scan(&Arc::new(table.clone()), &table.name, false);
     let ids: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
     let source = Source { alias: table.name.clone(), columns: bound.outputs };
     let scope = Scope { sources: vec![source], ..Scope::default() };
-    let condition = binder.condition(expr, &scope, &mut Calls::none("an index"))?;
-    if condition.has_subquery() || condition.is_volatile() {
+    let scalar = bind(&mut binder, &scope)?;
+    if scalar.has_subquery() || scalar.is_volatile() {
         let error = err!(Unsupported, "an index can only look at the row itself");
         return Err(error.at(expr.span));
     }
-    let mut parts = super::rules::normal(condition, &binder.columns);
-    for part in &mut parts {
+    let mut bound = then(scalar, &binder.columns)?;
+    for part in parts(&mut bound) {
         part.substitute(&|id| ids.iter().position(|i| *i == id).map(Scalar::Slot));
     }
-    Ok(parts)
+    Ok(bound)
+}
+
+/// Binds the `WHERE` of an index, over the places of a row.
+pub fn index_filter(table: &Table, expr: &Expr) -> Result<Vec<Scalar>> {
+    in_index(
+        table,
+        expr,
+        |binder, scope| binder.condition(expr, scope, &mut Calls::none("an index")),
+        |condition, columns| Ok(super::rules::normal(condition, columns)),
+        |parts| parts,
+    )
+}
+
+/// Binds an expression that is indexed, over the places of a row.
+pub fn index_expr(table: &Table, expr: &Expr) -> Result<(Scalar, Type)> {
+    in_index(
+        table,
+        expr,
+        |binder, scope| binder.expr(expr, scope, &mut Calls::none("an index")),
+        |scalar, columns| {
+            let scalar = super::rules::normal_expr(scalar, columns);
+            match scalar.ty(columns) {
+                Some(ty) if !scalar.columns().is_empty() => Ok((scalar, ty)),
+                _ => Err(err!(Type, "{expr} is the same for every row").at(expr.span)),
+            }
+        },
+        |(scalar, _)| std::slice::from_mut(scalar),
+    )
 }
 
 impl<'a> Binder<'a> {
@@ -859,7 +893,18 @@ impl<'a> Binder<'a> {
             outputs.push((column.name.clone(), id));
         }
         let rowid = with_rowid.then(|| self.columns.add("rowid", Some(Type::Integer)));
-        let columns = outputs.iter().enumerate().map(|(i, (_, id))| (i, *id)).collect();
+        let mut columns: Vec<_> = outputs.iter().enumerate().map(|(i, (_, id))| (i, *id)).collect();
+        // Nobody can ask for these by name. A rule finds uses for them.
+        for ordinal in table.computed_in_use() {
+            let column = table.at(ordinal);
+            let id = self.columns.push(ColumnInfo {
+                name: column.name.clone(),
+                table: Some(alias.into()),
+                ty: Some(column.ty),
+                origin: Some(Origin { table: table.clone(), ordinal, instance }),
+            });
+            columns.push((ordinal, id));
+        }
         let plan = Logical::Scan { table: table.clone(), alias: alias.into(), columns, rowid };
         (BoundQuery { plan, outputs }, rowid)
     }

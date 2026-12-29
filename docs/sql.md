@@ -32,6 +32,7 @@ Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg`, `bool_and`, `bool
 
 - `CREATE TABLE`, also `AS` a query, `CREATE [UNIQUE] INDEX`, `CREATE VIEW`, and `DROP` for each
 - `CREATE INDEX … WHERE` for an index that holds only some rows
+- `CREATE INDEX … (lower(name))` for an index on an expression, which can also be `UNIQUE`
 - `ALTER TABLE` to add or drop a column, or rename a column or the table
 - `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, and `REFERENCES` with `ON DELETE CASCADE`, `SET NULL` or `RESTRICT`
 - `ANALYZE` collects statistics for the planner
@@ -51,4 +52,4 @@ The tables `quarry_tables`, `quarry_columns` and `quarry_indexes` describe the d
 
 ## Not there
 
-Triggers, row values such as `(a, b) = (1, 2)`, and indexes on expressions or in descending order. A database file belongs to one process at a time.
+Triggers, row values such as `(a, b) = (1, 2)`, and indexes in descending order. An index can be read in both directions, so the last one only matters for mixed orders. A database file belongs to one process at a time.

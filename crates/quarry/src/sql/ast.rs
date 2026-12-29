@@ -459,7 +459,8 @@ pub enum OnDelete {
 pub struct CreateIndex {
     pub name: Ident,
     pub table: Ident,
-    pub columns: Vec<Ident>,
+    /// Columns, or expressions over them.
+    pub columns: Vec<Expr>,
     /// The rows to index. None means all.
     pub filter: Option<Expr>,
     pub unique: bool,

@@ -34,6 +34,8 @@ pub struct Generator {
     /// Conditions of partial indexes: a column and what must be true of it.
     /// Queries repeat them, or those indexes would hardly ever be used.
     partial: Vec<(String, String)>,
+    /// Expressions in indexes.
+    indexed: Vec<(Ty, &'static str)>,
 }
 
 pub struct Query {
@@ -44,6 +46,20 @@ pub struct Query {
     pub sorted_by: Vec<usize>,
 }
 
+/// What an index can hold instead of a column. `@` stands before each column.
+const EXPRESSIONS: [(Ty, &str); 10] = [
+    (Ty::Int, "length(@s)"),
+    (Ty::Int, "abs(@k)"),
+    (Ty::Int, "(@k + @n)"),
+    (Ty::Int, "(@n % 3)"),
+    (Ty::Int, "coalesce(@k, 3)"),
+    (Ty::Real, "(@r + @n)"),
+    (Ty::Real, "coalesce(@r, 0.5)"),
+    (Ty::Text, "lower(@s)"),
+    (Ty::Text, "upper(@s)"),
+    (Ty::Text, "(@s || 'b')"),
+];
+
 /// A list of columns named `c0`, `c1` and so on.
 fn named(exprs: &[String]) -> String {
     let list: Vec<_> = exprs.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
@@ -52,7 +68,7 @@ fn named(exprs: &[String]) -> String {
 
 impl Generator {
     pub fn new(seed: u64) -> Self {
-        Self { rng: Rng::new(seed), alias: 0, partial: Vec::new() }
+        Self { rng: Rng::new(seed), alias: 0, partial: Vec::new(), indexed: Vec::new() }
     }
 
     fn below(&mut self, n: usize) -> usize {
@@ -106,8 +122,18 @@ impl Generator {
                 let first = self.pick(&["k", "n", "r", "s", "d"]);
                 let second = self.pick(&["", "", ", id", ", k", ", s"]);
                 let second = if second.ends_with(first) { "" } else { second };
+                let computed = self.chance(30).then(|| self.pick(&EXPRESSIONS));
+                let first = match computed {
+                    Some((ty, expression)) => {
+                        self.indexed.push((ty, expression));
+                        expression.replace('@', "")
+                    }
+                    None => first.into(),
+                };
+                let can_fail =
+                    computed.is_some_and(|(_, e)| e.contains(['+', '%']) || e.contains("abs"));
                 let filter = match self.below(3) {
-                    0 => {
+                    0 if !can_fail => {
                         let scope: Scope =
                             COLUMNS.iter().map(|(name, ty)| ((*name).into(), *ty)).collect();
                         let ty = self.pick(&[Ty::Int, Ty::Int, Ty::Real, Ty::Text]);
@@ -135,6 +161,23 @@ impl Generator {
         statements
     }
 
+    /// An expression that some index holds, over one of the tables.
+    fn indexed(&mut self, ty: Ty, scope: &Scope) -> Option<String> {
+        let fitting: Vec<_> = self.indexed.iter().filter(|(t, _)| *t == ty).copied().collect();
+        if fitting.is_empty() {
+            return None;
+        }
+        let (_, expression) = self.pick(&fitting);
+        // Subqueries give their columns other names.
+        let tables: Vec<_> = scope
+            .iter()
+            .filter_map(|(name, _)| name.strip_suffix('d'))
+            .filter(|table| table.is_empty() || table.ends_with('.'))
+            .collect();
+        let table = tables.get(self.below(tables.len().max(1)))?;
+        Some(expression.replace('@', table))
+    }
+
     fn column(&mut self, ty: Ty, scope: &Scope) -> Option<String> {
         let fitting: Vec<_> = scope.iter().filter(|(_, t)| *t == ty).collect();
         // Inner tables come last, and should be used most.
@@ -152,6 +195,11 @@ impl Generator {
     }
 
     pub fn expr(&mut self, ty: Ty, scope: &Scope, depth: usize) -> String {
+        if self.chance(12)
+            && let Some(expression) = self.indexed(ty, scope)
+        {
+            return expression;
+        }
         if depth == 0 || self.chance(45) {
             return self.atom(ty, scope);
         }
@@ -215,6 +263,11 @@ impl Generator {
     /// possible, because two date literals would just be two texts.
     fn pair(&mut self, scope: &Scope, depth: usize) -> (String, String) {
         let ty = self.pick(&TYPES);
+        if self.chance(15)
+            && let Some(left) = self.indexed(ty, scope)
+        {
+            return (left, self.expr(ty, scope, depth));
+        }
         let left = match self.column(ty, scope) {
             Some(column) if ty == Ty::Date || self.chance(60) => column,
             _ => self.expr(Ty::Int, scope, depth),

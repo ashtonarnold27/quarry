@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::catalog::{Catalog, ForeignKey, Index, Table};
+use crate::catalog::{COMPUTED, Catalog, ForeignKey, Index, Table};
 use crate::codec::{decode_key, encode_key, key_rowid, rowid_key};
 use crate::error::{Result, err, fail};
 use crate::exec::eval::{Env, NoEnv};
@@ -40,11 +40,13 @@ pub struct Updated {
     pub new: Row,
 }
 
-fn index_key(index: &Index, row: &[Value], rowid: i64) -> Vec<u8> {
+fn index_key(table: &Table, index: &Index, row: &[Value], rowid: i64) -> Result<Vec<u8>> {
     let mut key = Vec::new();
-    index.columns.iter().for_each(|&column| encode_key(&mut key, &row[column]));
+    for &column in &index.columns {
+        encode_key(&mut key, &*table.value(row, column)?);
+    }
     key.extend_from_slice(&rowid_key(rowid));
-    key
+    Ok(key)
 }
 
 impl<'a> Changes<'a> {
@@ -104,10 +106,10 @@ impl<'a> Changes<'a> {
             }
             self.check_row(table, &change.new)?;
             for index in &table.indexes {
-                let same = index.columns.iter().all(|&c| change.old[c] == change.new[c])
-                    && self.new_id(table, change) == change.rowid;
+                let same = self.new_id(table, change) == change.rowid
+                    && table.same_values(index, &change.old, &change.new)?;
                 if index.holds(&change.old)? && !(same && index.holds(&change.new)?) {
-                    let key = index_key(index, &change.old, change.rowid);
+                    let key = index_key(table, index, &change.old, change.rowid)?;
                     index.tree().delete(self.txn, &key)?;
                 }
             }
@@ -140,7 +142,7 @@ impl<'a> Changes<'a> {
         table.tree().delete(self.txn, &rowid_key(rowid))?;
         for index in &table.indexes {
             if index.holds(&row)? {
-                index.tree().delete(self.txn, &index_key(index, &row, rowid))?;
+                index.tree().delete(self.txn, &index_key(table, index, &row, rowid)?)?;
             }
         }
         if self.is_parent(table) {
@@ -166,13 +168,14 @@ impl<'a> Changes<'a> {
                 continue;
             }
             if let Some(old) = old
-                && index.columns.iter().all(|&c| old[c] == row[c])
+                && table.same_values(index, old, row)?
                 && index.holds(old)?
             {
                 continue;
             }
-            if index.unique && self.find_unique(index, row)?.is_some() {
-                let values: Vec<_> = index.columns.iter().map(|&c| row[c].to_sql()).collect();
+            if index.unique && self.find_unique(table, index, row)?.is_some() {
+                let shown = |&column: &usize| Ok(table.value(row, column)?.to_sql());
+                let values: Vec<_> = index.columns.iter().map(shown).collect::<Result<_>>()?;
                 let columns = table.column_names(&index.columns);
                 let verb = if values.len() == 1 { "exists" } else { "exist" };
                 fail!(
@@ -182,7 +185,7 @@ impl<'a> Changes<'a> {
                     values.join(", ")
                 );
             }
-            index.tree().insert(self.txn, &index_key(index, row, rowid), &[])?;
+            index.tree().insert(self.txn, &index_key(table, index, row, rowid)?, &[])?;
         }
         table.tree().insert(self.txn, &key, &table.encode_row(row))?;
         for (i, foreign) in table.foreign_keys.iter().enumerate() {
@@ -199,13 +202,14 @@ impl<'a> Changes<'a> {
 
     /// The row that has the same values in a unique index. `NULL` is never the
     /// same as anything.
-    fn find_unique(&self, index: &Index, row: &[Value]) -> Result<Option<i64>> {
+    fn find_unique(&self, table: &Table, index: &Index, row: &[Value]) -> Result<Option<i64>> {
         let mut prefix = Vec::new();
         for &column in &index.columns {
-            if row[column].is_null() {
+            let value = table.value(row, column)?;
+            if value.is_null() {
                 return Ok(None);
             }
-            encode_key(&mut prefix, &row[column]);
+            encode_key(&mut prefix, &value);
         }
         let mut cursor = index.tree().cursor();
         cursor.seek(self.txn, &prefix)?;
@@ -237,7 +241,7 @@ impl<'a> Changes<'a> {
                 continue;
             }
             if found.is_none() && index.holds(row)? {
-                found = self.find_unique(index, row)?;
+                found = self.find_unique(table, index, row)?;
             }
         }
         let Some(id) = found else { return Ok(None) };
@@ -431,14 +435,14 @@ pub fn parent_columns(parent: &Table, key: &ForeignKey) -> Result<Vec<usize>> {
     found.ok_or_else(|| err!(Name, "table {} lacks a column of the foreign key", parent.name))
 }
 
-/// Fills a new index from the rows of its table. Sorting first writes each page
-/// once, and full.
-pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
-    let mut wanted = index.columns.clone();
-    let mut parts = index.filter.as_ref().map_or_else(Vec::new, |f| f.parts.clone());
+/// Lists the places in a row that some expressions use, in rising order, and
+/// changes the expressions so that they fit a row of only those.
+pub fn compact<'a>(exprs: impl Iterator<Item = &'a mut Scalar>) -> Vec<usize> {
+    let mut exprs: Vec<_> = exprs.collect();
+    let mut wanted = Vec::new();
     let mut each_slot = |f: &mut dyn FnMut(&mut usize)| {
-        for part in &mut parts {
-            part.visit_mut(&mut |part| {
+        for expr in &mut exprs {
+            expr.visit_mut(&mut |part| {
                 if let Scalar::Slot(slot) = part {
                     f(slot);
                 }
@@ -448,9 +452,23 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
     each_slot(&mut |slot| wanted.push(*slot));
     wanted.sort_unstable();
     wanted.dedup();
-    let place = |column: usize| wanted.partition_point(|w| *w < column);
-    each_slot(&mut |slot| *slot = place(*slot));
-    let slots: Vec<usize> = index.columns.iter().map(|&c| place(c)).collect();
+    each_slot(&mut |slot| *slot = wanted.partition_point(|w| w < slot));
+    wanted
+}
+
+/// Fills a new index from the rows of its table. Sorting first writes each page
+/// once, and full.
+pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
+    // Only the columns that matter are read, so all places move.
+    let mut parts = index.filter.as_ref().map_or_else(Vec::new, |f| f.parts.clone());
+    let mut values: Vec<Scalar> = Vec::new();
+    for &column in &index.columns {
+        values.push(match column.checked_sub(COMPUTED) {
+            Some(i) => table.computed[i].expr.clone(),
+            None => Scalar::Slot(column),
+        });
+    }
+    let wanted = compact(parts.iter_mut().chain(&mut values));
     let mut keys = Vec::new();
     let mut row = Vec::new();
     let mut cursor = table.tree().cursor();
@@ -467,8 +485,13 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
             cursor.next(txn)?;
             continue;
         }
-        let mut key = Vec::with_capacity(9 * slots.len() + 8);
-        slots.iter().for_each(|&slot| encode_key(&mut key, &row[slot]));
+        let mut key = Vec::with_capacity(9 * values.len() + 8);
+        for value in &values {
+            match value {
+                Scalar::Slot(slot) => encode_key(&mut key, &row[*slot]),
+                other => encode_key(&mut key, &other.eval(&row, &NoEnv)?),
+            }
+        }
         key.extend_from_slice(&rowid_key(rowid));
         keys.push(key);
         cursor.next(txn)?;
@@ -483,7 +506,7 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
             // NULL is never the same as anything.
             let (mut at, mut open) = (0, false);
             for &column in &index.columns {
-                open |= decode_key(&pair[0], &mut at, table.columns[column].ty)?.is_null();
+                open |= decode_key(&pair[0], &mut at, table.at(column).ty)?.is_null();
             }
             if !open {
                 fail!(
@@ -510,7 +533,7 @@ pub fn check_table(txn: &Txn, table: &Table) -> Result<u64> {
         for (index, wanted) in table.indexes.iter().zip(&mut wanted) {
             if index.holds(&row)? {
                 *wanted += 1;
-                if index.tree().get(txn, &index_key(index, &row, rowid))?.is_none() {
+                if index.tree().get(txn, &index_key(table, index, &row, rowid)?)?.is_none() {
                     fail!(Corrupt, "index {} lacks row {rowid}", index.name);
                 }
             }

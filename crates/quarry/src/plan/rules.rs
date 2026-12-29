@@ -1,5 +1,6 @@
 //! Rewrites a logical plan into a cheaper one with the same result.
 
+use super::computed::use_computed;
 use super::scalar::{Scalar, Subquery, SubqueryKind};
 use super::*;
 use crate::exec::func::Function;
@@ -105,6 +106,15 @@ pub fn optimize(
         note(
             "Infer filters",
             "If a = b and b = 5, then a = 5. Each table can filter by itself before the join.",
+            &plan,
+            columns,
+        );
+    }
+    if columns.any_computed() {
+        use_computed(&mut plan);
+        note(
+            "Use computed columns",
+            "An index already holds this expression, so it is as good as a column.",
             &plan,
             columns,
         );
@@ -413,6 +423,13 @@ pub fn normal(mut condition: Scalar, columns: &Columns) -> Vec<Scalar> {
     condition.visit_mut(&mut |part| whole_reals(part, columns));
     simplify_conditions(vec![condition])
         .unwrap_or_else(|| vec![Scalar::Const(Value::Boolean(false))])
+}
+
+/// An expression in the form that those of a query get.
+pub fn normal_expr(mut expr: Scalar, columns: &Columns) -> Scalar {
+    simplify_expr(&mut expr);
+    expr.visit_mut(&mut |part| whole_reals(part, columns));
+    expr
 }
 
 fn simplify_expr(expr: &mut Scalar) {
@@ -775,7 +792,7 @@ fn never_null(plan: &Logical) -> Vec<ColId> {
     };
     match plan {
         Logical::Scan { table, columns, rowid, .. } => {
-            let sure = columns.iter().filter(|(i, _)| table.columns[*i].not_null);
+            let sure = columns.iter().filter(|(i, _)| table.at(*i).not_null);
             sure.map(|(_, id)| *id).chain(*rowid).collect()
         }
         Logical::Series { column, .. } => vec![*column],

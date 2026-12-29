@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 
 use std::mem::take;
 
-use crate::catalog::Table;
+use crate::catalog::{COMPUTED, Table};
 use crate::codec::key_rowid;
 use crate::error::{Result, err};
 use crate::storage::txn::Txn;
@@ -25,6 +25,8 @@ const MAX_TEXT: usize = 64;
 pub struct TableStats {
     pub rows: f64,
     pub columns: Vec<ColumnStats>,
+    /// Those of computed columns, by name.
+    pub computed: Vec<(String, ColumnStats)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -84,8 +86,18 @@ fn position(low: &Value, high: &Value, value: &Value) -> f64 {
 }
 
 impl TableStats {
+    /// What is known of a column that is stored or computed.
+    pub fn of(&self, table: &Table, ordinal: usize) -> Option<&ColumnStats> {
+        if ordinal < COMPUTED {
+            return self.columns.get(ordinal);
+        }
+        let name = &table.at(ordinal).name;
+        self.computed.iter().find(|(other, _)| other == name).map(|(_, stats)| stats)
+    }
+
     pub fn collect(txn: &Txn, table: &Table) -> Result<Self> {
-        let width = table.columns.len();
+        let computed = table.computed_in_use();
+        let width = table.columns.len() + computed.len();
         let mut sketches = vec![HyperLogLog::default(); width];
         let mut nulls = vec![0u64; width];
         let mut sample: Vec<(u64, Row)> = Vec::new();
@@ -94,7 +106,11 @@ impl TableStats {
         let mut cursor = table.tree().cursor();
         cursor.first(txn)?;
         while let Some(entry) = cursor.entry() {
-            let row = table.decode_row(key_rowid(entry.key)?, &entry.value(txn)?)?;
+            let mut row = table.decode_row(key_rowid(entry.key)?, &entry.value(txn)?)?;
+            for &ordinal in &computed {
+                let value = table.value(&row, ordinal)?.into_owned();
+                row.push(value);
+            }
             for (i, value) in row.iter().enumerate() {
                 if value.is_null() { nulls[i] += 1 } else { sketches[i].add(value) }
             }
@@ -121,12 +137,18 @@ impl TableStats {
             let summary = summarise(&values, sketches[i].count(), nulls, whole);
             ColumnStats { correlation, ..summary }
         });
-        Ok(Self { rows: rows as f64, columns: columns.collect() })
+        let mut columns: Vec<_> = columns.collect();
+        let names = computed.iter().map(|&ordinal| table.at(ordinal).name.clone());
+        let computed = names.zip(columns.split_off(table.columns.len())).collect();
+        Ok(Self { rows: rows as f64, columns, computed })
     }
 
     pub fn encode(&self) -> Row {
         let mut row = vec![Value::Real(self.rows)];
-        for column in &self.columns {
+        let columns = self.columns.iter().map(|column| (None, column));
+        let computed = self.computed.iter().map(|(name, column)| (Some(name), column));
+        for (name, column) in columns.chain(computed) {
+            row.extend(name.map(|name| Value::text(&**name)));
             row.push(Value::Real(column.nulls));
             row.push(Value::Real(column.distinct));
             row.push(Value::Real(column.correlation));
@@ -149,8 +171,13 @@ impl TableStats {
             Value::Integer(i) if (0..1000).contains(i) => Ok(*i as usize),
             _ => Err(wrong()),
         };
-        let mut stats = Self { rows: real(next()?)?, columns: Vec::new() };
-        while let Ok(first) = next() {
+        let mut stats = Self { rows: real(next()?)?, ..Self::default() };
+        while let Ok(mut first) = next() {
+            let mut name = None;
+            if let Value::Text(text) = first {
+                name = Some(text.to_string());
+                first = next()?;
+            }
             let mut column = ColumnStats { nulls: real(first)?, ..ColumnStats::default() };
             column.distinct = real(next()?)?;
             column.correlation = real(next()?)?;
@@ -161,7 +188,10 @@ impl TableStats {
             for _ in 0..count(next()?)? {
                 column.bounds.push(next()?.clone());
             }
-            stats.columns.push(column);
+            match name {
+                Some(name) => stats.computed.push((name, column)),
+                None => stats.columns.push(column),
+            }
         }
         Ok(stats)
     }
@@ -300,7 +330,11 @@ mod tests {
         assert!((stats.below(&Value::Integer(2500)) - 0.25).abs() < 0.02);
         assert_eq!(stats.below(&Value::Integer(-1)), 0.0);
         assert_eq!(stats.below(&Value::Integer(99_999)), 1.0);
-        let row = TableStats { rows: 1e4, columns: vec![stats] };
+        let row = TableStats {
+            rows: 1e4,
+            columns: vec![stats.clone()],
+            computed: vec![("lower(name)".into(), stats)],
+        };
         assert_eq!(TableStats::decode(&row.encode()).unwrap(), row);
     }
 }

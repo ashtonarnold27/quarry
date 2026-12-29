@@ -90,7 +90,7 @@ impl Owner<'_> {
                 key_rowid(&whole).map_or_else(|_| hex(key), |id| id.to_string())
             }
             Self::Index(table, index) => {
-                let types: Vec<Type> = index.columns.iter().map(|&c| table.columns[c].ty).collect();
+                let types: Vec<Type> = index.columns.iter().map(|&c| table.at(c).ty).collect();
                 let mut at = 0;
                 let mut parts = Vec::new();
                 for ty in types {

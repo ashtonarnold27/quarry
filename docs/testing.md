@@ -4,7 +4,7 @@ A database that is wrong once in a million is useless, so most of the tests look
 
 ## Random queries against SQLite
 
-[`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows, set operations, grouping sets, lateral joins and partial indexes. Where SQLite has no such thing, the generator also writes the query in words that SQLite knows, such as a `UNION ALL` for a `ROLLUP`. Each query runs in SQLite once and in Quarry under thirteen planner settings: with everything on, with one ability switched off at a time, with most of them off, and one in which every scan that can change its plan does so. All answers must be equal.
+[`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows, set operations, grouping sets, lateral joins, partial indexes and indexes on expressions. Where SQLite has no such thing, the generator also writes the query in words that SQLite knows, such as a `UNION ALL` for a `ROLLUP`. Each query runs in SQLite once and in Quarry under thirteen planner settings: with everything on, with one ability switched off at a time, with most of them off, and one in which every scan that can change its plan does so. All answers must be equal.
 
 Each query also runs as a prepared one, with a plan that was made for other values.
 

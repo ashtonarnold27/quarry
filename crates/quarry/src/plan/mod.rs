@@ -11,6 +11,7 @@
 //! at the very end, when the executor is built.
 
 pub mod bind;
+mod computed;
 pub mod cost;
 pub mod partial;
 pub mod physical;
@@ -22,6 +23,7 @@ use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::catalog::COMPUTED;
 use crate::catalog::Table;
 use crate::error::{Result, err};
 use crate::exec::eval::NoEnv;
@@ -48,6 +50,12 @@ pub struct ColumnInfo {
     /// None if it can only be `NULL`.
     pub ty: Option<Type>,
     pub origin: Option<Origin>,
+}
+
+impl ColumnInfo {
+    fn is_computed(&self) -> bool {
+        self.origin.as_ref().is_some_and(|origin| origin.ordinal >= COMPUTED)
+    }
 }
 
 /// Every column that appears anywhere in a query.
@@ -86,6 +94,10 @@ impl Columns {
         self.list.is_empty()
     }
 
+    fn any_computed(&self) -> bool {
+        self.list.iter().any(ColumnInfo::is_computed)
+    }
+
     /// Notes that a type is wanted where this expression stands. That is how
     /// parameters without a value get one.
     pub fn want(&self, expr: &Scalar, ty: Type) {
@@ -104,8 +116,25 @@ impl Columns {
     /// The name to show, with its table if the query uses several.
     pub fn label(&self, id: ColId) -> String {
         let info = self.get(id);
+        if let Some(origin) = info.origin.as_ref().filter(|_| info.is_computed()) {
+            let same = |other: &Origin| other.instance == origin.instance;
+            let mut expr = origin.table.computed[origin.ordinal - COMPUTED].expr.clone();
+            expr.visit_mut(&mut |part| {
+                if let Scalar::Slot(slot) = part {
+                    let is_it = |info: &ColumnInfo| {
+                        info.origin.as_ref().is_some_and(|o| same(o) && o.ordinal == *slot)
+                    };
+                    if let Some(at) = self.list.iter().position(is_it) {
+                        *part = Scalar::Column(at as ColId);
+                    }
+                }
+            });
+            return expr.show(self);
+        }
         match &info.table {
-            Some(table) if self.instances > 1 => format!("{table}.{}", info.name),
+            Some(table) if self.instances > 1 => {
+                format!("{table}.{}", info.name)
+            }
             _ => info.name.clone(),
         }
     }
