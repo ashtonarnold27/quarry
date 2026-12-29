@@ -24,7 +24,7 @@ Drop a CSV file on the page to ask questions about your own data. It never leave
 - **It runs TPC-H.** All 22 queries of the standard benchmark for analytical databases give the same answers as in SQLite, and on average faster. [Numbers](docs/performance.md)
 - **It survives power cuts.** A simulated disk loses, keeps or tears unconfirmed writes. The tests cut the power 600 times at random moments and check that every reported commit is there and that nothing is half done.
 - **Any PostgreSQL client can use it.** `psql`, psycopg, SQLAlchemy and node-postgres connect to it as if it were PostgreSQL. With `pgbench` 16 clients look up 138,000 rows per second, a little more than from PostgreSQL itself. [How](docs/decisions/0009-postgresql-protocol.md)
-- **Readers never wait.** Pages have versions, so a transaction reads the database as of one commit while another one writes. Every history is serializable. [Why](docs/decisions/0002-page-versions.md)
+- **Readers never wait.** Pages have versions, so a transaction reads the database as of one commit while another one writes. Every history is serializable, and [a checker in the manner of Jepsen](docs/testing.md#serializable-seen-from-outside) looks for one that is not. [Why](docs/decisions/0002-page-versions.md)
 - **It rewrites subqueries.** A correlated subquery that would run once per row becomes one join. On the sample database that takes 2 ms instead of the 1.5 s that SQLite needs without a suitable index. [How](docs/decisions/0005-subqueries.md)
 
 At small things SQLite is still faster, usually two to four times, and with many writers PostgreSQL is. [Measurements, and why](docs/performance.md)

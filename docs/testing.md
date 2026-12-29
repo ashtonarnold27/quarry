@@ -61,6 +61,12 @@ The test runs random transactions, cuts the power at a random write, recovers, a
 
 The crash lab in the playground is the same disk with a user interface.
 
+## Serializable, seen from outside
+
+Six threads read lists and append to them in random transactions, and write down what they saw. [The checker](../crates/quarry/tests/serializable.rs) knows nothing about the engine. It works out who must have come before whom: the writer of a number before its reader, a reader before the next writer of what it read, and a finished transaction before one that began later. If this graph has a cycle, no order of the transactions explains what they saw. Jepsen's [Elle](https://github.com/jepsen-io/elle) finds mistakes in databases in this way.
+
+Two deliberate mistakes show that it works. Letting a transaction write although it read an old snapshot gives a cycle (write skew), and leaving out the check for conflicts loses committed numbers.
+
 ## The server
 
 The tests use [`postgres`](https://crates.io/crates/postgres), an ordinary driver that knows nothing of Quarry: values of every type in both formats, error codes, transactions of two clients, rows fetched a few at a time, stopping a query. Other tests send nonsense, which may end only its own connection. `psql`, psycopg, SQLAlchemy, asyncpg, pg8000, node-postgres and `pgbench` were tried by hand.
