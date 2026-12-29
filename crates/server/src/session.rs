@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use quarry::db::Watch;
 use quarry::sql::ast::{ObjectKind, Statement};
@@ -56,7 +55,8 @@ fn malformed(error: io::Error) -> Error {
 }
 
 impl Session {
-    pub fn new(connection: Connection) -> Self {
+    pub fn new(mut connection: Connection) -> Self {
+        connection.patience = PATIENCE;
         let out = Out::default();
         Self { connection, out, statements: HashMap::new(), portals: HashMap::new() }
     }
@@ -203,8 +203,7 @@ impl Session {
     }
 
     fn run(&mut self, statement: &Statement, values: &[Value]) -> Result<Outcome> {
-        let connection = &mut self.connection;
-        patiently(|| Ok(connection.run(statement, values, Watch::default())?.0))
+        Ok(self.connection.run(statement, values, Watch::default())?.0)
     }
 
     /// The steps of the extended protocol, which most drivers use: read a
@@ -348,9 +347,7 @@ impl Session {
             Some(rest) => rest,
             None => {
                 self.connection.interrupt.store(false, Ordering::Relaxed);
-                let connection = &mut self.connection;
-                let values = &portal.values;
-                match patiently(|| connection.run_prepared(prepared, values))? {
+                match self.connection.run_prepared(prepared, &portal.values)? {
                     Outcome::Rows { rows, .. } => rows.into_iter(),
                     Outcome::Changed(count) => {
                         let tag = tag(prepared.statement(), count);
@@ -459,21 +456,6 @@ fn format_of(formats: &[i16], i: usize) -> i16 {
         [] => TEXT_FORMAT,
         [all] => *all,
         each => each.get(i).copied().unwrap_or(TEXT_FORMAT),
-    }
-}
-
-/// Only one connection can write at a time. The others wait for a while.
-fn patiently<T>(mut run: impl FnMut() -> Result<T>) -> Result<T> {
-    let start = Instant::now();
-    let mut pause = Duration::from_micros(200);
-    loop {
-        match run() {
-            Err(e) if e.kind() == ErrorKind::Busy && start.elapsed() < PATIENCE => {
-                thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(20));
-            }
-            other => return other,
-        }
     }
 }
 

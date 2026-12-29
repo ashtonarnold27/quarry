@@ -3,9 +3,15 @@
 //! Pages are shared and never changed in place. A transaction reads the
 //! database as of one commit, and a commit adds new versions beside the old
 //! ones, so readers and the writer never wait for each other.
+//!
+//! A commit takes two steps. First its pages join the log, and the next writer
+//! can start on top of them. Then the log is synced, and one sync serves all
+//! commits that joined before it began. Nobody hears of a commit before it is
+//! synced: not the one who made it, and no reader who saw it.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use crate::error::{Result, fail};
 use crate::storage::file::Storage;
@@ -43,6 +49,12 @@ pub struct PagerStats {
 
 pub struct Pager {
     inner: Mutex<Inner>,
+    /// Syncs the log while others use it.
+    log: Mutex<Box<dyn Storage>>,
+    /// Someone may write now.
+    free: Condvar,
+    /// A sync has ended.
+    synced: Condvar,
 }
 
 struct Inner {
@@ -51,6 +63,10 @@ struct Inner {
     cache: Cache,
     /// The number of the newest commit.
     commit: u64,
+    /// The newest commit that would survive a loss of power.
+    durable: u64,
+    /// Someone is syncing the log.
+    syncing: bool,
     /// How many transactions read as of each commit.
     readers: BTreeMap<u64, usize>,
     writing: bool,
@@ -68,18 +84,22 @@ impl Pager {
         options: PagerOptions,
     ) -> Result<(Self, Recovery)> {
         let (wal, recovery) = Wal::open(wal)?;
+        let log = Mutex::new(wal.share()?);
         let inner = Inner {
             database,
             wal,
             cache: Cache::new(options.cache_pages),
             commit: recovery.commits,
+            durable: recovery.commits,
+            syncing: false,
             readers: BTreeMap::new(),
             writing: false,
             failed: false,
             options,
             stats: PagerStats::default(),
         };
-        Ok((Self { inner: Mutex::new(inner) }, recovery))
+        let inner = Mutex::new(inner);
+        Ok((Self { inner, log, free: Condvar::new(), synced: Condvar::new() }, recovery))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -104,32 +124,44 @@ impl Pager {
 
     pub fn end(&self, snapshot: u64, writer: bool) {
         let mut inner = self.lock();
-        if let Some(count) = inner.readers.get_mut(&snapshot) {
-            *count -= 1;
-            if *count == 0 {
-                inner.readers.remove(&snapshot);
-            }
-        }
+        inner.leave(snapshot);
         if writer {
             inner.writing = false;
+            self.free.notify_one();
         }
     }
 
-    /// Takes the only permit to write.
+    /// Takes the only permit to write. Gives the snapshot to go on with.
     ///
     /// A transaction that has read an old snapshot may not write, because its
     /// changes could rest on data that is no longer there. This makes every
-    /// history serializable: as if transactions had run one after another.
-    pub fn begin_write(&self, snapshot: u64) -> Result<()> {
+    /// history serializable: as if transactions had run one after another. One
+    /// that has read nothing is `flexible`, and moves on to the newest.
+    ///
+    /// Waits for another writer only as long as `patience` says.
+    pub fn begin_write(&self, snapshot: u64, flexible: bool, patience: Duration) -> Result<u64> {
         let mut inner = self.lock();
-        if inner.writing {
-            fail!(Busy, "another connection is writing");
+        // A browser has no clock to ask here, and no patience either.
+        let end = (!patience.is_zero()).then(|| Instant::now() + patience);
+        while inner.writing && (flexible || inner.commit == snapshot) {
+            let left = end.map_or(Duration::ZERO, |end| end - Instant::now().min(end));
+            if left.is_zero() {
+                fail!(Busy, "another connection is writing");
+            }
+            inner = self.free.wait_timeout(inner, left).expect("no panic while locked").0;
         }
-        if inner.commit != snapshot {
-            fail!(Conflict, "another transaction committed since this one began; run it again");
+        let commit = inner.commit;
+        if commit != snapshot {
+            if !flexible {
+                // This one was perhaps told that it may write. Tell another.
+                self.free.notify_one();
+                fail!(Conflict, "another transaction committed since this one began; run it again");
+            }
+            inner.leave(snapshot);
+            *inner.readers.entry(commit).or_default() += 1;
         }
         inner.writing = true;
-        Ok(())
+        Ok(commit)
     }
 
     /// Reads a page as of a snapshot, and says whether it was in the cache.
@@ -137,23 +169,58 @@ impl Pager {
         self.lock().read(id, snapshot)
     }
 
-    /// Makes changed pages the newest version, all or none.
+    /// Makes changed pages the newest version, all or none, and lets the next
+    /// one write. The commit is not safe before [`Pager::settle`].
     pub fn commit(&self, pages: &[(PageId, Arc<Page>)]) -> Result<u64> {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let commit = inner.commit + 1;
+        inner.writing = false;
+        self.free.notify_one();
+        if inner.failed {
+            fail!(Io, "an earlier write failed; open the database again to recover");
+        }
         let list: Vec<_> = pages.iter().map(|(id, page)| (*id, &**page)).collect();
-        if let Err(error) = inner.wal.append(commit, &list, inner.options.sync) {
+        if let Err(error) = inner.wal.append(commit, &list) {
             inner.failed = true;
             return Err(error);
         }
         inner.commit = commit;
+        if !inner.options.sync {
+            inner.durable = commit;
+        }
         inner.stats.commits += 1;
         inner.stats.pages_logged += pages.len() as u64;
         for (id, page) in pages {
             inner.stats.evictions += u64::from(inner.cache.insert((*id, commit), page.clone()));
         }
         Ok(commit)
+    }
+
+    /// Waits until a commit and all before it would survive a loss of power.
+    pub fn settle(&self, commit: u64) -> Result<()> {
+        let mut inner = self.lock();
+        while inner.durable < commit {
+            if inner.failed {
+                fail!(Io, "an earlier write failed; open the database again to recover");
+            }
+            if inner.syncing {
+                inner = self.synced.wait(inner).expect("no panic while locked");
+                continue;
+            }
+            // Everything that is in the log by now is safe after this sync.
+            let newest = inner.commit;
+            inner.syncing = true;
+            drop(inner);
+            let result = self.log.lock().expect("no panic while locked").sync();
+            inner = self.lock();
+            inner.syncing = false;
+            inner.failed |= result.is_err();
+            self.synced.notify_all();
+            result?;
+            inner.durable = inner.durable.max(newest);
+        }
+        Ok(())
     }
 
     /// Checkpoints if the log has grown long and nobody reads an old snapshot.
@@ -199,6 +266,16 @@ impl Pager {
 }
 
 impl Inner {
+    /// One reader less.
+    fn leave(&mut self, snapshot: u64) {
+        if let Some(count) = self.readers.get_mut(&snapshot) {
+            *count -= 1;
+            if *count == 0 {
+                self.readers.remove(&snapshot);
+            }
+        }
+    }
+
     fn read(&mut self, id: PageId, snapshot: u64) -> Result<(Arc<Page>, bool)> {
         let version = self.wal.find(id, snapshot);
         let key = (id, version.map_or(0, |v| v.commit));
@@ -247,9 +324,8 @@ impl Inner {
 
     fn move_log(&mut self, pages: &[(PageId, crate::storage::wal::Version)]) -> Result<()> {
         // The log must be safe before the only other copy is overwritten.
-        if !self.options.sync {
-            self.wal.sync()?;
-        }
+        self.wal.sync()?;
+        self.durable = self.commit;
         // Every commit writes page 0. It says how long the database is now, and
         // pages after that may be left over from before a VACUUM.
         let mut count = u32::MAX;

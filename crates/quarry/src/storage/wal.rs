@@ -153,7 +153,7 @@ impl Wal {
     }
 
     /// Appends one transaction. On failure the log is as it was before.
-    pub fn append(&mut self, commit: u64, pages: &[(PageId, &Page)], sync: bool) -> Result<()> {
+    pub fn append(&mut self, commit: u64, pages: &[(PageId, &Page)]) -> Result<()> {
         let mut bytes = Vec::with_capacity(pages.len() * FRAME);
         let mut chain = self.chain;
         for (i, (id, page)) in pages.iter().enumerate() {
@@ -168,9 +168,6 @@ impl Wal {
             bytes.extend_from_slice(page.bytes());
         }
         self.file.write_at(Self::offset(self.frames), &bytes)?;
-        if sync {
-            self.file.sync()?;
-        }
         self.chain = chain;
         for (id, _) in pages {
             let version = Version { commit, frame: self.frames };
@@ -178,6 +175,11 @@ impl Wal {
             self.frames += 1;
         }
         Ok(())
+    }
+
+    /// A second handle on the file, to sync it with.
+    pub fn share(&self) -> Result<Box<dyn Storage>> {
+        self.file.share()
     }
 
     pub fn sync(&mut self) -> Result<()> {

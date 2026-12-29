@@ -21,6 +21,9 @@ pub trait Storage: Send {
     fn sync(&mut self) -> Result<()>;
     fn len(&mut self) -> Result<u64>;
     fn truncate(&mut self, len: u64) -> Result<()>;
+    /// Another handle on the same file, so that one thread can sync it while
+    /// others go on.
+    fn share(&self) -> Result<Box<dyn Storage>>;
 
     fn is_empty(&mut self) -> Result<bool> {
         Ok(self.len()? == 0)
@@ -75,6 +78,10 @@ impl Storage for DiskFile {
     fn truncate(&mut self, len: u64) -> Result<()> {
         Ok(self.0.set_len(len)?)
     }
+
+    fn share(&self) -> Result<Box<dyn Storage>> {
+        Ok(Box::new(Self(self.0.try_clone()?)))
+    }
 }
 
 /// A file in memory. Clones share the same bytes.
@@ -127,6 +134,10 @@ impl Storage for MemoryFile {
     fn truncate(&mut self, len: u64) -> Result<()> {
         self.0.lock().expect("no panic while locked").resize(len as usize, 0);
         Ok(())
+    }
+
+    fn share(&self) -> Result<Box<dyn Storage>> {
+        Ok(Box::new(self.clone()))
     }
 }
 
@@ -293,5 +304,9 @@ impl Storage for SimHandle {
         file.unsynced.push(Change::Truncate(len));
         file.current.resize(len as usize, 0);
         Ok(())
+    }
+
+    fn share(&self) -> Result<Box<dyn Storage>> {
+        Ok(Box::new(Self(self.0.clone(), self.1)))
     }
 }

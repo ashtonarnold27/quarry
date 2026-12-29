@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use proptest::prelude::*;
 use quarry::error::ErrorKind;
@@ -29,14 +30,18 @@ fn on_disk(disk: &SimDisk) -> quarry::error::Result<Arc<Pager>> {
 }
 
 fn contents(tree: BTree, txn: &Txn) -> Model {
+    try_contents(tree, txn).unwrap()
+}
+
+fn try_contents(tree: BTree, txn: &Txn) -> quarry::Result<Model> {
     let mut cursor = tree.cursor();
     let mut all = Model::new();
-    cursor.first(txn).unwrap();
+    cursor.first(txn)?;
     while let Some(entry) = cursor.entry() {
-        all.insert(entry.key.to_vec(), entry.value(txn).unwrap().into_owned());
-        cursor.next(txn).unwrap();
+        all.insert(entry.key.to_vec(), entry.value(txn)?.into_owned());
+        cursor.next(txn)?;
     }
-    all
+    Ok(all)
 }
 
 /// Every page is in the tree, free, or page 0, and in only one of them.
@@ -348,5 +353,74 @@ fn a_tree_can_be_filled_at_once() {
         }
         assert_eq!(contents(tree, &txn), model);
         check_no_leaks(tree, &txn);
+    }
+}
+
+/// Several threads commit until the power fails. Their commits share syncs, and
+/// still nothing may be lost that a writer or a reader was told.
+#[test]
+fn commits_that_share_a_sync_survive_a_loss_of_power() {
+    const WRITERS: usize = 4;
+    let count = |tree: BTree, txn: &Txn| {
+        let mut counts = [0_u32; WRITERS];
+        // Each writer commits its numbers in order, so there may be no gaps.
+        for (key, _) in try_contents(tree, txn)? {
+            let number = u32::from_be_bytes(key[1..].try_into().unwrap());
+            assert_eq!(number, counts[key[0] as usize], "a commit in the middle is missing");
+            counts[key[0] as usize] += 1;
+        }
+        Ok::<_, quarry::Error>(counts)
+    };
+    for seed in 0..150 {
+        let disk = SimDisk::default();
+        let pager = on_disk(&disk).unwrap();
+        let mut txn = Txn::begin(&pager).unwrap();
+        txn.begin_write().unwrap();
+        let tree = BTree::create(&mut txn).unwrap();
+        txn.commit().unwrap();
+        disk.cut_power_after(Rng::new(seed).below(200));
+
+        let write = |writer: usize| {
+            let mut done = 0_u32;
+            let mut attempt = || {
+                let mut txn = Txn::begin(&pager)?;
+                txn.patience = Duration::from_secs(10);
+                txn.begin_write()?;
+                let mut key = vec![writer as u8];
+                key.extend(done.to_be_bytes());
+                tree.insert(&mut txn, &key, &[1; 300])?;
+                txn.commit()?;
+                done += 1;
+                Ok::<_, quarry::Error>(())
+            };
+            while attempt().map_or_else(|e| e.kind() == ErrorKind::Conflict, |()| true) {}
+            done
+        };
+        let read = || {
+            let mut seen = [0; WRITERS];
+            loop {
+                let Ok(txn) = Txn::begin(&pager) else { return seen };
+                let Ok(now) = count(tree, &txn) else { return seen };
+                if txn.settle().is_err() {
+                    return seen;
+                }
+                seen = now;
+            }
+        };
+        let (told, seen) = std::thread::scope(|scope| {
+            let writers = [0, 1, 2, 3].map(|w| scope.spawn(move || write(w)));
+            let reader = scope.spawn(read);
+            (writers.map(|w| w.join().unwrap()), reader.join().unwrap())
+        });
+        drop(pager);
+
+        let pager = on_disk(&disk.crash(seed)).unwrap();
+        let txn = Txn::begin(&pager).unwrap();
+        tree.check(&txn).unwrap();
+        let found = count(tree, &txn).unwrap();
+        for writer in 0..WRITERS {
+            assert!(found[writer] >= told[writer], "a reported commit is missing");
+            assert!(found[writer] >= seen[writer], "a commit that a reader saw is missing");
+        }
     }
 }

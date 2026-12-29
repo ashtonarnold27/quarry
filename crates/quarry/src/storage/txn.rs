@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::{Result, fail};
 use crate::storage::page::{Page, PageId, PageKind};
@@ -69,6 +70,8 @@ pub struct Txn {
     snapshot: u64,
     pub meta: Meta,
     changes: Option<Changes>,
+    /// How long to wait for another writer.
+    pub patience: Duration,
     hits: Cell<u64>,
     misses: Cell<u64>,
     /// The pages read, in order, while someone is watching.
@@ -96,6 +99,7 @@ impl Txn {
             snapshot,
             meta: Meta { page_count: 1, ..Meta::default() },
             changes: None,
+            patience: Duration::ZERO,
             hits: Cell::new(0),
             misses: Cell::new(0),
             trail: RefCell::new(None),
@@ -117,8 +121,22 @@ impl Txn {
     /// Turns a reader into the writer.
     pub fn begin_write(&mut self) -> Result<()> {
         if self.changes.is_none() {
-            self.pager.begin_write(self.snapshot)?;
+            self.pager.begin_write(self.snapshot, false, self.patience)?;
             self.changes = Some(Changes::default());
+        }
+        Ok(())
+    }
+
+    /// The same, but for a transaction that has read nothing yet. It moves on
+    /// to the newest snapshot.
+    pub fn begin_write_afresh(&mut self) -> Result<()> {
+        if self.changes.is_none() {
+            let snapshot = self.pager.begin_write(self.snapshot, true, self.patience)?;
+            self.changes = Some(Changes::default());
+            if snapshot != self.snapshot {
+                self.snapshot = snapshot;
+                self.meta = Meta::read(&self.pager.read(0, snapshot)?.0)?;
+            }
         }
         Ok(())
     }
@@ -255,13 +273,22 @@ impl Txn {
         for (id, page) in &mut pages {
             Arc::make_mut(page).seal(*id);
         }
+        // From here on another one may write.
+        self.changes = None;
         let commit = self.pager.commit(&pages)?;
         let pager = self.pager.clone();
         drop(self);
+        pager.settle(commit)?;
         // The commit is safe already. If this fails, the pager refuses further
         // work, so the next transaction reports it.
         let _ = pager.maybe_checkpoint();
         Ok(Some(commit))
+    }
+
+    /// Waits until the commit that this transaction sees is safe, so that
+    /// nobody acts on something that a loss of power could take back.
+    pub fn settle(&self) -> Result<()> {
+        self.pager.settle(self.snapshot)
     }
 
     /// Pages read so far: found in memory, and fetched from a file.

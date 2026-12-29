@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::catalog::{self, Catalog, Table};
 use crate::change::{Changes, Updated, check_table};
@@ -70,7 +71,7 @@ impl Database {
         let database =
             Self { pager: Arc::new(pager), catalog: Arc::new(Mutex::new(None)), recovery };
         // Reads the header, so that a wrong file is refused at once.
-        Session::begin(&database)?;
+        Session::begin(&database, Duration::ZERO)?;
         Ok(database)
     }
 
@@ -81,6 +82,7 @@ impl Database {
             planner: PlannerOptions::default(),
             max_steps: u64::MAX,
             max_memory: u64::MAX,
+            patience: Duration::ZERO,
             interrupt: Arc::default(),
             seed: 0,
         }
@@ -95,9 +97,22 @@ impl Database {
         self.recovery
     }
 
+    fn catalog(&self, txn: &Txn) -> Result<Arc<Catalog>> {
+        let version = txn.meta.schema_version;
+        let mut newest = self.catalog.lock().expect("no panic while locked");
+        if let Some((known, catalog)) = &*newest
+            && *known == version
+        {
+            return Ok(catalog.clone());
+        }
+        let catalog = Arc::new(Catalog::load(txn)?);
+        *newest = Some((version, catalog.clone()));
+        Ok(catalog)
+    }
+
     /// The database as it is now, to look around in it.
     pub fn snapshot(&self) -> Result<(Txn, Arc<Catalog>)> {
-        let session = Session::begin(self)?;
+        let session = Session::begin(self, Duration::ZERO)?;
         Ok((session.txn, session.catalog))
     }
 
@@ -146,41 +161,50 @@ impl Database {
 
 /// A transaction with the catalog that it sees.
 struct Session {
+    database: Database,
     txn: Txn,
     catalog: Arc<Catalog>,
     /// Named savepoints, with the catalog at that time.
     savepoints: Vec<(String, Arc<Catalog>)>,
+    /// Whether a statement has run, whose result depends on the snapshot.
+    used: bool,
 }
 
 impl Session {
-    fn begin(database: &Database) -> Result<Self> {
-        let txn = Txn::begin(&database.pager)?;
-        let version = txn.meta.schema_version;
-        let mut newest = database.catalog.lock().expect("no panic while locked");
-        let catalog = match &*newest {
-            Some((known, catalog)) if *known == version => catalog.clone(),
-            _ => {
-                let catalog = Arc::new(Catalog::load(&txn)?);
-                *newest = Some((version, catalog.clone()));
-                catalog
-            }
-        };
-        Ok(Self { txn, catalog, savepoints: Vec::new() })
+    fn begin(database: &Database, patience: Duration) -> Result<Self> {
+        let mut txn = Txn::begin(&database.pager)?;
+        txn.patience = patience;
+        let catalog = database.catalog(&txn)?;
+        let database = database.clone();
+        Ok(Self { database, txn, catalog, savepoints: Vec::new(), used: false })
     }
 
-    fn commit(self, database: &Database) -> Result<()> {
+    fn begin_write(&mut self) -> Result<()> {
+        if self.used {
+            return self.txn.begin_write();
+        }
+        let version = self.txn.meta.schema_version;
+        self.txn.begin_write_afresh()?;
+        if self.txn.meta.schema_version != version {
+            self.catalog = self.database.catalog(&self.txn)?;
+        }
+        Ok(())
+    }
+
+    fn commit(self) -> Result<()> {
         let (version, catalog) = (self.txn.meta.schema_version, self.catalog);
         let wrote = self.txn.is_writing();
         self.txn.commit()?;
         if wrote {
-            *database.catalog.lock().expect("no panic while locked") = Some((version, catalog));
+            *self.database.catalog.lock().expect("no panic while locked") =
+                Some((version, catalog));
         }
         Ok(())
     }
 
     /// Runs a change that either happens completely or not at all.
     fn atomically<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.txn.begin_write()?;
+        self.begin_write()?;
         self.txn.savepoint()?;
         let catalog = self.catalog.clone();
         let result = f(self);
@@ -241,6 +265,9 @@ pub struct Connection {
     pub max_steps: u64,
     /// Bytes that a query may hold in memory, more or less.
     pub max_memory: u64,
+    /// How long a change waits for another connection that is writing, before it
+    /// gives up. At first, not at all.
+    pub patience: Duration,
     /// Whoever sets this stops the running statement, from any thread.
     pub interrupt: Arc<AtomicBool>,
     seed: u64,
@@ -365,7 +392,7 @@ impl Connection {
         &mut self,
         params: &[Value],
         watch: Watch,
-        mut run: impl FnMut(&Runner, &mut Session) -> Result<T>,
+        run: impl FnOnce(&Runner, &mut Session) -> Result<T>,
     ) -> Result<T> {
         self.seed = self.seed.wrapping_add(1);
         let runner = Runner {
@@ -378,22 +405,24 @@ impl Connection {
             seed: self.seed,
         };
         if let Some(session) = &mut self.session {
-            return run(&runner, session);
+            let result = run(&runner, session);
+            // One that had to give up its place in the line has seen nothing.
+            session.used |= !result.as_ref().is_err_and(|e| e.kind() == ErrorKind::Busy);
+            // Who writes finds out at the end.
+            if !session.txn.is_writing() {
+                session.txn.settle()?;
+            }
+            return result;
         }
         // Outside of BEGIN and COMMIT every statement is its own transaction.
-        loop {
-            let mut session = Session::begin(&self.database)?;
-            match run(&runner, &mut session) {
-                Ok(result) => {
-                    session.commit(&self.database)?;
-                    return Ok(result);
-                }
-                // Someone committed between its first look and its first change,
-                // and nothing has happened yet. Look again.
-                Err(e) if e.kind() == ErrorKind::Conflict => {}
-                Err(e) => return Err(e),
-            }
+        let mut session = Session::begin(&self.database, self.patience)?;
+        let result = run(&runner, &mut session)?;
+        if session.txn.is_writing() {
+            session.commit()?;
+        } else {
+            session.txn.settle()?;
         }
+        Ok(result)
     }
 
     /// Statements about transactions.
@@ -405,20 +434,16 @@ impl Connection {
                 if self.session.is_some() {
                     fail!(Transaction, "a transaction is open already");
                 }
-                self.session = Some(loop {
-                    let mut session = Session::begin(&self.database)?;
-                    match if *immediate { session.txn.begin_write() } else { Ok(()) } {
-                        Ok(()) => break session,
-                        // Someone committed in between. Look again.
-                        Err(e) if e.kind() == ErrorKind::Conflict => {}
-                        Err(e) => return Err(e),
-                    }
-                });
+                let mut session = Session::begin(&self.database, self.patience)?;
+                if *immediate {
+                    session.begin_write()?;
+                }
+                self.session = Some(session);
                 "Began a transaction".into()
             }
             Statement::Commit => {
                 let session = self.session.take().ok_or_else(none)?;
-                session.commit(&self.database)?;
+                session.commit()?;
                 "Committed".into()
             }
             Statement::Rollback { to: None } => {
@@ -427,7 +452,7 @@ impl Connection {
             }
             Statement::Savepoint(name) => {
                 let session = self.session.as_mut().ok_or_else(none)?;
-                session.txn.begin_write()?;
+                session.begin_write()?;
                 session.txn.savepoint()?;
                 session.savepoints.push((name.name.clone(), session.catalog.clone()));
                 format!("Set savepoint {name}")
