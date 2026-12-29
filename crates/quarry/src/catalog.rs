@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use crate::codec::{decode_columns, decode_key, decode_record, encode_key, encode_record};
 use crate::error::{Error, Result, err, fail};
+use crate::exec::eval::NoEnv;
+use crate::plan::Scalar;
 use crate::plan::stats::TableStats;
 use crate::sql::ast::*;
 use crate::sql::parser::{nearest, parse_one};
@@ -55,9 +57,18 @@ pub struct Index {
     pub table: String,
     pub root: PageId,
     pub columns: Vec<usize>,
+    /// A partial index has only the rows that this is true for.
+    pub filter: Option<Arc<IndexFilter>>,
     pub unique: bool,
     /// Made by a constraint of the table, so it cannot be dropped by itself.
     pub automatic: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexFilter {
+    pub expr: Expr,
+    /// The same, resolved to places in a row. All parts must be true.
+    pub parts: Vec<Scalar>,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +269,29 @@ impl Table {
 }
 
 impl Index {
+    /// Reads the `WHERE` of an index.
+    pub fn filter(table: &Table, expr: Option<&Expr>) -> Result<Option<Arc<IndexFilter>>> {
+        let Some(expr) = expr else { return Ok(None) };
+        let parts = crate::plan::bind::index_filter(table, expr)?;
+        Ok(Some(Arc::new(IndexFilter { expr: expr.clone(), parts })))
+    }
+
+    /// Whether a row belongs in the index.
+    pub fn holds(&self, row: &[Value]) -> Result<bool> {
+        let Some(filter) = &self.filter else { return Ok(true) };
+        for part in &filter.parts {
+            if !part.is_true(row, &NoEnv)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether no two rows of the table can have the same values in it.
+    pub fn is_key(&self) -> bool {
+        self.unique && self.filter.is_none()
+    }
+
     pub fn tree(&self) -> BTree {
         BTree { root: self.root }
     }
@@ -343,6 +377,7 @@ impl Catalog {
                         table: table.name.clone(),
                         root: *root as PageId,
                         columns: table.columns(&definition.columns)?,
+                        filter: Index::filter(table, definition.filter.as_ref())?,
                         unique: definition.unique,
                         automatic: *automatic,
                     };
@@ -438,6 +473,7 @@ pub fn save_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
         name: Ident::new(&index.name),
         table: Ident::new(&table.name),
         columns: columns.collect(),
+        filter: index.filter.as_ref().map(|f| f.expr.clone()),
         unique: index.unique,
         if_not_exists: false,
     });

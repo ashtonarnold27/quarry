@@ -101,6 +101,26 @@ pub fn bind_constant(expr: &Expr, params: &[Value]) -> Result<Scalar> {
     Ok(scalar)
 }
 
+/// Binds the `WHERE` of an index, over the places of a row.
+pub fn index_filter(table: &Table, expr: &Expr) -> Result<Vec<Scalar>> {
+    let catalog = Catalog::default();
+    let mut binder = Binder::new(&catalog, &[]);
+    let (bound, _) = binder.scan(&Arc::new(table.clone()), &table.name, false);
+    let ids: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
+    let source = Source { alias: table.name.clone(), columns: bound.outputs };
+    let scope = Scope { sources: vec![source], ..Scope::default() };
+    let condition = binder.condition(expr, &scope, &mut Calls::none("an index"))?;
+    if condition.has_subquery() || condition.is_volatile() {
+        let error = err!(Unsupported, "an index can only look at the row itself");
+        return Err(error.at(expr.span));
+    }
+    let mut parts = super::rules::normal(condition, &binder.columns);
+    for part in &mut parts {
+        part.substitute(&|id| ids.iter().position(|i| *i == id).map(Scalar::Slot));
+    }
+    Ok(parts)
+}
+
 impl<'a> Binder<'a> {
     pub fn new(catalog: &'a Catalog, params: &'a [Value]) -> Self {
         Self {
@@ -898,6 +918,7 @@ impl<'a> Binder<'a> {
                     ("name", Text),
                     ("table_name", Text),
                     ("columns", Text),
+                    ("condition", Text),
                     ("is_unique", Boolean),
                     ("root_page", Integer),
                 ],
@@ -908,6 +929,10 @@ impl<'a> Binder<'a> {
                                 Value::text(&*i.name),
                                 Value::text(&*t.name),
                                 Value::text(t.column_names(&i.columns)),
+                                match &i.filter {
+                                    Some(filter) => Value::text(filter.expr.to_string()),
+                                    None => Value::Null,
+                                },
                                 i.unique.into(),
                                 int(i.root as usize),
                             ]

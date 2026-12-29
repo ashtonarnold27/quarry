@@ -444,6 +444,8 @@ pub struct CreateIndex {
     pub name: Ident,
     pub table: Ident,
     pub columns: Vec<Ident>,
+    /// The rows to index. None means all.
+    pub filter: Option<Expr>,
     pub unique: bool,
     pub if_not_exists: bool,
 }

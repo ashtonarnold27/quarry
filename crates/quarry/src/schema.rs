@@ -90,6 +90,7 @@ fn create_table(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateTable) 
             table: table.name.clone(),
             root: BTree::create(txn)?.root,
             columns: key,
+            filter: None,
             unique: true,
             automatic: true,
         };
@@ -119,7 +120,7 @@ fn check_foreign_keys(catalog: &Catalog, table: &Table) -> Result<()> {
             other.len() == columns.len() && other.iter().all(|c| columns.contains(c))
         };
         let unique = same(&parent.primary_key)
-            || parent.indexes.iter().any(|i| i.unique && same(&i.columns));
+            || parent.indexes.iter().any(|i| i.is_key() && same(&i.columns));
         if columns.is_empty() || !unique {
             let what = if shown.is_empty() {
                 "no primary key".into()
@@ -165,11 +166,13 @@ fn create_index(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateIndex) 
         }
         columns.push(ordinal);
     }
+    let filter = Index::filter(table, definition.filter.as_ref())?;
     let index = Index {
         name: name.name.clone(),
         table: table.name.clone(),
         root: BTree::create(txn)?.root,
         columns,
+        filter,
         unique: definition.unique,
         automatic: false,
     };
@@ -246,7 +249,10 @@ fn alter(
         TableChange::AddColumn(column) => add_column(txn, catalog, &table, column),
         TableChange::RenameTo(new) => {
             catalog.check_free(new)?;
-            rename(txn, catalog, |definition| {
+            let swap = |table: &mut Option<Ident>, _: &mut Ident| {
+                table.iter_mut().for_each(|t| *t = Ident::new(&new.name));
+            };
+            rename(txn, catalog, name, &swap, |definition| {
                 if definition.name == *name {
                     definition.name = Ident::new(&new.name);
                 }
@@ -268,13 +274,10 @@ fn alter(
                     *ident = Ident::new(&to.name);
                 }
             };
-            rename(txn, catalog, |definition| {
-                let own = definition.name == *name;
-                if own {
-                    for column in &mut definition.columns {
-                        swap(&mut column.name);
-                        column.check.iter_mut().for_each(|e| rename_in(e, &swap));
-                    }
+            let in_expr = |_: &mut Option<Ident>, column: &mut Ident| swap(column);
+            rename(txn, catalog, name, &in_expr, |definition| {
+                if definition.name == *name {
+                    definition.columns.iter_mut().for_each(|column| swap(&mut column.name));
                     for constraint in &mut definition.constraints {
                         match constraint {
                             TableConstraint::PrimaryKey(names)
@@ -282,7 +285,7 @@ fn alter(
                             | TableConstraint::ForeignKey { columns: names, .. } => {
                                 names.iter_mut().for_each(swap);
                             }
-                            TableConstraint::Check(expr) => rename_in(expr, &swap),
+                            TableConstraint::Check(_) => {}
                         }
                     }
                 }
@@ -359,6 +362,10 @@ fn drop_column(
 ) -> Result<String> {
     let at = table.column(column)?;
     let refuse = |user: String| Err(err!(Constraint, "{user} uses {column}").at(column.span));
+    let used_by_index = |index: &Index| {
+        let hint = format!("DROP INDEX {} first", index.name);
+        refuse(format!("index {}", index.name)).map_err(|e| e.hint(hint))
+    };
     if table.columns.len() == 1 {
         let error = err!(Constraint, "{column} is the only column of {}", table.name);
         return Err(error.at(column.span).hint("DROP TABLE removes all of it"));
@@ -370,8 +377,7 @@ fn drop_column(
         if index.automatic {
             return refuse(format!("a UNIQUE constraint of {}", table.name));
         }
-        let hint = format!("DROP INDEX {} first", index.name);
-        return refuse(format!("index {}", index.name)).map_err(|e| e.hint(hint));
+        return used_by_index(index);
     }
     // A foreign key of this column alone goes with it.
     if table.foreign_keys.iter().any(|k| k.columns.len() > 1 && k.columns.contains(&at)) {
@@ -388,6 +394,11 @@ fn drop_column(
     for index in &table.indexes {
         let mut index = (**index).clone();
         index.columns.iter_mut().filter(|c| **c > at).for_each(|c| *c -= 1);
+        // Finds the places anew, or that the column is missing.
+        index.filter = match Index::filter(&new, index.filter.as_ref().map(|f| &f.expr)) {
+            Ok(filter) => filter,
+            Err(_) => return used_by_index(&index),
+        };
         new.indexes.push(Arc::new(index));
     }
     let new = Arc::new(new);
@@ -439,10 +450,11 @@ fn each_reference(definition: &mut CreateTable, mut f: impl FnMut(&mut Reference
     }
 }
 
-fn rename_in(expr: &mut Expr, swap: &dyn Fn(&mut Ident)) {
-    let inside = |expr: &mut Expr| rename_in(expr, swap);
+/// Changes every column in an expression, given as its table and its name.
+fn rename_in(expr: &mut Expr, change: &dyn Fn(&mut Option<Ident>, &mut Ident)) {
+    let inside = |expr: &mut Expr| rename_in(expr, change);
     match &mut expr.kind {
-        ExprKind::Column { name, .. } => swap(name),
+        ExprKind::Column { table, name } => change(table, name),
         ExprKind::Literal(_) | ExprKind::Param(_) | ExprKind::Exists(_) | ExprKind::Subquery(_) => {
         }
         ExprKind::Unary { expr, .. }
@@ -477,16 +489,29 @@ fn rename_in(expr: &mut Expr, swap: &dyn Fn(&mut Ident)) {
     }
 }
 
-/// Rewrites every table definition, and the catalog with them.
+/// Rewrites every table definition, and the catalog with them. `in_expr`
+/// changes the expressions that belong to one table.
 fn rename(
     txn: &mut Txn,
     catalog: &mut Catalog,
+    name: &Ident,
+    in_expr: &dyn Fn(&mut Option<Ident>, &mut Ident),
     mut change: impl FnMut(&mut CreateTable),
 ) -> Result<()> {
     let working = working_views(catalog);
     let old = std::mem::take(&mut catalog.tables);
     for table in old.values() {
         let mut definition = table.definition.clone();
+        let own = definition.name == *name;
+        if own {
+            let checks = definition.columns.iter_mut().filter_map(|c| c.check.as_mut());
+            checks.for_each(|check| rename_in(check, in_expr));
+            for constraint in &mut definition.constraints {
+                if let TableConstraint::Check(check) = constraint {
+                    rename_in(check, in_expr);
+                }
+            }
+        }
         change(&mut definition);
         if definition == table.definition {
             catalog.tables.insert(table.name.clone(), table.clone());
@@ -503,7 +528,12 @@ fn rename(
         }
         catalog::save_table(txn, &new)?;
         for index in &table.indexes {
-            let index = Index { table: new.name.clone(), ..(**index).clone() };
+            let mut index = Index { table: new.name.clone(), ..(**index).clone() };
+            if own && let Some(filter) = &index.filter {
+                let mut expr = filter.expr.clone();
+                rename_in(&mut expr, in_expr);
+                index.filter = Index::filter(&new, Some(&expr))?;
+            }
             catalog::save_index(txn, &new, &index)?;
             new.indexes.push(Arc::new(index));
         }

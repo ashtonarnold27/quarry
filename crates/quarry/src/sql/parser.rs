@@ -428,7 +428,9 @@ impl<'a> Parser<'a> {
         self.expect_word("on")?;
         let table = self.name("a table name")?;
         let columns = self.names()?;
-        Ok(Statement::CreateIndex(CreateIndex { name, table, columns, unique, if_not_exists }))
+        let filter = self.filter()?;
+        let index = CreateIndex { name, table, columns, filter, unique, if_not_exists };
+        Ok(Statement::CreateIndex(index))
     }
 
     fn create_table(&mut self) -> Result<Statement> {
@@ -1252,6 +1254,7 @@ mod tests {
             "create unique index if not exists i on t (a, b)",
             "create view v (a) as select 1",
             "drop table if exists t",
+            "create unique index i on t (a, b) where c is null and a > 5",
             "create table if not exists t as select 1 as a",
             "alter table t drop column x",
             "select * from a natural join b natural left join c",

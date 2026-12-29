@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use super::cost::*;
+use super::partial::{covers, parts_of};
 use super::rules::{RuleOptions, Step, equal_to, implied, optimize};
 use super::scalar::{Scalar, SubqueryKind};
 use super::*;
@@ -761,6 +762,13 @@ impl<'a> Planner<'a> {
             return paths;
         }
         for index in &table.indexes {
+            if index
+                .filter
+                .as_ref()
+                .is_some_and(|f| !covers(f, &|c| relation.column_id(c), &conditions))
+            {
+                continue;
+            }
             // A key column that the query never mentions cannot have a
             // condition, so the usable part of the key ends there.
             let key: Vec<_> = index.columns.iter().map_while(|c| relation.column_id(*c)).collect();
@@ -784,6 +792,13 @@ impl<'a> Planner<'a> {
     ) -> Option<Path> {
         let own = relation.ids();
         let mut left: Vec<Scalar> = conditions.to_vec();
+        // What is true of everything in a partial index needs no test.
+        let mut known = Vec::new();
+        if let Some(filter) = index.and_then(|index| index.filter.as_ref()) {
+            let parts = parts_of(filter, &|c| relation.column_id(c));
+            let sure = |condition: &Scalar| parts.iter().flatten().any(|part| part == condition);
+            (known, left) = left.into_iter().partition(sure);
+        }
         let mut ranges = vec![KeyRange::default()];
         let mut covered = 1.0;
         let mut matched = 0;
@@ -846,7 +861,7 @@ impl<'a> Planner<'a> {
         let useful = |id: &&ColId| self.interesting.contains(id) || fixed.contains(id);
         let keys: Vec<_> = sorted.iter().take_while(useful).map(|id| (*id, reverse)).collect();
         let sorts = keys.iter().any(|(id, _)| !fixed.contains(id));
-        if index.is_some() && !limited && !covering && !sorts {
+        if index.is_some_and(|i| i.filter.is_none()) && !limited && !covering && !sorts {
             return None;
         }
         if reverse && !sorts {
@@ -855,7 +870,7 @@ impl<'a> Planner<'a> {
 
         let is_unique = index.is_none_or(|i| i.unique && i.columns.len() == key.len());
         let single = is_unique && matched == key.len() && matched > 0 && ranges.len() == 1;
-        let passed = covered * self.estimate(|e| e.all(&left));
+        let passed = covered * self.estimate(|e| e.all(&[&left[..], &known].concat()));
         Some(Path {
             access: Access {
                 table: table.clone(),
@@ -949,11 +964,13 @@ impl<'a> Planner<'a> {
     fn path_cost(&self, path: &Path, times: f64) -> f64 {
         let access = &path.access;
         let table = self.shapes.get(&access.table.root).copied().unwrap_or_default();
-        let rows = if path.single { 1.0 } else { (table.entries * path.covered).max(0.0) };
         let tree = match &access.index {
             Some(index) => self.shapes.get(&index.root).copied().unwrap_or_default(),
             None => table,
         };
+        let partial = access.index.as_ref().is_some_and(|i| i.filter.is_some());
+        let entries = if partial { tree.entries } else { table.entries };
+        let rows = if path.single { 1.0 } else { (entries * path.covered).max(0.0) };
         let ranges = access.ranges.as_ref().map_or(1, Vec::len) as f64;
         // Going down the tree compares keys at each level.
         let descend = |height: u32| f64::from(height) * 8.0 * OPERATOR;

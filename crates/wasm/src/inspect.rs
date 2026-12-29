@@ -32,6 +32,7 @@ pub fn schema(txn: &Txn, catalog: &Catalog) -> Result<Json> {
                 name: &*index.name,
                 root: index.root,
                 columns: table.column_names(&index.columns),
+                filter: index.filter.as_ref().map(|f| f.expr.to_string()),
                 unique: index.unique,
                 automatic: index.automatic,
             }

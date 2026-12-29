@@ -439,7 +439,8 @@ impl Display for Statement {
                 let maybe = if index.if_not_exists { "IF NOT EXISTS " } else { "" };
                 let (name, table) = (&index.name, &index.table);
                 write!(f, "CREATE {unique}INDEX {maybe}{name} ON {table}")?;
-                columns(f, &index.columns)
+                columns(f, &index.columns)?;
+                tail(f, index.filter.as_ref(), &[])
             }
             Self::CreateView(view) => {
                 write!(f, "CREATE VIEW {}", view.name)?;

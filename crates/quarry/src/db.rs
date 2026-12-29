@@ -873,7 +873,8 @@ fn bind_conflict(
         let columns = insert_targets(table, &conflict.columns)?;
         let same =
             |key: &[usize]| key.len() == columns.len() && key.iter().all(|c| columns.contains(c));
-        if !same(&table.primary_key) && !table.indexes.iter().any(|i| i.unique && same(&i.columns))
+        if !same(&table.primary_key)
+            && !table.indexes.iter().any(|i| i.is_key() && same(&i.columns))
         {
             let shown = table.column_names(&columns);
             return Err(err!(Constraint, "{}.{shown} is not a unique key", table.name)

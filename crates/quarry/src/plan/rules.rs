@@ -404,6 +404,14 @@ fn simplify_part(expr: &mut Scalar) {
     }
 }
 
+/// One condition in the form that all conditions of a query get.
+pub fn normal(mut condition: Scalar, columns: &Columns) -> Vec<Scalar> {
+    simplify_expr(&mut condition);
+    condition.visit_mut(&mut |part| whole_reals(part, columns));
+    simplify_conditions(vec![condition])
+        .unwrap_or_else(|| vec![Scalar::Const(Value::Boolean(false))])
+}
+
 fn simplify_expr(expr: &mut Scalar) {
     expr.visit_mut(&mut simplify_part);
 }
@@ -695,7 +703,7 @@ fn is_unique(plan: &Logical, by: &[ColId]) -> bool {
                 let found = |k: &usize| scanned.iter().any(|(i, id)| i == k && by.contains(id));
                 !key.is_empty() && key.iter().all(found)
             };
-            has(&table.primary_key) || table.indexes.iter().any(|i| i.unique && has(&i.columns))
+            has(&table.primary_key) || table.indexes.iter().any(|i| i.is_key() && has(&i.columns))
         }
         _ => false,
     }
@@ -751,7 +759,7 @@ fn never_null(plan: &Logical) -> Vec<ColId> {
 }
 
 /// Whether a condition cannot be true if all of these columns are `NULL`.
-fn rejects_null(condition: &Scalar, columns: &[ColId]) -> bool {
+pub fn rejects_null(condition: &Scalar, columns: &[ColId]) -> bool {
     if condition.has_subquery() || !condition.columns().iter().any(|id| columns.contains(id)) {
         return false;
     }

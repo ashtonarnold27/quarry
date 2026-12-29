@@ -12,6 +12,7 @@
 
 pub mod bind;
 pub mod cost;
+pub mod partial;
 pub mod physical;
 pub mod rules;
 pub mod scalar;

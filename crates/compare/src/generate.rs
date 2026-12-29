@@ -31,6 +31,9 @@ type Scope = Vec<(String, Ty)>;
 pub struct Generator {
     rng: Rng,
     alias: usize,
+    /// Conditions of partial indexes: a column and what must be true of it.
+    /// Queries repeat them, or those indexes would hardly ever be used.
+    partial: Vec<(String, String)>,
 }
 
 pub struct Query {
@@ -41,7 +44,7 @@ pub struct Query {
 
 impl Generator {
     pub fn new(seed: u64) -> Self {
-        Self { rng: Rng::new(seed), alias: 0 }
+        Self { rng: Rng::new(seed), alias: 0, partial: Vec::new() }
     }
 
     fn below(&mut self, n: usize) -> usize {
@@ -95,7 +98,27 @@ impl Generator {
                 let first = self.pick(&["k", "n", "r", "s", "d"]);
                 let second = self.pick(&["", "", ", id", ", k", ", s"]);
                 let second = if second.ends_with(first) { "" } else { second };
-                statements.push(format!("CREATE INDEX {table}_{i} ON {table} ({first}{second})"));
+                let filter = match self.below(3) {
+                    0 => {
+                        let scope: Scope =
+                            COLUMNS.iter().map(|(name, ty)| ((*name).into(), *ty)).collect();
+                        let ty = self.pick(&[Ty::Int, Ty::Int, Ty::Real, Ty::Text]);
+                        let column = self.column(ty, &scope).expect("there is every type");
+                        let test = match self.below(4) {
+                            0 => "IS NOT NULL".into(),
+                            1 => "IS NULL".into(),
+                            _ => {
+                                let op = self.pick(&["=", "<>", "<", "<=", ">", ">="]);
+                                format!("{op} {}", self.literal(ty))
+                            }
+                        };
+                        self.partial.push((column.clone(), test.clone()));
+                        format!(" WHERE {column} {test}")
+                    }
+                    _ => String::new(),
+                };
+                statements
+                    .push(format!("CREATE INDEX {table}_{i} ON {table} ({first}{second}){filter}"));
             }
         }
         if self.chance(70) {
@@ -194,6 +217,16 @@ impl Generator {
 
     pub fn condition(&mut self, scope: &Scope, depth: usize) -> String {
         let d = depth.saturating_sub(1);
+        if !self.partial.is_empty() && self.chance(12) {
+            let at = self.below(self.partial.len());
+            let (column, test) = self.partial[at].clone();
+            let fits = |name: &&String| name.rsplit('.').next() == Some(&*column);
+            let names: Vec<_> = scope.iter().map(|(name, _)| name).filter(fits).collect();
+            if let Some(name) = names.last() {
+                let name = (*name).clone();
+                return format!("{name} {test} AND {}", self.condition(scope, d));
+            }
+        }
         if depth > 0 && self.chance(35) {
             let (a, b) = (self.condition(scope, d), self.condition(scope, d));
             return match self.below(5) {

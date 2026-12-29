@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::catalog::{Catalog, ForeignKey, Index, Table};
 use crate::codec::{decode_key, encode_key, key_rowid, rowid_key};
 use crate::error::{Result, err, fail};
-use crate::exec::eval::Env;
+use crate::exec::eval::{Env, NoEnv};
 use crate::plan::Scalar;
 use crate::plan::bind::Binder;
 use crate::sql::ast::OnDelete;
@@ -104,9 +104,9 @@ impl<'a> Changes<'a> {
             }
             self.check_row(table, &change.new)?;
             for index in &table.indexes {
-                if index.columns.iter().any(|&c| change.old[c] != change.new[c])
-                    || self.new_id(table, change) != change.rowid
-                {
+                let same = index.columns.iter().all(|&c| change.old[c] == change.new[c])
+                    && self.new_id(table, change) == change.rowid;
+                if index.holds(&change.old)? && !(same && index.holds(&change.new)?) {
                     let key = index_key(index, &change.old, change.rowid);
                     index.tree().delete(self.txn, &key)?;
                 }
@@ -139,7 +139,9 @@ impl<'a> Changes<'a> {
     pub fn delete(&mut self, table: &Arc<Table>, rowid: i64, row: Row) -> Result<()> {
         table.tree().delete(self.txn, &rowid_key(rowid))?;
         for index in &table.indexes {
-            index.tree().delete(self.txn, &index_key(index, &row, rowid))?;
+            if index.holds(&row)? {
+                index.tree().delete(self.txn, &index_key(index, &row, rowid))?;
+            }
         }
         if self.is_parent(table) {
             self.gone.push((table.clone(), row, true));
@@ -160,7 +162,13 @@ impl<'a> Changes<'a> {
             fail!(Constraint, "{}.{column} must be unique, and {rowid} exists", table.name);
         }
         for index in &table.indexes {
-            if old.is_some_and(|old| index.columns.iter().all(|&c| old[c] == row[c])) {
+            if !index.holds(row)? {
+                continue;
+            }
+            if let Some(old) = old
+                && index.columns.iter().all(|&c| old[c] == row[c])
+                && index.holds(old)?
+            {
                 continue;
             }
             if index.unique && self.find_unique(index, row)?.is_some() {
@@ -224,7 +232,11 @@ impl<'a> Changes<'a> {
             found = Some(id);
         }
         for index in table.indexes.iter().filter(|i| i.unique && same(&i.columns)) {
-            if found.is_none() {
+            // Part of a table can clash, but is no key that one could name.
+            if columns.is_some() && !index.is_key() {
+                continue;
+            }
+            if found.is_none() && index.holds(row)? {
                 found = self.find_unique(index, row)?;
             }
         }
@@ -370,7 +382,8 @@ impl<'a> Changes<'a> {
         let value_of =
             |column: &usize| columns.iter().position(|c| c == column).map(|i| &values[i]);
         let index = table.indexes.iter().find(|index| {
-            index.columns.len() >= columns.len()
+            index.filter.is_none()
+                && index.columns.len() >= columns.len()
                 && index.columns[..columns.len()].iter().all(|c| columns.contains(c))
         });
         let mut found = Vec::new();
@@ -422,9 +435,22 @@ pub fn parent_columns(parent: &Table, key: &ForeignKey) -> Result<Vec<usize>> {
 /// once, and full.
 pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
     let mut wanted = index.columns.clone();
+    let mut parts = index.filter.as_ref().map_or_else(Vec::new, |f| f.parts.clone());
+    let mut each_slot = |f: &mut dyn FnMut(&mut usize)| {
+        for part in &mut parts {
+            part.visit_mut(&mut |part| {
+                if let Scalar::Slot(slot) = part {
+                    f(slot);
+                }
+            });
+        }
+    };
+    each_slot(&mut |slot| wanted.push(*slot));
     wanted.sort_unstable();
-    let slots: Vec<usize> =
-        index.columns.iter().map(|c| wanted.partition_point(|w| w < c)).collect();
+    wanted.dedup();
+    let place = |column: usize| wanted.partition_point(|w| *w < column);
+    each_slot(&mut |slot| *slot = place(*slot));
+    let slots: Vec<usize> = index.columns.iter().map(|&c| place(c)).collect();
     let mut keys = Vec::new();
     let mut row = Vec::new();
     let mut cursor = table.tree().cursor();
@@ -433,6 +459,14 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
         let rowid = key_rowid(entry.key)?;
         row.clear();
         table.decode_some(rowid, &entry.value(txn)?, &wanted, &mut row)?;
+        let mut holds = true;
+        for part in &parts {
+            holds = holds && part.is_true(&row, &NoEnv)?;
+        }
+        if !holds {
+            cursor.next(txn)?;
+            continue;
+        }
         let mut key = Vec::with_capacity(9 * slots.len() + 8);
         slots.iter().for_each(|&slot| encode_key(&mut key, &row[slot]));
         key.extend_from_slice(&rowid_key(rowid));
@@ -467,23 +501,27 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
 /// Checks that every index has exactly the entries that its table asks for.
 pub fn check_table(txn: &Txn, table: &Table) -> Result<u64> {
     let rows = table.tree().check(txn)?;
-    for index in &table.indexes {
-        let entries = index.tree().check(txn)?;
-        if entries != rows {
-            fail!(Corrupt, "index {} has {entries} entries for {rows} rows", index.name);
-        }
-    }
+    let mut wanted = vec![0; table.indexes.len()];
     let mut cursor = table.tree().cursor();
     cursor.first(txn)?;
     while let Some(entry) = cursor.entry() {
         let rowid = key_rowid(entry.key)?;
         let row = table.decode_row(rowid, &entry.value(txn)?)?;
-        for index in &table.indexes {
-            if index.tree().get(txn, &index_key(index, &row, rowid))?.is_none() {
-                fail!(Corrupt, "index {} lacks row {rowid}", index.name);
+        for (index, wanted) in table.indexes.iter().zip(&mut wanted) {
+            if index.holds(&row)? {
+                *wanted += 1;
+                if index.tree().get(txn, &index_key(index, &row, rowid))?.is_none() {
+                    fail!(Corrupt, "index {} lacks row {rowid}", index.name);
+                }
             }
         }
         cursor.next(txn)?;
+    }
+    for (index, wanted) in table.indexes.iter().zip(wanted) {
+        let entries = index.tree().check(txn)?;
+        if entries != wanted {
+            fail!(Corrupt, "index {} has {entries} entries for {wanted} rows", index.name);
+        }
     }
     Ok(rows)
 }

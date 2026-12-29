@@ -52,7 +52,7 @@ impl Estimator<'_> {
         let unique = |columns: &[usize]| *columns == [origin.ordinal];
         let table = &origin.table;
         if unique(&table.primary_key)
-            || table.indexes.iter().any(|i| i.unique && unique(&i.columns))
+            || table.indexes.iter().any(|i| i.is_key() && unique(&i.columns))
         {
             return rows;
         }
@@ -109,7 +109,10 @@ impl Estimator<'_> {
     pub fn one(&self, condition: &Scalar) -> f64 {
         let share = match condition {
             Scalar::Const(value) => f64::from(u8::from(value.is_true())),
-            Scalar::Column(_) => 0.5,
+            Scalar::Column(id) => match self.stats(*id) {
+                Some(_) => self.compare(*id, BinaryOp::Eq, &Scalar::Const(true.into())),
+                None => 0.5,
+            },
             Scalar::Not(inner) => match &**inner {
                 Scalar::IsNull(expr) => 1.0 - self.nulls(expr),
                 inner => 1.0 - self.one(inner),

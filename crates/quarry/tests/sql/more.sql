@@ -175,3 +175,96 @@ CREATE TABLE child (k INTEGER REFERENCES parent (k));
 DROP INDEX parent_k;
 ----
 error: Constraint failed: a foreign key of child needs index parent_k
+
+CREATE TABLE tasks (id INTEGER PRIMARY KEY, owner TEXT, due DATE, done BOOLEAN NOT NULL DEFAULT false, size INTEGER);
+INSERT INTO tasks SELECT n, 'u' || n % 50, date '2024-01-01' + n % 300, n % 20 <> 0, n % 100 FROM generate_series(1, 5000) AS n;
+CREATE INDEX open_tasks ON tasks (due) WHERE NOT done;
+CREATE INDEX big_tasks ON tasks (owner) WHERE tasks.size > 90;
+ANALYZE;
+----
+Created table tasks
+5000 rows changed
+Created index open_tasks
+Created index big_tasks
+Analyzed 7 tables
+
+EXPLAIN SELECT id, due FROM tasks WHERE NOT done ORDER BY due LIMIT 3;
+----
+plan
+Limit 3  (cost 1.7, about 3 rows)
+  -> Index Scan tasks using open_tasks  (cost 61.0, about 250 rows)
+
+SELECT id, due FROM tasks WHERE NOT done ORDER BY due, id LIMIT 3;
+----
+id | due
+300 | 2024-01-01
+600 | 2024-01-01
+900 | 2024-01-01
+
+EXPLAIN SELECT id, due FROM tasks WHERE done ORDER BY due LIMIT 3;
+----
+plan
+Top N first 3 by due  (cost 131.3, about 3 rows)
+  -> Table Scan tasks  (cost 93.6, about 4756 rows)
+     filter: done
+
+EXPLAIN SELECT id FROM tasks WHERE owner = 'u7' AND size > 95;
+----
+plan
+Index Lookup tasks using big_tasks: owner = 'u7'  (cost 13.9, about 5 rows)
+   filter: size > 95
+
+EXPLAIN SELECT id FROM tasks WHERE owner = 'u7' AND size > 50;
+----
+plan
+Table Scan tasks  (cost 106.1, about 49 rows)
+   filter: owner = 'u7' AND size > 50
+
+ALTER TABLE tasks RENAME COLUMN size TO points; ALTER TABLE tasks RENAME TO chores;
+SELECT name, table_name, columns, condition FROM quarry_indexes WHERE condition IS NOT NULL;
+----
+Renamed column size to points
+Renamed table tasks to chores
+name | table_name | columns | condition
+open_tasks | chores | due | NOT done
+big_tasks | chores | owner | chores.points > 90
+
+UPDATE chores SET done = NOT done WHERE id <= 100;
+SELECT count(*) FROM chores WHERE NOT done;
+SELECT min(due) FROM chores WHERE NOT done;
+----
+100 rows changed
+count
+340
+min
+2024-01-01
+
+ALTER TABLE chores DROP COLUMN points;
+----
+error: Constraint failed: index big_tasks uses points
+hint: DROP INDEX big_tasks first
+
+CREATE UNIQUE INDEX one_open ON chores (owner) WHERE id > 4990;
+INSERT INTO chores VALUES (1, 'u7'), (6000, 'u7');
+----
+error: Type error: table chores expects 5 values here, not 2
+
+INSERT INTO chores VALUES (6001, 'new', NULL, false, 1), (6002, 'new', NULL, false, 1);
+----
+error: Constraint failed: chores.owner must be unique, and 'new' exists
+
+INSERT INTO chores (id, owner) VALUES (6001, 'new'), (6002, 'new') ON CONFLICT DO NOTHING;
+----
+1 row changed
+
+INSERT INTO chores (id, owner) VALUES (6003, 'x') ON CONFLICT (owner) DO NOTHING;
+----
+error: Constraint failed: chores.owner is not a unique key
+
+CREATE INDEX odd ON chores (owner) WHERE random() < 0.5;
+----
+error: Not supported: an index can only look at the row itself
+
+CREATE INDEX odd ON chores (owner) WHERE owner;
+----
+error: Type error: a condition must be true or false, not TEXT
