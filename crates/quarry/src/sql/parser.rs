@@ -1,6 +1,8 @@
 //! A recursive descent parser, with precedence climbing for expressions.
 
 use super::ast::*;
+use std::borrow::Cow;
+
 use super::lexer::{Token, TokenKind, tokenize};
 use crate::date;
 use crate::error::{Error, Result, Span, err};
@@ -118,16 +120,16 @@ pub fn parse_expr(sql: &str) -> Result<Expr> {
     }
 }
 
-struct Parser {
-    tokens: Vec<Token>,
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
     at: usize,
     /// Where the newest consumed token was.
     last: Span,
     depth: u32,
 }
 
-impl Parser {
-    fn new(sql: &str) -> Result<Self> {
+impl<'a> Parser<'a> {
+    fn new(sql: &'a str) -> Result<Self> {
         let mut tokens = tokenize(sql)?;
         tokens.retain(|t| t.kind != TokenKind::Comment);
         Ok(Self { tokens, at: 0, last: Span::default(), depth: 0 })
@@ -135,15 +137,15 @@ impl Parser {
 
     // Tokens.
 
-    fn peek(&self) -> &Token {
+    fn peek(&self) -> &Token<'a> {
         &self.tokens[self.at]
     }
 
-    fn peek_at(&self, ahead: usize) -> &Token {
+    fn peek_at(&self, ahead: usize) -> &Token<'a> {
         &self.tokens[(self.at + ahead).min(self.tokens.len() - 1)]
     }
 
-    fn advance(&mut self) -> Token {
+    fn advance(&mut self) -> Token<'a> {
         let token = self.tokens[self.at].clone();
         self.last = token.span;
         if self.at + 1 < self.tokens.len() {
@@ -230,7 +232,7 @@ impl Parser {
         let token = self.advance();
         // Names ignore case unless they are quoted.
         let quoted = token.kind == TokenKind::Quoted;
-        let name = if quoted { token.text } else { token.text.to_lowercase() };
+        let name = if quoted { token.text.into() } else { token.text.to_lowercase() };
         Ok(Ident { name, span: token.span })
     }
 
@@ -836,6 +838,9 @@ impl Parser {
     }
 
     fn prefix(&mut self) -> Result<Expr> {
+        if matches!(self.peek().kind, TokenKind::Integer | TokenKind::Real | TokenKind::Text) {
+            return self.primary();
+        }
         let start = self.peek().span;
         let kind = if self.take_word("not") {
             ExprKind::Unary { op: UnaryOp::Not, expr: Box::new(self.binding(NOT)?) }
@@ -972,7 +977,7 @@ impl Parser {
             }
             TokenKind::Text => {
                 self.advance();
-                return Ok(ExprKind::Literal(Value::text(token.text)));
+                return Ok(ExprKind::Literal(Value::text(&*token.text)));
             }
             TokenKind::Param => {
                 self.advance();
@@ -1138,7 +1143,11 @@ impl Parser {
 }
 
 fn number(token: &Token, sign: &str) -> Result<Value> {
-    let text = format!("{sign}{}", token.text);
+    let text: Cow<str> = if sign.is_empty() {
+        (&*token.text).into()
+    } else {
+        format!("{sign}{}", token.text).into()
+    };
     let value = if token.kind == TokenKind::Integer {
         text.parse().ok().map(Value::Integer)
     } else {

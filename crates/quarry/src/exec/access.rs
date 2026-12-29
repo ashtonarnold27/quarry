@@ -7,8 +7,7 @@ use super::sieve::Sieve;
 use super::{Ctx, Operator};
 use crate::catalog::{Index, Table};
 use crate::codec::{
-    Raw, check_columns, decode_columns, decode_key, encode_key, key_rowid, prefix_end, rowid_key,
-    skip_key,
+    Raw, check_columns, decode_key, encode_key, key_rowid, prefix_end, rowid_key, skip_key,
 };
 use crate::error::{Result, err};
 use crate::plan::Scalar;
@@ -215,7 +214,7 @@ impl Reader {
                     let record = entry.value(ctx.txn)?;
                     found = passes_tests(&self.table, &self.tests, rowid, &record)?;
                     if found {
-                        decode(&self.table, &self.wanted, rowid, &record, out)?;
+                        self.table.decode_some(rowid, &record, &self.wanted, out)?;
                         out.extend(self.with_rowid.then_some(Value::Integer(rowid)));
                     }
                 }
@@ -243,7 +242,7 @@ impl Reader {
                         })?;
                         found = passes_tests(&self.table, &self.tests, rowid, &record)?;
                         if found {
-                            decode(&self.table, &self.wanted, rowid, &record, out)?;
+                            self.table.decode_some(rowid, &record, &self.wanted, out)?;
                         }
                     }
                     if found {
@@ -279,18 +278,6 @@ fn passes_tests(table: &Table, tests: &[(usize, Test)], rowid: i64, record: &[u8
         } else {
             raw.unwrap_or_else(|| Raw::of(&table.columns[ordinal].default))
         })
-    })
-}
-
-fn decode(table: &Table, wanted: &[usize], rowid: i64, record: &[u8], out: &mut Row) -> Result<()> {
-    decode_columns(record, wanted, |slot, value| {
-        let ordinal = wanted[slot];
-        out.push(if table.rowid_column == Some(ordinal) {
-            Value::Integer(rowid)
-        } else {
-            // A column added after the row was written has its default.
-            value.unwrap_or_else(|| table.columns[ordinal].default.clone())
-        });
     })
 }
 

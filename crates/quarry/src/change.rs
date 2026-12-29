@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::catalog::{Catalog, ForeignKey, Index, Table};
-use crate::codec::{encode_key, key_rowid, rowid_key};
+use crate::codec::{decode_key, encode_key, key_rowid, rowid_key};
 use crate::error::{Result, err, fail};
 use crate::exec::eval::Env;
 use crate::plan::Scalar;
@@ -155,7 +155,7 @@ impl<'a> Changes<'a> {
     /// under the same row id.
     fn put(&mut self, table: &Arc<Table>, rowid: i64, row: &Row, old: Option<&Row>) -> Result<()> {
         let key = rowid_key(rowid);
-        if old.is_none() && table.tree().get(self.txn, &key)?.is_some() {
+        if old.is_none() && table.tree().contains(self.txn, &key)? {
             let column = table.rowid_column.map_or("rowid", |c| &table.columns[c].name);
             fail!(Constraint, "{}.{column} must be unique, and {rowid} exists", table.name);
         }
@@ -421,21 +421,37 @@ pub fn parent_columns(parent: &Table, key: &ForeignKey) -> Result<Vec<usize>> {
 /// Fills a new index from the rows of its table. Sorting first writes each page
 /// once, and full.
 pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
+    let mut wanted = index.columns.clone();
+    wanted.sort_unstable();
+    let slots: Vec<usize> =
+        index.columns.iter().map(|c| wanted.partition_point(|w| w < c)).collect();
     let mut keys = Vec::new();
+    let mut row = Vec::new();
     let mut cursor = table.tree().cursor();
     cursor.first(txn)?;
     while let Some(entry) = cursor.entry() {
         let rowid = key_rowid(entry.key)?;
-        let row = table.decode_row(rowid, &entry.value(txn)?)?;
-        let open = index.columns.iter().any(|&c| row[c].is_null());
-        keys.push((index_key(index, &row, rowid), open));
+        row.clear();
+        table.decode_some(rowid, &entry.value(txn)?, &wanted, &mut row)?;
+        let mut key = Vec::with_capacity(9 * slots.len() + 8);
+        slots.iter().for_each(|&slot| encode_key(&mut key, &row[slot]));
+        key.extend_from_slice(&rowid_key(rowid));
+        keys.push(key);
         cursor.next(txn)?;
     }
     keys.sort_unstable();
+    let twins = |pair: &&[Vec<u8>]| {
+        let values = |key: &Vec<u8>| key.len() - 8;
+        pair[0][..values(&pair[0])] == pair[1][..values(&pair[1])]
+    };
     if index.unique {
-        for pair in keys.windows(2) {
-            let same = |key: &[u8]| key[..key.len() - 8].to_vec();
-            if !pair[0].1 && same(&pair[0].0) == same(&pair[1].0) {
+        for pair in keys.windows(2).filter(twins) {
+            // NULL is never the same as anything.
+            let (mut at, mut open) = (0, false);
+            for &column in &index.columns {
+                open |= decode_key(&pair[0], &mut at, table.columns[column].ty)?.is_null();
+            }
+            if !open {
                 fail!(
                     Constraint,
                     "{}.{} has a value more than once, so it cannot be unique",
@@ -445,10 +461,7 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
             }
         }
     }
-    for (key, _) in keys {
-        index.tree().insert(txn, &key, &[])?;
-    }
-    Ok(())
+    index.tree().fill(txn, &keys)
 }
 
 /// Checks that every index has exactly the entries that its table asks for.

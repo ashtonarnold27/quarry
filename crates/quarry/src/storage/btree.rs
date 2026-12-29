@@ -240,16 +240,18 @@ impl BTree {
         }
     }
 
+    pub fn contains(&self, txn: &Txn, key: &[u8]) -> Result<bool> {
+        let mut page = txn.read(self.root)?;
+        while !page.is_leaf() {
+            page = txn.read(child_at(&page, search_internal(&page, key)))?;
+        }
+        Ok(search_leaf(&page, key).1)
+    }
+
     /// Adds an entry, or replaces the value if the key is there. Says whether
     /// it replaced one.
     pub fn insert(&self, txn: &mut Txn, key: &[u8], value: &[u8]) -> Result<bool> {
-        if key.len() > MAX_KEY {
-            fail!(
-                Constraint,
-                "an indexed value of {} bytes is too long; the limit is {MAX_KEY}",
-                key.len()
-            );
-        }
+        check_length(key)?;
         let cell = make_leaf(txn, key, value)?;
         let (replaced, split) = insert_into(txn, self.root, key, cell, true)?;
         if let Some((key, right)) = split {
@@ -261,6 +263,53 @@ impl BTree {
             fill(txn.write(self.root)?, PageKind::Internal, &[cell], right);
         }
         Ok(replaced)
+    }
+
+    /// Fills an empty tree with keys that come in order. Each page is written
+    /// once, and full.
+    pub fn fill(&self, txn: &mut Txn, keys: &[Vec<u8>]) -> Result<()> {
+        let mut children = Vec::new();
+        let mut between = Vec::new();
+        let mut page = Page::new(PageKind::Leaf);
+        for (i, key) in keys.iter().enumerate() {
+            check_length(key)?;
+            let cell = make_leaf(txn, key, &[])?;
+            if !page.insert_cell(page.cell_count(), &cell, cell_length(true)) {
+                children.push(store(txn, &page)?);
+                between.push(separator(&keys[i - 1], key));
+                page.reset(PageKind::Leaf);
+                assert!(page.insert_cell(0, &cell, cell_length(true)), "an empty page has room");
+            }
+        }
+        // Each level holds the pages of the one below, until one page is enough.
+        while !children.is_empty() {
+            children.push(store(txn, &page)?);
+            let (mut above, mut keys_above) = (Vec::new(), Vec::new());
+            page.reset(PageKind::Internal);
+            let mut i = 0;
+            while i < between.len() {
+                let cell = make_internal(children[i], &between[i]);
+                if page.insert_cell(page.cell_count(), &cell, cell_length(false)) {
+                    i += 1;
+                    continue;
+                }
+                if i + 1 == between.len() {
+                    // Leave two children for the last page, not one.
+                    i -= 1;
+                    let length = make_internal(children[i], &between[i]).len();
+                    page.remove_cell(page.cell_count() - 1, length);
+                }
+                page.set_link(children[i]);
+                above.push(store(txn, &page)?);
+                keys_above.push(std::mem::take(&mut between[i]));
+                page.reset(PageKind::Internal);
+                i += 1;
+            }
+            page.set_link(*children.last().expect("one was just added"));
+            (children, between) = (above, keys_above);
+        }
+        *txn.write(self.root)? = page;
+        Ok(())
     }
 
     /// Removes an entry. Says whether it was there.
@@ -347,6 +396,20 @@ impl BTree {
     pub fn cursor(&self) -> Cursor {
         Cursor { root: self.root, path: Vec::new() }
     }
+}
+
+fn check_length(key: &[u8]) -> Result<()> {
+    if key.len() > MAX_KEY {
+        let length = key.len();
+        fail!(Constraint, "an indexed value of {length} bytes is too long; the limit is {MAX_KEY}");
+    }
+    Ok(())
+}
+
+fn store(txn: &mut Txn, page: &Page) -> Result<PageId> {
+    let id = txn.allocate(page.kind()?)?;
+    *txn.write(id)? = page.clone();
+    Ok(id)
 }
 
 fn make_leaf(txn: &mut Txn, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {

@@ -14,7 +14,7 @@ use crate::explain::Report;
 use crate::plan::bind::{Binder, BoundQuery};
 use crate::plan::physical::{PlannerOptions, QueryPlan, plan};
 use crate::plan::stats::TableStats;
-use crate::plan::{ColId, Scalar};
+use crate::plan::{ColId, Logical, Scalar};
 use crate::schema;
 use crate::sql::ast::*;
 use crate::sql::parse;
@@ -643,13 +643,21 @@ impl Runner<'_> {
             Some(conflict) => Some(bind_conflict(&mut binder, &table, conflict)?),
             None => None,
         };
-        let bound = binder.insert_source(&table, &targets, &insert.source)?;
+        let mut bound = binder.insert_source(&table, &targets, &insert.source)?;
         // Read everything before writing anything: the source may be the table
         // itself.
-        let (sources, _, report) = self.query(&session.txn, bound, binder)?;
+        let watched = self.watch.clock.is_some() || self.planner.record;
+        let constant = if watched { None } else { constant_rows(&mut bound.plan) };
+        let (sources, report) = match constant {
+            Some(rows) => (rows, None),
+            None => {
+                let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+                (rows, Some(report))
+            }
+        };
         let env = self.env();
         let mut changes = Changes::new(&mut session.txn, catalog.clone(), &env);
-        let mut changed = Vec::new();
+        let mut changed = Vec::with_capacity(sources.len());
         for source in sources {
             let mut row: Row = table.columns.iter().map(|c| c.default.clone()).collect();
             for (&target, value) in targets.iter().zip(source) {
@@ -676,7 +684,7 @@ impl Runner<'_> {
             changed.push(row);
         }
         changes.finish()?;
-        Ok((self.outcome(&table, returning, &changed, &env)?, Some(report)))
+        Ok((self.outcome(&table, returning, &changed, &env)?, report))
     }
 
     fn update(&self, session: &mut Session, update: &Update) -> Result<(Outcome, Option<Report>)> {
@@ -758,6 +766,24 @@ fn rowid_of(row: &[Value]) -> Result<i64> {
         Value::Integer(id) => Ok(id),
         _ => Err(err!(Corrupt, "a row has no id")),
     }
+}
+
+/// The rows of a `VALUES` that holds nothing but constants. There is nothing to
+/// plan about it, and most inserts are like that.
+fn constant_rows(plan: &mut Logical) -> Option<Vec<Row>> {
+    let Logical::Project { input, exprs } = plan else { return None };
+    let Logical::Values { columns, rows } = &mut **input else { return None };
+    let plain = exprs.iter().zip(columns).all(|((_, e), id)| *e == Scalar::Column(*id));
+    let constant = |scalar: &Scalar| matches!(scalar, Scalar::Const(_));
+    if !plain || !rows.iter().flatten().all(constant) {
+        return None;
+    }
+    let value = |scalar| match scalar {
+        Scalar::Const(value) => value,
+        _ => unreachable!("all are constant"),
+    };
+    let rows = std::mem::take(rows);
+    Some(rows.into_iter().map(|row| row.into_iter().map(value).collect()).collect())
 }
 
 fn insert_targets(table: &Table, columns: &[Ident]) -> Result<Vec<usize>> {

@@ -957,7 +957,7 @@ impl<'a> Binder<'a> {
             targets.push(column);
             let scalar = self.expr(expr, &scope, &mut Calls::none("SET"))?;
             let ty = table.columns[column].ty;
-            let scalar = self.assign(scalar, ty, name, expr.span)?;
+            let scalar = self.assign(scalar, ty, &name.name, expr.span)?;
             exprs.push((self.columns.add(&name.name, Some(ty)), scalar));
         }
         let named = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
@@ -985,9 +985,8 @@ impl<'a> Binder<'a> {
                 for row in &mut rows {
                     for (scalar, &column) in row.iter_mut().zip(targets) {
                         let column = &table.columns[column];
-                        let name = Ident::new(&column.name);
                         let expr = std::mem::take(scalar);
-                        *scalar = self.assign(expr, column.ty, &name, Span::default())?;
+                        *scalar = self.assign(expr, column.ty, &column.name, Span::default())?;
                     }
                 }
                 for (id, &column) in columns.iter().zip(targets) {
@@ -1000,8 +999,8 @@ impl<'a> Binder<'a> {
         let mut exprs = Vec::new();
         for ((_, id), &column) in outputs.iter().zip(targets) {
             let column = &table.columns[column];
-            let name = Ident::new(&column.name);
-            let expr = self.assign(Scalar::Column(*id), column.ty, &name, Span::default())?;
+            let expr =
+                self.assign(Scalar::Column(*id), column.ty, &column.name, Span::default())?;
             exprs.push((self.columns.add(&column.name, Some(column.ty)), expr));
         }
         let outputs = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
@@ -1010,7 +1009,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Fits a value to the column that it will be stored in.
-    fn assign(&mut self, expr: Scalar, ty: Type, name: &Ident, span: Span) -> Result<Scalar> {
+    fn assign(&mut self, expr: Scalar, ty: Type, name: &str, span: Span) -> Result<Scalar> {
         let found = expr.ty(&self.columns);
         coerce(expr, ty, &self.columns).map_err(|error| {
             let found = found.map_or("NULL", Type::name);

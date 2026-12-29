@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::codec::{decode_key, decode_record, encode_key, encode_record};
+use crate::codec::{decode_columns, decode_key, decode_record, encode_key, encode_record};
 use crate::error::{Error, Result, err, fail};
 use crate::plan::stats::TableStats;
 use crate::sql::ast::*;
@@ -230,6 +230,25 @@ impl Table {
             row[column] = Value::Integer(rowid);
         }
         Ok(row)
+    }
+
+    /// Appends some columns of a row to `out`. They must be in rising order.
+    pub fn decode_some(
+        &self,
+        rowid: i64,
+        bytes: &[u8],
+        wanted: &[usize],
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        decode_columns(bytes, wanted, |slot, value| {
+            let ordinal = wanted[slot];
+            out.push(if self.rowid_column == Some(ordinal) {
+                Value::Integer(rowid)
+            } else {
+                // A column added after the row was written has its default.
+                value.unwrap_or_else(|| self.columns[ordinal].default.clone())
+            });
+        })
     }
 
     pub fn column_names(&self, columns: &[usize]) -> String {

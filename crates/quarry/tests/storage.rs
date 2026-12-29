@@ -313,3 +313,40 @@ fn damage_is_reported_and_never_returned_as_data() {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Corrupt, "byte {at}");
     }
 }
+
+#[test]
+fn a_tree_can_be_filled_at_once() {
+    let mut rng = Rng::new(7);
+    for round in 0..400 {
+        let pager = memory();
+        let mut txn = Txn::begin(&pager).unwrap();
+        txn.begin_write().unwrap();
+        // Long keys make small pages, so that trees grow several levels.
+        let longest = [8, 60, MAX_KEY as u64][round % 3];
+        let mut model = Model::new();
+        for i in 0..rng.below(if round % 10 == 0 { 3000 } else { 90 }) {
+            let mut key = vec![7; rng.below(longest) as usize];
+            key.extend(((rng.below(1 << 20) << 12) + i).to_be_bytes());
+            key.truncate(MAX_KEY);
+            model.insert(key, Vec::new());
+        }
+        let keys: Vec<_> = model.keys().cloned().collect();
+        let tree = BTree::create(&mut txn).unwrap();
+        tree.fill(&mut txn, &keys).unwrap();
+        assert_eq!(tree.check(&txn).unwrap(), keys.len() as u64);
+        assert_eq!(contents(tree, &txn), model);
+        check_no_leaks(tree, &txn);
+        // It must also shrink like any other tree.
+        for (i, key) in keys.iter().enumerate() {
+            if rng.below(5) > 0 {
+                assert!(tree.delete(&mut txn, key).unwrap());
+                model.remove(key);
+            }
+            if i % 50 == 0 {
+                tree.check(&txn).unwrap();
+            }
+        }
+        assert_eq!(contents(tree, &txn), model);
+        check_no_leaks(tree, &txn);
+    }
+}

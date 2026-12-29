@@ -100,10 +100,9 @@ pub fn encode_record(out: &mut Vec<u8>, values: &[Value]) {
 }
 
 fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = at.checked_add(len).filter(|end| *end <= bytes.len());
-    let end = end.ok_or_else(|| err!(Corrupt, "a value is cut short"))?;
-    let slice = &bytes[*at..end];
-    *at = end;
+    let slice = at.checked_add(len).and_then(|end| bytes.get(*at..end));
+    let slice = slice.ok_or_else(|| err!(Corrupt, "a value is cut short"))?;
+    *at += len;
     Ok(slice)
 }
 
@@ -180,6 +179,33 @@ fn read_raw<'a>(bytes: &'a [u8], at: &mut usize) -> Result<Raw<'a>> {
     })
 }
 
+/// Passes over a value in a record without looking at it. Most of a scan is
+/// this, since few queries want every column.
+#[inline]
+fn skip_raw(bytes: &[u8], at: &mut usize) -> Result<()> {
+    let cut_short = || err!(Corrupt, "a value is cut short");
+    let tag = *bytes.get(*at).ok_or_else(cut_short)?;
+    *at += 1;
+    match tag {
+        SHORT_TEXT.. => *at += usize::from(tag - SHORT_TEXT),
+        INTEGER | DATE => {
+            while *bytes.get(*at).ok_or_else(cut_short)? >= 0x80 {
+                *at += 1;
+            }
+            *at += 1;
+        }
+        REAL => *at += 8,
+        NULL | FALSE | TRUE => {}
+        TEXT => {
+            let len = read_varint(bytes, at)? as usize;
+            *at = at.checked_add(len).ok_or_else(cut_short)?;
+        }
+        _ => return Err(err!(Corrupt, "unknown value tag {tag}")),
+    }
+    // Whoever reads on from here finds out if this went past the end.
+    Ok(())
+}
+
 pub fn decode_record(bytes: &[u8]) -> Result<Vec<Value>> {
     let mut at = 0;
     let count = read_varint(bytes, &mut at)? as usize;
@@ -204,7 +230,7 @@ pub fn decode_columns(
     let mut column = 0;
     for (slot, &want) in wanted.iter().enumerate() {
         while column < want.min(count) {
-            read_raw(bytes, &mut at)?;
+            skip_raw(bytes, &mut at)?;
             column += 1;
         }
         if want < count {
@@ -228,7 +254,11 @@ pub fn check_columns<T>(
     let count = read_varint(bytes, &mut at)? as usize;
     let (mut column, mut last) = (0, Raw::Null);
     for (want, test) in checks {
-        while column <= *want && column < count {
+        while column < *want && column < count {
+            skip_raw(bytes, &mut at)?;
+            column += 1;
+        }
+        if column == *want && column < count {
             last = read_raw(bytes, &mut at)?;
             column += 1;
         }

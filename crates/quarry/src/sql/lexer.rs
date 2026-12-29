@@ -1,5 +1,7 @@
 //! Cuts SQL text into tokens.
 
+use std::borrow::Cow;
+
 use crate::error::{Result, Span, err};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,10 +22,10 @@ pub enum TokenKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Token {
+pub struct Token<'a> {
     pub kind: TokenKind,
     /// The token without its quotes, or empty for a symbol.
-    pub text: String,
+    pub text: Cow<'a, str>,
     pub span: Span,
 }
 
@@ -34,7 +36,7 @@ const SYMBOLS: [&str; 22] = [
 ];
 
 /// All tokens and comments, closed by an `End`.
-pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
+pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>> {
     let mut tokens = Vec::with_capacity(sql.len() / 4 + 2);
     let mut at = 0;
     while let Some(first) = sql[at..].chars().next() {
@@ -48,20 +50,20 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
         at += len;
     }
     let end = Span::new(sql.len(), sql.len());
-    tokens.push(Token { kind: TokenKind::End, text: String::new(), span: end });
+    tokens.push(Token { kind: TokenKind::End, text: "".into(), span: end });
     Ok(tokens)
 }
 
-type Scanned = std::result::Result<(TokenKind, String, usize), (String, usize)>;
+type Scanned<'a> = std::result::Result<(TokenKind, Cow<'a, str>, usize), (String, usize)>;
 
-fn next_token(rest: &str, first: char) -> Scanned {
+fn next_token(rest: &str, first: char) -> Scanned<'_> {
     if rest.starts_with("--") {
         let len = rest.find('\n').unwrap_or(rest.len());
-        return Ok((TokenKind::Comment, String::new(), len));
+        return Ok((TokenKind::Comment, "".into(), len));
     }
     if rest.starts_with("/*") {
         let end = rest.find("*/").ok_or(("this comment never ends".into(), 2))?;
-        return Ok((TokenKind::Comment, String::new(), end + 2));
+        return Ok((TokenKind::Comment, "".into(), end + 2));
     }
     if first == '\'' || first == '"' {
         return quoted(rest, first);
@@ -79,7 +81,7 @@ fn next_token(rest: &str, first: char) -> Scanned {
         return Ok((TokenKind::Param, rest[1..len].into(), len));
     }
     match SYMBOLS.iter().find(|s| rest.starts_with(**s)) {
-        Some(symbol) => Ok((TokenKind::Symbol(symbol), String::new(), symbol.len())),
+        Some(symbol) => Ok((TokenKind::Symbol(symbol), "".into(), symbol.len())),
         None => Err((format!("unexpected character '{first}'"), first.len_utf8())),
     }
 }
@@ -89,7 +91,13 @@ fn run(text: &str, keep: impl Fn(char) -> bool) -> usize {
 }
 
 /// A quote inside the text is written twice.
-fn quoted(rest: &str, quote: char) -> Scanned {
+fn quoted(rest: &str, quote: char) -> Scanned<'_> {
+    let kind = if quote == '"' { TokenKind::Quoted } else { TokenKind::Text };
+    if let Some(end) = rest[1..].find(quote)
+        && !rest[end + 2..].starts_with(quote)
+    {
+        return Ok((kind, rest[1..=end].into(), end + 2));
+    }
     let mut text = String::new();
     let mut chars = rest.char_indices().skip(1).peekable();
     while let Some((at, c)) = chars.next() {
@@ -98,15 +106,14 @@ fn quoted(rest: &str, quote: char) -> Scanned {
         } else if chars.next_if(|(_, next)| *next == quote).is_some() {
             text.push(quote);
         } else {
-            let kind = if quote == '"' { TokenKind::Quoted } else { TokenKind::Text };
-            return Ok((kind, text, at + 1));
+            return Ok((kind, text.into(), at + 1));
         }
     }
     let what = if quote == '"' { "name" } else { "text" };
     Err((format!("this {what} has no closing quote"), 1))
 }
 
-fn number(rest: &str) -> Scanned {
+fn number(rest: &str) -> Scanned<'_> {
     let digits = |text: &str| run(text, |c| c.is_ascii_digit());
     let mut len = digits(rest);
     let mut kind = TokenKind::Integer;
@@ -135,7 +142,7 @@ mod tests {
     use super::*;
 
     fn kinds(sql: &str) -> Vec<(TokenKind, String)> {
-        tokenize(sql).unwrap().into_iter().map(|t| (t.kind, t.text)).collect()
+        tokenize(sql).unwrap().into_iter().map(|t| (t.kind, t.text.into())).collect()
     }
 
     #[test]
