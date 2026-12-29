@@ -13,7 +13,7 @@ use crate::exec::RunOptions;
 use crate::exec::build::{Execution, Measured};
 use crate::exec::eval::Env;
 use crate::explain::Report;
-use crate::plan::bind::{Binder, BoundQuery, Goal, RowNames};
+use crate::plan::bind::{Action, Binder, BoundQuery, Goal, RowNames, or_default, writable};
 use crate::plan::physical::{PlannerOptions, QueryPlan, plan};
 use crate::plan::rules::optimize;
 use crate::plan::stats::TableStats;
@@ -636,6 +636,7 @@ impl<'a> Runner<'a> {
             Statement::Insert(insert) => session.atomically(|s| self.insert(s, insert)),
             Statement::Update(update) => session.atomically(|s| self.update(s, update, None)),
             Statement::Delete(delete) => session.atomically(|s| self.delete(s, delete, None)),
+            Statement::Merge(merge) => session.atomically(|s| self.merge(s, merge)),
             Statement::Analyze(name) => session.atomically(|s| {
                 let names = match name {
                     Some(name) => vec![s.catalog.table(name)?.name.clone()],
@@ -759,6 +760,7 @@ impl<'a> Runner<'a> {
                 }
                 Statement::Update(u) => Some(binder.change(catalog.table(&u.table)?, u)?.0),
                 Statement::Delete(d) => Some(binder.removal(catalog.table(&d.table)?, d)?.0),
+                Statement::Merge(m) => Some(binder.merge(catalog.table(&m.table)?, m)?.0),
                 _ => None,
             };
             match bound {
@@ -791,6 +793,7 @@ impl<'a> Runner<'a> {
                 Statement::Query(query) => binder.query(query)?,
                 Statement::Update(u) => binder.change(catalog.table(&u.table)?, u)?.0,
                 Statement::Delete(d) => binder.removal(catalog.table(&d.table)?, d)?.0,
+                Statement::Merge(m) => binder.merge(catalog.table(&m.table)?, m)?.0,
                 _ => fail!(Unsupported, "an index would not help this statement"),
             };
             let outputs: Vec<_> = bound.outputs.iter().map(|(_, id)| *id).collect();
@@ -843,6 +846,7 @@ impl<'a> Runner<'a> {
             not_null: false,
             unique: false,
             default: None,
+            generated: None,
             check: None,
             references: None,
         };
@@ -893,19 +897,10 @@ impl<'a> Runner<'a> {
             }
         };
         let env = self.env();
-        let defaults = table.columns.iter().enumerate();
-        let computed = defaults.filter_map(|(at, c)| Some((at, c.computed_default.clone()?)));
-        let computed: Vec<_> = computed.filter(|(at, _)| !targets.contains(at)).collect();
         let mut changes = Changes::new(&mut session.txn, catalog.clone(), &env);
         let mut changed = Vec::with_capacity(sources.len());
         for source in sources {
-            let mut row: Row = table.columns.iter().map(|c| c.default.clone()).collect();
-            for (at, expr) in &computed {
-                row[*at] = expr.eval(&[], &env)?;
-            }
-            for (&target, value) in targets.iter().zip(source) {
-                row[target] = value;
-            }
+            let mut row = new_row(&table, &targets, source, &env)?;
             if let Some((columns, set, filter)) = &conflict
                 && let Some((rowid, old)) = changes.find_clash(&table, &row, columns.as_deref())?
             {
@@ -1005,6 +1000,65 @@ impl<'a> Runner<'a> {
         Ok((outcome, report))
     }
 
+    fn merge(&self, session: &mut Session, merge: &Merge) -> Result<(Outcome, Option<Report>)> {
+        let catalog = session.catalog.clone();
+        let table = catalog.table(&merge.table)?.clone();
+        let returning = self.returning(&catalog, &table, &merge.alias, &merge.returning)?;
+        let mut binder = self.binder(&catalog);
+        let (bound, cases) = binder.merge(&table, merge)?;
+        let (rows, _, report) = self.query(&session.txn, bound, binder)?;
+        let env = self.env();
+        let width = table.columns.len();
+        let mut seen = FastSet::default();
+        let (mut removed, mut added) = (Vec::new(), Vec::new());
+        let mut updated: Vec<Vec<Updated>> = cases.iter().map(|_| Vec::new()).collect();
+        for row in rows {
+            let Value::Integer(number) = row[1 + width] else { continue };
+            let case = &cases[number as usize];
+            if let Action::Update | Action::Delete = case.action
+                && !seen.insert(row[0].clone())
+            {
+                let error = err!(Constraint, "a row of {} has more than one match", table.name);
+                return Err(error.hint("make sure that ON finds at most one row for each"));
+            }
+            let old = || row[1..=width].to_vec();
+            let values = &row[case.start..case.start + case.targets.len()];
+            match case.action {
+                Action::Nothing => {}
+                Action::Delete => removed.push((rowid_of(&row)?, old())),
+                Action::Update => {
+                    let mut new = old();
+                    let values = values.iter().cloned();
+                    case.targets.iter().zip(values).for_each(|(&at, value)| new[at] = value);
+                    let change = Updated { rowid: rowid_of(&row)?, old: old(), new };
+                    updated[number as usize].push(change);
+                }
+                Action::Insert => {
+                    added.push(new_row(&table, &case.targets, values.to_vec(), &env)?);
+                }
+            }
+        }
+        let mut changes = Changes::new(&mut session.txn, catalog, &env);
+        let mut changed = Vec::new();
+        for (rowid, row) in removed {
+            changed.push(row.clone());
+            changes.delete(&table, rowid, row)?;
+        }
+        for (case, mut rows) in cases.iter().zip(updated) {
+            changes.update(&table, &mut rows, &case.targets)?;
+            changed.extend(rows.into_iter().map(|change| change.new));
+        }
+        for mut row in added {
+            changes.insert(&table, &mut row)?;
+            changed.push(row);
+        }
+        changes.finish()?;
+        let changes = std::mem::take(&mut changes.changes);
+        let outcome = self.outcome(&table, returning, &changed, &env)?;
+        self.fire(session, &changes)?;
+        Ok((outcome, Some(report)))
+    }
+
     /// Runs the triggers that some changes set off.
     fn fire(&self, session: &mut Session, changes: &[Change]) -> Result<()> {
         if changes.is_empty() {
@@ -1100,6 +1154,23 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// A row with some values, and defaults for the rest.
+fn new_row(table: &Table, targets: &[usize], values: Vec<Value>, env: &dyn Env) -> Result<Row> {
+    let mut row: Row = table.columns.iter().map(|c| c.default.clone()).collect();
+    for (at, column) in table.columns.iter().enumerate() {
+        if let Some(expr) = &column.computed_default
+            && !targets.contains(&at)
+        {
+            row[at] = expr.eval(&[], env)?;
+        }
+    }
+    for (&target, value) in targets.iter().zip(values) {
+        row[target] = value;
+    }
+    table.fill(&mut row)?;
+    Ok(row)
+}
+
 fn is_true(filter: Option<&Scalar>, row: &[Value], env: &dyn Env) -> Result<bool> {
     filter.map_or(Ok(true), |filter| filter.is_true(row, env))
 }
@@ -1152,15 +1223,12 @@ pub(crate) fn suggest_fields() -> Vec<Field> {
 
 pub(crate) fn insert_targets(table: &Table, columns: &[Ident]) -> Result<Vec<usize>> {
     if columns.is_empty() {
-        return Ok((0..table.columns.len()).collect());
+        let given = |at: &usize| table.columns[*at].generated.is_none();
+        return Ok((0..table.columns.len()).filter(given).collect());
     }
-    let mut targets = Vec::new();
-    for name in columns {
-        let column = table.column(name)?;
-        if targets.contains(&column) {
-            return Err(err!(Name, "column {name} is named twice").at(name.span));
-        }
-        targets.push(column);
+    let targets = table.columns(columns)?;
+    for (&at, name) in targets.iter().zip(columns) {
+        writable(table, at, name)?;
     }
     Ok(targets)
 }
@@ -1176,7 +1244,7 @@ pub(crate) fn bind_conflict(
     let columns = if conflict.columns.is_empty() {
         None
     } else {
-        let columns = insert_targets(table, &conflict.columns)?;
+        let columns = table.columns(&conflict.columns)?;
         let same =
             |key: &[usize]| key.len() == columns.len() && key.iter().all(|c| columns.contains(c));
         if !same(&table.primary_key)
@@ -1188,12 +1256,13 @@ pub(crate) fn bind_conflict(
         }
         Some(columns)
     };
+    let targets = conflict.set.iter().map(|(name, _)| table.column(name));
+    let targets: Vec<_> = targets.collect::<Result<_>>()?;
+    let set: Vec<_> = targets.iter().zip(&conflict.set).collect();
+    let values: Vec<_> = set.iter().map(|(at, (_, expr))| or_default(expr, table, **at)).collect();
     let mut exprs = Vec::new();
-    let mut targets = Vec::new();
-    for (name, expr) in &conflict.set {
-        let column = table.column(name)?;
-        targets.push(column);
-        exprs.push((expr, Goal::Store(&table.columns[column])));
+    for ((at, (name, _)), expr) in set.iter().zip(&values) {
+        exprs.push((&**expr, Goal::Store(writable(table, **at, name)?)));
     }
     if let Some(filter) = &conflict.filter {
         exprs.push((filter, Goal::Condition));

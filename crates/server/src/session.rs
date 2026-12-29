@@ -483,6 +483,7 @@ fn tag(statement: &Statement, count: u64) -> String {
         Statement::Insert(_) => format!("INSERT 0 {count}"),
         Statement::Update(_) => format!("UPDATE {count}"),
         Statement::Delete(_) => format!("DELETE {count}"),
+        Statement::Merge(_) => format!("MERGE {count}"),
         other => match other {
             Statement::CreateTable(_) | Statement::CreateTableAs { .. } => "CREATE TABLE",
             Statement::CreateIndex(_) => "CREATE INDEX",

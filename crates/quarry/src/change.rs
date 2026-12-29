@@ -79,6 +79,7 @@ impl<'a> Changes<'a> {
         if let Some(next) = highest {
             *next = (*next).max(rowid);
         }
+        table.fill(row)?;
         self.check_row(table, row)?;
         self.put(table, rowid, row, None)?;
         self.note(table, None, Some(row), &[]);
@@ -124,6 +125,7 @@ impl<'a> Changes<'a> {
             {
                 fail!(Constraint, "{}.{} cannot be NULL", table.name, table.columns[column].name);
             }
+            table.fill(&mut change.new)?;
             self.check_row(table, &change.new)?;
             for index in &table.indexes {
                 let same = self.new_id(table, change) == change.rowid

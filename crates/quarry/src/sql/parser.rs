@@ -315,6 +315,7 @@ impl<'a> Parser<'a> {
             "insert" => self.insert(),
             "update" => self.update(),
             "delete" => self.delete(),
+            "merge" => self.merge(),
             "create" => self.create(),
             "drop" => self.drop_object(),
             "alter" => self.alter(),
@@ -409,7 +410,19 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        let source = self.query()?;
+        let source = if self.take_words(&["default", "values"]) {
+            // A row without any value stands for this.
+            Query {
+                with: Vec::new(),
+                recursive: false,
+                body: SetExpr::Values(vec![Vec::new()]),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            }
+        } else {
+            self.query()?
+        };
         let on_conflict = if self.take_words(&["on", "conflict"]) {
             let columns = self.optional_names()?;
             self.expect_word("do")?;
@@ -453,6 +466,53 @@ impl<'a> Parser<'a> {
         let filter = self.filter()?;
         let returning = self.returning()?;
         Ok(Statement::Update(Box::new(Update { table, alias, set, from, filter, returning })))
+    }
+
+    fn merge(&mut self) -> Result<Statement> {
+        self.expect_word("merge")?;
+        self.expect_word("into")?;
+        let table = self.name("a table name")?;
+        let alias = self.alias()?;
+        self.expect_word("using")?;
+        let source = self.table_ref()?;
+        self.expect_word("on")?;
+        let on = self.expr()?;
+        let mut cases = Vec::new();
+        while self.take_word("when") {
+            let start = self.last;
+            let matched = !self.take_word("not");
+            self.expect_word("matched")?;
+            let done = |case: &MergeCase| case.matched == matched && case.filter.is_none();
+            if cases.iter().any(done) {
+                let error = err!(Syntax, "an earlier case leaves nothing for this one");
+                return Err(error.at(start.to(self.last)));
+            }
+            let filter = if self.take_word("and") { Some(self.expr()?) } else { None };
+            self.expect_word("then")?;
+            let action = if self.take_words(&["do", "nothing"]) {
+                MergeAction::Nothing
+            } else if matched && self.take_word("delete") {
+                MergeAction::Delete
+            } else if matched {
+                self.expect_word("update")?;
+                MergeAction::Update(self.assignments()?)
+            } else {
+                self.expect_word("insert")?;
+                let columns = self.optional_names()?;
+                self.expect_word("values")?;
+                self.expect_symbol("(")?;
+                let values = self.commas(Self::expr)?;
+                self.expect_symbol(")")?;
+                MergeAction::Insert { columns, values }
+            };
+            cases.push(MergeCase { matched, filter, action });
+        }
+        if cases.is_empty() {
+            return Err(self.unexpected("WHEN"));
+        }
+        let returning = self.returning()?;
+        let merge = Merge { table, alias, source, on, cases, returning };
+        Ok(Statement::Merge(Box::new(merge)))
     }
 
     fn delete(&mut self) -> Result<Statement> {
@@ -656,6 +716,7 @@ impl<'a> Parser<'a> {
             not_null: false,
             unique: false,
             default: None,
+            generated: None,
             check: None,
             references: None,
         };
@@ -686,11 +747,22 @@ impl<'a> Parser<'a> {
             } else if self.is_word("references") {
                 column.references = Some(self.references()?);
             } else if self.take_word("generated") {
-                if !self.take_word("always") {
+                let always = self.take_word("always");
+                if !always {
                     self.expect_word("by")?;
                     self.expect_word("default")?;
                 }
                 self.expect_word("as")?;
+                if always && self.is_symbol("(") {
+                    column.generated = Some(self.parenthesised()?);
+                    if self.is_word("virtual") {
+                        let word = self.peek().clone();
+                        let error = err!(Unsupported, "a generated column is STORED");
+                        return Err(error.at(word.span));
+                    }
+                    self.take_word("stored");
+                    continue;
+                }
                 self.expect_word("identity")?;
                 counts = true;
             } else if !self.take_word("null") {
@@ -839,14 +911,18 @@ impl<'a> Parser<'a> {
         } else if self.take_word("alter") {
             self.take_word("column");
             let column = self.name("a column name")?;
-            let not_null = self.take_word("set");
-            if !not_null {
+            let set = self.take_word("set");
+            if !set {
                 self.expect_word("drop")?;
             }
-            if !self.take_words(&["not", "null"]) {
-                return Err(self.unexpected("NOT NULL"));
+            if self.take_word("default") {
+                let default = if set { Some(self.expr()?) } else { None };
+                TableChange::SetDefault { column, default }
+            } else if self.take_words(&["not", "null"]) {
+                TableChange::SetNotNull { column, not_null: set }
+            } else {
+                return Err(self.unexpected("NOT NULL or DEFAULT"));
             }
-            TableChange::SetNotNull { column, not_null }
         } else if self.take_words(&["rename", "to"]) {
             TableChange::RenameTo(self.name("a table name")?)
         } else if self.take_word("rename") {
@@ -1458,6 +1534,9 @@ impl<'a> Parser<'a> {
                 .ok_or_else(|| err!(Syntax, "'{}' is not a number", text.text).at(text.span))?;
             return Ok(ExprKind::Literal(Value::Decimal(number)));
         }
+        if self.take_word("default") {
+            return Ok(ExprKind::Default);
+        }
         if self.take_word("exists") {
             self.expect_symbol("(")?;
             let query = Box::new(self.query()?);
@@ -1680,7 +1759,8 @@ fn number(token: &Token, sign: &str) -> Result<Value> {
 /// The words that a query can begin with.
 const QUERY: [&str; 3] = ["select", "with", "values"];
 
-const STATEMENTS: [&str; 21] = [
+const STATEMENTS: [&str; 22] = [
+    "merge",
     "suggest",
     "truncate",
     "vacuum",
@@ -1770,6 +1850,14 @@ mod tests {
             "alter table t add constraint c foreign key (a) references u",
             "create table t (a integer generated always as identity primary key)",
             "truncate table t",
+            "insert into t default values",
+            "insert into t values (1, default), (default, 2)",
+            "update t set a = default, b = 1 where c",
+            "create table t (a integer, b integer not null generated always as (a * 2) stored)",
+            "alter table t alter column a set default 1 + 2",
+            "alter table t alter a drop default",
+            "merge into t as x using (select 1 as a) as y on x.a = y.a when matched and x.b > 1 then update set b = y.b, c = default when matched then delete when not matched and y.a > 2 then insert (a, b) values (y.a, default) when not matched then do nothing returning *",
+            "merge into t using u on t.a = u.a when not matched then insert values (u.a)",
             "update t as x set a = a + 1, b = null where a > 1 returning a as z",
             "delete from t where a = 1",
             "create table if not exists t (a integer primary key, b text not null unique default 'x' check (b <> ''), c real references u (x) on delete cascade, primary key (a, b), unique (c), check (a > 1), foreign key (a) references v on delete set null)",

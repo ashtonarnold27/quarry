@@ -11,7 +11,7 @@ use crate::plan::bind::Binder;
 use crate::sql::ast::*;
 use crate::storage::btree::BTree;
 use crate::storage::txn::Txn;
-use crate::value::Value;
+use crate::value::{Row, Value};
 
 /// Runs a statement that changes the catalog. Gives the new catalog and what
 /// was done.
@@ -327,6 +327,18 @@ fn alter(
             let may = if *not_null { "can no longer" } else { "can now" };
             Ok(format!("{column} {may} be NULL"))
         }
+        TableChange::SetDefault { column, default } => {
+            let at = table.column(column)?;
+            if table.columns[at].generated.is_some() {
+                let error = err!(Constraint, "{column} is computed, so it has no default");
+                return Err(error.at(column.span));
+            }
+            // A row from before the column was added relies on the old default.
+            rewrite(txn, &table, &table, |_| Ok(()))?;
+            constrain(txn, catalog, &table, |table| table.columns[at].default.clone_from(default))?;
+            let done = if default.is_some() { "has another" } else { "no longer has a" };
+            Ok(format!("{column} {done} default"))
+        }
         TableChange::AddConstraint(constraint) => {
             if let TableConstraint::PrimaryKey(_) | TableConstraint::Unique(_) = constraint {
                 let error = err!(Unsupported, "a table gets its keys when it is made");
@@ -388,7 +400,7 @@ fn add_column(
         let error = err!(Unsupported, "existing rows need a value that is the same for all");
         return Err(error.at(name.span).hint("add the column without a DEFAULT, then UPDATE it"));
     }
-    if column.not_null && default.is_null() && !is_empty {
+    if column.not_null && default.is_null() && column.generated.is_none() && !is_empty {
         let error = err!(Constraint, "{name} cannot be NULL, but existing rows have no value");
         return Err(error.at(name.span).hint("give the column a DEFAULT"));
     }
@@ -397,7 +409,13 @@ fn add_column(
         return Err(error.at(name.span));
     }
     let new = Arc::new(new);
-    if column.check.is_some() {
+    if column.generated.is_some() {
+        rewrite(txn, table, &new, |row| {
+            row.push(Value::Null);
+            new.fill(row)
+        })?;
+    }
+    if column.check.is_some() || (column.not_null && column.generated.is_some()) {
         let checks = bind_checks(catalog, &new)?;
         let mut cursor = new.tree().cursor();
         cursor.first(txn)?;
@@ -455,7 +473,12 @@ fn drop_column(
         TableConstraint::ForeignKey { columns, .. } => columns[..] != [column.clone()],
         _ => true,
     });
-    let mut new = Table::from_definition(&definition, table.root)?;
+    let mut new = match Table::from_definition(&definition, table.root) {
+        Err(_) if definition.columns.iter().any(|c| c.generated.is_some()) => {
+            return refuse(format!("a generated column of {}", table.name));
+        }
+        new => new?,
+    };
     for index in &table.indexes {
         let mut index = (**index).clone();
         // Finds the places anew, or that the column is missing.
@@ -470,31 +493,10 @@ fn drop_column(
     new.triggers.clone_from(&table.triggers);
     let new = Arc::new(new);
 
-    // Every row is written again without the column, some at a time.
-    let mut last = None;
-    loop {
-        let mut rows = Vec::new();
-        let mut cursor = table.tree().cursor();
-        match last {
-            None => cursor.first(txn)?,
-            Some(rowid) => {
-                cursor.seek(txn, &rowid_key(rowid))?;
-                cursor.next(txn)?;
-            }
-        }
-        while let Some(entry) = cursor.entry().filter(|_| rows.len() < 1000) {
-            let rowid = key_rowid(entry.key)?;
-            let mut row = table.decode_row(rowid, &entry.value(txn)?)?;
-            row.remove(at);
-            rows.push((rowid, row));
-            cursor.next(txn)?;
-        }
-        let Some((rowid, _)) = rows.last() else { break };
-        last = Some(*rowid);
-        for (rowid, row) in rows {
-            table.tree().insert(txn, &rowid_key(rowid), &new.encode_row(&row))?;
-        }
-    }
+    rewrite(txn, table, &new, |row| {
+        row.remove(at);
+        Ok(())
+    })?;
 
     let working = working(catalog);
     // The old statistics count the column.
@@ -506,6 +508,39 @@ fn drop_column(
     }
     still_working(catalog, &working)?;
     Ok(format!("Dropped column {column} of {}", table.name))
+}
+
+/// Writes every row again as a row of another table, some at a time.
+fn rewrite(
+    txn: &mut Txn,
+    old: &Table,
+    new: &Table,
+    change: impl Fn(&mut Row) -> Result<()>,
+) -> Result<()> {
+    let mut last = None;
+    loop {
+        let mut rows = Vec::new();
+        let mut cursor = old.tree().cursor();
+        match last {
+            None => cursor.first(txn)?,
+            Some(rowid) => {
+                cursor.seek(txn, &rowid_key(rowid))?;
+                cursor.next(txn)?;
+            }
+        }
+        while let Some(entry) = cursor.entry().filter(|_| rows.len() < 1000) {
+            let rowid = key_rowid(entry.key)?;
+            let mut row = old.decode_row(rowid, &entry.value(txn)?)?;
+            change(&mut row)?;
+            rows.push((rowid, row));
+            cursor.next(txn)?;
+        }
+        let Some((rowid, _)) = rows.last() else { return Ok(()) };
+        last = Some(*rowid);
+        for (rowid, row) in rows {
+            old.tree().insert(txn, &rowid_key(rowid), &new.encode_row(&row))?;
+        }
+    }
 }
 
 fn each_reference(definition: &mut CreateTable, mut f: impl FnMut(&mut References)) {
@@ -522,8 +557,11 @@ fn rename_in(expr: &mut Expr, change: &dyn Fn(&mut Option<Ident>, &mut Ident)) {
     let inside = |expr: &mut Expr| rename_in(expr, change);
     match &mut expr.kind {
         ExprKind::Column { table, name } => change(table, name),
-        ExprKind::Literal(_) | ExprKind::Param(_) | ExprKind::Exists(_) | ExprKind::Subquery(_) => {
-        }
+        ExprKind::Literal(_)
+        | ExprKind::Default
+        | ExprKind::Param(_)
+        | ExprKind::Exists(_)
+        | ExprKind::Subquery(_) => {}
         ExprKind::Unary { expr, .. }
         | ExprKind::IsNull { expr, .. }
         | ExprKind::Cast { expr, .. }
@@ -573,8 +611,10 @@ fn rename(
         let mut definition = table.definition.clone();
         let own = definition.name == *name;
         if own {
-            let checks = definition.columns.iter_mut().filter_map(|c| c.check.as_mut());
-            checks.for_each(|check| rename_in(check, in_expr));
+            for column in &mut definition.columns {
+                let exprs = column.check.iter_mut().chain(&mut column.generated);
+                exprs.for_each(|expr| rename_in(expr, in_expr));
+            }
             for constraint in &mut definition.constraints {
                 if let TableConstraint::Check(check) = constraint {
                     rename_in(check, in_expr);

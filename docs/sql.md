@@ -31,7 +31,9 @@ Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORD
 ## Changes
 
 - `INSERT` with `VALUES` or a query, `ON CONFLICT … DO NOTHING` or `DO UPDATE`
-- `UPDATE … FROM`, `DELETE … USING`, and `RETURNING` on all three
+- `UPDATE … FROM`, `DELETE … USING`, and `RETURNING` on all of them
+- `MERGE INTO t USING … ON … WHEN MATCHED [AND …] THEN UPDATE SET …`, `DELETE` or `DO NOTHING`, and `WHEN NOT MATCHED … THEN INSERT`
+- `DEFAULT` for a value in `INSERT`, `UPDATE` and `MERGE`, and `INSERT … DEFAULT VALUES`
 - `TRUNCATE`
 - `BEGIN [IMMEDIATE]`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ROLLBACK TO`, `RELEASE`
 
@@ -44,7 +46,8 @@ Aggregates: `count`, `sum`, `avg`, `min`, `max`, `string_agg` (also with an `ORD
 - Rows of values: `(year, month) > (2024, 5)`, `(a, b) IN ((1, 2), (3, 4))`, `(a, b) IN (SELECT …)`
 - `VARCHAR(20)`, which is a `TEXT` with a `CHECK` on its length
 - `CREATE TRIGGER … AFTER INSERT OR UPDATE OF price ON tickets WHEN (…) BEGIN …; END`, which runs statements for each row that changes, with `OLD` and `NEW`. `RAISE(ABORT, 'message')` in one undoes the whole statement. In `psql`, write `\;` between the statements of a trigger.
-- `ALTER TABLE` to add or drop a column, rename a column or the table, set or drop `NOT NULL`, or add a `CHECK` or `FOREIGN KEY`, which are checked against the rows that are there
+- `ALTER TABLE` to add or drop a column, rename a column or the table, set or drop `NOT NULL` or a `DEFAULT`, or add a `CHECK` or `FOREIGN KEY`, which are checked against the rows that are there
+- `GENERATED ALWAYS AS (price * count) STORED` for a column that is computed from the rest of its row, and which can have an index or a `CHECK`
 - `SERIAL` and `GENERATED … AS IDENTITY` for an integer primary key
 - `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, and `REFERENCES` with `ON DELETE CASCADE`, `SET NULL` or `RESTRICT`
 - `ANALYZE` collects statistics for the planner

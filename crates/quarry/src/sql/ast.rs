@@ -30,6 +30,8 @@ pub struct Expr {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Literal(Value),
+    /// `DEFAULT`, in place of a value that is stored.
+    Default,
     /// `$1` is parameter 0.
     Param(usize),
     Column {
@@ -387,6 +389,7 @@ pub enum Statement {
     Insert(Box<Insert>),
     Update(Box<Update>),
     Delete(Box<Delete>),
+    Merge(Box<Merge>),
     CreateTable(Box<CreateTable>),
     /// `CREATE TABLE … AS SELECT …`
     CreateTableAs {
@@ -455,6 +458,7 @@ pub enum TableChange {
     RenameColumn { from: Ident, to: Ident },
     DropColumn(Ident),
     SetNotNull { column: Ident, not_null: bool },
+    SetDefault { column: Ident, default: Option<Expr> },
     AddConstraint(TableConstraint),
 }
 
@@ -495,6 +499,8 @@ pub struct ColumnDef {
     pub not_null: bool,
     pub unique: bool,
     pub default: Option<Expr>,
+    /// Computed from the other columns whenever the row changes.
+    pub generated: Option<Expr>,
     pub check: Option<Expr>,
     pub references: Option<References>,
 }
@@ -570,6 +576,33 @@ pub struct Update {
     pub from: Option<TableRef>,
     pub filter: Option<Expr>,
     pub returning: Vec<SelectItem>,
+}
+
+/// Compares a table with other rows, and does something about each of those.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Merge {
+    pub table: Ident,
+    pub alias: Option<Ident>,
+    pub source: TableRef,
+    pub on: Expr,
+    /// The first one that fits is what happens.
+    pub cases: Vec<MergeCase>,
+    pub returning: Vec<SelectItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeCase {
+    pub matched: bool,
+    pub filter: Option<Expr>,
+    pub action: MergeAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MergeAction {
+    Nothing,
+    Delete,
+    Update(Vec<(Ident, Expr)>),
+    Insert { columns: Vec<Ident>, values: Vec<Expr> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

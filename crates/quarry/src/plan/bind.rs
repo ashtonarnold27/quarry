@@ -1,17 +1,19 @@
 //! Binding: gives every name in a syntax tree a meaning, and checks types.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::scalar::{Scalar, Subquery, SubqueryKind};
 use super::*;
 use crate::catalog::{Catalog, Column, suggest};
 use crate::date;
+use crate::db::insert_targets;
 use crate::error::{Error, ErrorKind, Span, fail};
 use crate::exec::eval::cast;
 use crate::exec::func::{self, Arg, FUNCTIONS, Function};
 use crate::sql::ast::{
-    BinaryOp, Cte, Delete, Expr, ExprKind, Grouping, Ident, JoinKind, JoinOn, Query, Select,
-    SelectItem, SetExpr, TableRef, UnaryOp, Update,
+    BinaryOp, Cte, Delete, Expr, ExprKind, Grouping, Ident, JoinKind, JoinOn, Merge, MergeAction,
+    Query, Select, SelectItem, SetExpr, TableRef, UnaryOp, Update,
 };
 
 /// A common table expression is bound anew at each use, so a chain of them can
@@ -84,6 +86,22 @@ enum CteKind {
     },
 }
 
+/// One `WHEN` of a `MERGE`.
+pub struct Case {
+    pub action: Action,
+    /// The columns that get a value, and where the first of those is in a row.
+    pub targets: Vec<usize>,
+    pub start: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Nothing,
+    Delete,
+    Update,
+    Insert,
+}
+
 /// What `OLD` and `NEW` stand for in a trigger.
 #[derive(Clone, Copy)]
 pub struct RowNames<'a> {
@@ -133,6 +151,32 @@ pub fn bind_default(expr: &Expr, column: &Column) -> Result<Scalar> {
     binder.assign(scalar, column, expr.span)
 }
 
+/// Binds what a generated column is computed from, over the places of a row.
+pub fn bind_generated(table: &Table, column: usize, expr: &Expr) -> Result<Scalar> {
+    let definition = &table.definition.columns[column];
+    let name = &definition.name;
+    if definition.default.is_some() || definition.primary_key {
+        let error = err!(Constraint, "{name} is computed, so it cannot be a key or have a default");
+        return Err(error.at(name.span));
+    }
+    let scalar = in_index(
+        table,
+        expr,
+        |binder, scope| {
+            let scalar = binder.expr(expr, scope, &mut Calls::none("a generated column"))?;
+            binder.assign(scalar, &table.columns[column], expr.span)
+        },
+        |scalar, _| Ok(scalar),
+        std::slice::from_mut,
+    )?;
+    let generated = |slot: &usize| table.definition.columns[*slot].generated.is_some();
+    if scalar.any(&|part| matches!(part, Scalar::Slot(slot) if generated(slot))) {
+        let error = err!(Unsupported, "a generated column cannot use another one");
+        return Err(error.at(expr.span));
+    }
+    Ok(scalar)
+}
+
 /// Binds something in an index, which sees one row of its table.
 fn in_index<T>(
     table: &Table,
@@ -149,7 +193,7 @@ fn in_index<T>(
     let scope = Scope { sources: vec![source], ..Scope::default() };
     let scalar = bind(&mut binder, &scope)?;
     if !scalar.is_pure() {
-        let error = err!(Unsupported, "an index can only look at the row itself");
+        let error = err!(Unsupported, "only the row itself can be used here");
         return Err(error.at(expr.span));
     }
     let mut bound = then(scalar, &binder.columns)?;
@@ -185,6 +229,46 @@ pub fn index_expr(table: &Table, expr: &Expr) -> Result<(Scalar, Type)> {
         },
         |(scalar, _)| std::slice::from_mut(scalar),
     )
+}
+
+/// An expression, or what `DEFAULT` stands for.
+pub fn or_default<'e>(expr: &'e Expr, table: &'e Table, column: usize) -> Cow<'e, Expr> {
+    if expr.kind != ExprKind::Default {
+        return Cow::Borrowed(expr);
+    }
+    let nothing = Expr { kind: ExprKind::Literal(Value::Null), span: expr.span };
+    let default = table.definition.columns[column].default.clone();
+    Cow::Owned(default.map_or(nothing, |default| Expr { span: expr.span, ..default }))
+}
+
+/// The same `VALUES`, if `DEFAULT` is in it. A row without values has nothing
+/// but defaults.
+fn with_defaults(query: &Query, table: &Table, targets: &[usize]) -> Option<Query> {
+    let SetExpr::Values(rows) = &query.body else { return None };
+    let is_default = |expr: &Expr| expr.kind == ExprKind::Default;
+    if !rows.iter().any(|row| row.is_empty() || row.iter().any(is_default)) {
+        return None;
+    }
+    let all = vec![Expr { kind: ExprKind::Default, span: Span::default() }; targets.len()];
+    let rows = rows.iter().map(|row| {
+        let row = if row.is_empty() { &all } else { row };
+        let cells = row.iter().enumerate().map(|(i, expr)| match targets.get(i) {
+            Some(&column) => or_default(expr, table, column).into_owned(),
+            None => expr.clone(),
+        });
+        cells.collect()
+    });
+    Some(Query { body: SetExpr::Values(rows.collect()), ..query.clone() })
+}
+
+/// A column that can be given a value.
+pub fn writable<'t>(table: &'t Table, column: usize, name: &Ident) -> Result<&'t Column> {
+    let found = &table.columns[column];
+    if found.generated.is_some() {
+        let error = err!(Constraint, "{name} is computed, so it cannot be given a value");
+        return Err(error.at(name.span));
+    }
+    Ok(found)
 }
 
 impl<'a> Binder<'a> {
@@ -1298,8 +1382,9 @@ impl<'a> Binder<'a> {
                 return Err(err!(Name, "column {name} is set twice").at(name.span));
             }
             targets.push(column);
+            let expr = &*or_default(expr, table, column);
             let scalar = self.expr(expr, &scope, &mut Calls::none("SET"))?;
-            let column = &table.columns[column];
+            let column = writable(table, column, name)?;
             let scalar = self.assign(scalar, column, expr.span)?;
             exprs.push((self.columns.add(&*name.name, Some(column.ty)), scalar));
         }
@@ -1309,6 +1394,90 @@ impl<'a> Binder<'a> {
         Ok((BoundQuery { plan, outputs }, targets))
     }
 
+    /// What `MERGE` has to do: for each row the id and the columns of its match,
+    /// the number of the case that fits, and the values for each case.
+    pub fn merge(&mut self, table: &Arc<Table>, merge: &Merge) -> Result<(BoundQuery, Vec<Case>)> {
+        let alias = merge.alias.as_ref().map_or(&table.name, |a| &a.name).clone();
+        let (BoundQuery { plan: right, outputs }, rowid) = self.scan(table, &alias, true);
+        let rowid = rowid.expect("the scan was asked for it");
+        let own =
+            Scope { sources: vec![Source { alias, columns: outputs.clone() }], ..Scope::default() };
+        let (left, others) = self.table_ref(&merge.source, None)?;
+        let all = both(&own, &others)?;
+        let on = vec![self.condition(&merge.on, &all, &mut Calls::none("ON"))?];
+        let (left, right) = (Box::new(left), Box::new(right));
+        let joined = Logical::Join { kind: JoinType::Left, left, right, on };
+
+        let missing = || Scalar::IsNull(Box::new(Scalar::Column(rowid)));
+        let number = |i: usize| Scalar::Const(Value::Integer(i as i64));
+        let mut fits = Vec::new();
+        for (i, case) in merge.cases.iter().enumerate() {
+            let scope = if case.matched { &all } else { &others };
+            let mut test = if case.matched { missing().negated() } else { missing() };
+            if let Some(filter) = &case.filter {
+                let filter = self.condition(filter, scope, &mut Calls::none("WHEN"))?;
+                test = Scalar::binary(BinaryOp::And, test, filter);
+            }
+            fits.push((test, number(i)));
+        }
+        let chosen = self.columns.add("case", Some(Type::Integer));
+        let nothing = || Box::new(Scalar::Const(Value::Null));
+        let columns = joined.columns();
+        let mut exprs: Vec<_> = columns.iter().map(|id| (*id, Scalar::Column(*id))).collect();
+        exprs.push((chosen, Scalar::Case { branches: fits, otherwise: nothing() }));
+        let plan = Logical::Project { input: Box::new(joined), exprs };
+
+        let mut exprs = vec![(rowid, Scalar::Column(rowid))];
+        exprs.extend(outputs.iter().map(|(_, id)| (*id, Scalar::Column(*id))));
+        exprs.push((chosen, Scalar::Column(chosen)));
+        let mut cases = Vec::new();
+        for (i, case) in merge.cases.iter().enumerate() {
+            let mut values: Vec<(Ident, Expr)> = Vec::new();
+            let action = match &case.action {
+                MergeAction::Nothing => Action::Nothing,
+                MergeAction::Delete => Action::Delete,
+                MergeAction::Update(set) => {
+                    values.clone_from(set);
+                    Action::Update
+                }
+                MergeAction::Insert { columns, values: given } => {
+                    let targets = insert_targets(table, columns)?;
+                    if targets.len() != given.len() {
+                        let (found, wanted) = (given.len(), targets.len());
+                        let name = &table.name;
+                        fail!(Type, "table {name} expects {wanted} values here, not {found}");
+                    }
+                    let names = targets.iter().map(|&at| Ident::new(&*table.columns[at].name));
+                    values.extend(names.zip(given.iter().cloned()));
+                    Action::Insert
+                }
+            };
+            let scope = if case.matched { &all } else { &others };
+            let start = exprs.len();
+            let mut targets = Vec::new();
+            for (name, expr) in &values {
+                let at = table.column(name)?;
+                if targets.contains(&at) {
+                    return Err(err!(Name, "column {name} is set twice").at(name.span));
+                }
+                targets.push(at);
+                let expr = &*or_default(expr, table, at);
+                let scalar = self.expr(expr, scope, &mut Calls::none("MERGE"))?;
+                let column = writable(table, at, name)?;
+                let scalar = self.assign(scalar, column, expr.span)?;
+                // What belongs to another case may fail for this row.
+                let is_it = Scalar::binary(BinaryOp::Eq, Scalar::Column(chosen), number(i));
+                let branches = vec![(is_it, scalar)];
+                let scalar = Scalar::Case { branches, otherwise: nothing() };
+                exprs.push((self.columns.add(&*name.name, Some(column.ty)), scalar));
+            }
+            cases.push(Case { action, targets, start });
+        }
+        let named = exprs.iter().map(|(id, _)| (self.columns.get(*id).name.clone(), *id));
+        let outputs = named.collect();
+        Ok((BoundQuery { plan: Logical::Project { input: Box::new(plan), exprs }, outputs }, cases))
+    }
+
     /// The rows that `INSERT` adds, with the types of the columns they go to.
     pub fn insert_source(
         &mut self,
@@ -1316,6 +1485,8 @@ impl<'a> Binder<'a> {
         targets: &[usize],
         query: &Query,
     ) -> Result<BoundQuery> {
+        let filled = with_defaults(query, table, targets);
+        let query = filled.as_ref().unwrap_or(query);
         let source = match &query.body {
             SetExpr::Values(rows) if query.order_by.is_empty() && query.limit.is_none() => {
                 &rows[..]
@@ -1539,6 +1710,9 @@ impl<'a> Binder<'a> {
                     .hint("as in (a, b) < (1, 2) or (a, b) IN ((1, 2), (3, 4))"));
             }
             ExprKind::Literal(value) => Scalar::Const(value.clone()),
+            ExprKind::Default => {
+                return Err(err!(Syntax, "DEFAULT can only stand for a value that is stored"));
+            }
             ExprKind::Param(index) if self.open.is_some() => {
                 let columns = self.open.get_or_insert_default();
                 while columns.len() <= *index {

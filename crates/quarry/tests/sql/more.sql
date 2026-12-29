@@ -263,7 +263,7 @@ error: Constraint failed: chores.owner is not a unique key
 
 CREATE INDEX odd ON chores (owner) WHERE random() < 0.5;
 ----
-error: Not supported: an index can only look at the row itself
+error: Not supported: only the row itself can be used here
 
 CREATE INDEX odd ON chores (owner) WHERE owner;
 ----

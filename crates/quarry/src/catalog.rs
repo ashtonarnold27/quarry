@@ -15,7 +15,7 @@ use crate::codec::{
 use crate::error::{Error, Result, err, fail};
 use crate::exec::eval::NoEnv;
 use crate::plan::Scalar;
-use crate::plan::bind::bind_default;
+use crate::plan::bind::{bind_default, bind_generated};
 use crate::plan::stats::TableStats;
 use crate::sql::ast::*;
 use crate::sql::parser::{nearest, parse_one};
@@ -34,6 +34,8 @@ pub struct Column {
     pub default: Value,
     /// A default that is another one for each row, such as `now()`.
     pub computed_default: Option<Arc<Scalar>>,
+    /// What it is always computed from, over the places of a row.
+    pub generated: Option<Arc<Scalar>>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +132,17 @@ impl Table {
         })
     }
 
-    fn columns(&self, names: &[Ident]) -> Result<Vec<usize>> {
+    /// Computes the columns that are generated from others.
+    pub fn fill(&self, row: &mut [Value]) -> Result<()> {
+        for (i, column) in self.columns.iter().enumerate() {
+            if let Some(expr) = &column.generated {
+                row[i] = expr.eval(row, &NoEnv)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn columns(&self, names: &[Ident]) -> Result<Vec<usize>> {
         let mut found = Vec::new();
         for name in names {
             let column = self.column(name)?;
@@ -173,6 +185,7 @@ impl Table {
                 not_null: column.not_null,
                 default: Value::Null,
                 computed_default: None,
+                generated: None,
             };
             if let Some(expr) = &column.default {
                 let scalar = bind_default(expr, &made)?;
@@ -184,6 +197,11 @@ impl Table {
             }
             table.columns.push(made);
             table.checks.extend(column.check.clone());
+        }
+        let generated = definition.columns.iter().enumerate();
+        for (i, expr) in generated.filter_map(|(i, c)| Some((i, c.generated.as_ref()?))) {
+            let scalar = Arc::new(bind_generated(&table, i, expr)?);
+            table.columns[i].generated = Some(scalar);
         }
         let mut keys = Vec::new();
         for (i, column) in definition.columns.iter().enumerate() {
@@ -398,6 +416,7 @@ impl Table {
             not_null: false,
             default: Value::Null,
             computed_default: None,
+            generated: None,
         };
         self.computed.push(Computed { column, source: source.clone(), expr, is_strict });
         Ok(COMPUTED + self.computed.len() - 1)

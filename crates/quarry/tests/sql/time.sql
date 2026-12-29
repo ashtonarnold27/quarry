@@ -136,7 +136,7 @@ hint: add the column without a DEFAULT, then UPDATE it
 
 CREATE INDEX i ON visits ((at < now()));
 ----
-error: Not supported: an index can only look at the row itself
+error: Not supported: only the row itself can be used here
 
 SELECT s.day::date AS day, count(v.id) AS n FROM generate_series('2024-05-01'::timestamp, '2024-05-04', '1 day') AS s (day) LEFT JOIN visits AS v ON v.at::date = s.day GROUP BY 1 ORDER BY 1;
 ----

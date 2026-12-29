@@ -78,6 +78,12 @@ impl Connection {
                     binder.returning(table, delete.alias.as_ref(), &delete.returning)?;
                 returned(returning, table, &binder.columns)
             }
+            Statement::Merge(merge) => {
+                let table = catalog.table(&merge.table)?;
+                binder.merge(table, merge)?;
+                let returning = binder.returning(table, merge.alias.as_ref(), &merge.returning)?;
+                returned(returning, table, &binder.columns)
+            }
             Statement::CreateTableAs { query, .. } => {
                 binder.query(query)?;
                 None

@@ -78,6 +78,7 @@ impl Display for Expr {
         const OPERAND: u8 = COMPARISON + 1;
         match &self.kind {
             ExprKind::Literal(value) => f.write_str(&value.to_sql()),
+            ExprKind::Default => f.write_str("DEFAULT"),
             ExprKind::Param(index) => write!(f, "${}", index + 1),
             ExprKind::Column { table: Some(table), name } => write!(f, "{table}.{name}"),
             ExprKind::Column { table: None, name } => write!(f, "{name}"),
@@ -248,6 +249,7 @@ impl Display for SetExpr {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         match self {
             Self::Select(select) => select.fmt(f),
+            Self::Values(rows) if rows.iter().all(Vec::is_empty) => f.write_str("DEFAULT VALUES"),
             Self::Values(rows) => {
                 f.write_str("VALUES ")?;
                 for (i, row) in rows.iter().enumerate() {
@@ -385,6 +387,9 @@ impl Display for ColumnDef {
         if let Some(default) = &self.default {
             write!(f, " DEFAULT ({default})")?;
         }
+        if let Some(expr) = &self.generated {
+            write!(f, " GENERATED ALWAYS AS ({expr}) STORED")?;
+        }
         if let Some(check) = &self.check {
             write!(f, " CHECK ({check})")?;
         }
@@ -456,6 +461,32 @@ impl Display for Statement {
                 delete.alias.iter().try_for_each(|alias| write!(f, " AS {alias}"))?;
                 delete.using.iter().try_for_each(|using| write!(f, " USING {using}"))?;
                 tail(f, delete.filter.as_ref(), &delete.returning)
+            }
+            Self::Merge(merge) => {
+                write!(f, "MERGE INTO {}", merge.table)?;
+                merge.alias.iter().try_for_each(|alias| write!(f, " AS {alias}"))?;
+                write!(f, " USING {} ON {}", merge.source, merge.on)?;
+                for case in &merge.cases {
+                    f.write_str(if case.matched { " WHEN MATCHED" } else { " WHEN NOT MATCHED" })?;
+                    case.filter.iter().try_for_each(|filter| write!(f, " AND ({filter})"))?;
+                    f.write_str(" THEN ")?;
+                    match &case.action {
+                        MergeAction::Nothing => f.write_str("DO NOTHING")?,
+                        MergeAction::Delete => f.write_str("DELETE")?,
+                        MergeAction::Update(set) => {
+                            f.write_str("UPDATE SET")?;
+                            assignments(f, set)?;
+                        }
+                        MergeAction::Insert { columns, values } => {
+                            f.write_str("INSERT")?;
+                            if !columns.is_empty() {
+                                write!(f, " ({})", commas(columns))?;
+                            }
+                            write!(f, " VALUES ({})", commas(values))?;
+                        }
+                    }
+                }
+                tail(f, None, &merge.returning)
             }
             Self::CreateTable(table) => {
                 let maybe = if table.if_not_exists { "IF NOT EXISTS " } else { "" };
@@ -529,6 +560,12 @@ impl Display for Statement {
                     TableChange::SetNotNull { column, not_null } => {
                         let word = if *not_null { "SET" } else { "DROP" };
                         write!(f, "ALTER COLUMN {column} {word} NOT NULL")
+                    }
+                    TableChange::SetDefault { column, default: Some(default) } => {
+                        write!(f, "ALTER COLUMN {column} SET DEFAULT ({default})")
+                    }
+                    TableChange::SetDefault { column, default: None } => {
+                        write!(f, "ALTER COLUMN {column} DROP DEFAULT")
                     }
                     TableChange::AddConstraint(constraint) => write!(f, "ADD {constraint}"),
                 }

@@ -89,7 +89,7 @@ id
 
 CREATE INDEX wrong ON people (random());
 ----
-error: Not supported: an index can only look at the row itself
+error: Not supported: only the row itself can be used here
 
 CREATE INDEX wrong ON people ((1 + 1));
 ----
