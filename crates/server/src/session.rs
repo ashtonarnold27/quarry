@@ -10,6 +10,7 @@ use quarry::sql::ast::{ObjectKind, Statement};
 use quarry::sql::parse;
 use quarry::{Connection, Error, ErrorKind, Field, Outcome, Prepared, Result, Row, Type, Value};
 
+use crate::copy::{self, Copy, Receiver};
 use crate::courtesy::{Courtesy, courtesy};
 use crate::types::{TEXT_FORMAT, oid, read, type_of, write};
 use crate::wire::{Fields, Out, read_message};
@@ -24,6 +25,8 @@ struct Stored {
     prepared: Option<Prepared>,
     /// What to report instead of running it.
     ignore: Option<&'static str>,
+    /// A `COPY`, which is not for the engine.
+    copy: Option<Copy>,
     /// The types that the client named, by number.
     sent: Vec<i32>,
     wanted: Vec<Option<Type>>,
@@ -44,6 +47,8 @@ pub struct Session {
     out: Out,
     statements: HashMap<String, Stored>,
     portals: HashMap<String, Portal>,
+    /// The rows of a `COPY` that is under way.
+    receiver: Option<Receiver>,
 }
 
 fn unknown(what: &str, name: &str) -> Error {
@@ -58,7 +63,13 @@ impl Session {
     pub fn new(mut connection: Connection) -> Self {
         connection.patience = PATIENCE;
         let out = Out::default();
-        Self { connection, out, statements: HashMap::new(), portals: HashMap::new() }
+        Self {
+            connection,
+            out,
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+            receiver: None,
+        }
     }
 
     pub fn serve(
@@ -91,7 +102,24 @@ impl Session {
         self.send(output)?;
         // After an error in a batch, the rest of the batch is passed over.
         let mut skip = false;
+        // Whether the COPY under way came as a simple query.
+        let mut plain = false;
         while let Some((letter, body)) = read_message(input)? {
+            if self.receiver.is_some() {
+                match self.receive(letter, &body) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(error) => {
+                        self.report(&error, "");
+                        skip = !plain;
+                    }
+                }
+                if plain {
+                    self.ready();
+                }
+                self.send(output)?;
+                continue;
+            }
             match letter {
                 b'X' => return Ok(()),
                 b'S' => {
@@ -106,10 +134,13 @@ impl Session {
                     if let Err(error) = self.simple(sql, output)? {
                         self.report(&error, sql);
                     }
-                    self.ready();
+                    plain = self.receiver.is_some();
+                    if !plain {
+                        self.ready();
+                    }
                 }
                 _ => {
-                    if let Err(error) = self.extended(letter, &body) {
+                    if let Err(error) = self.extended(letter, &body, output)? {
                         let sql = match letter {
                             b'P' => Fields(&body).text().and_then(|_| {
                                 let mut fields = Fields(&body);
@@ -121,7 +152,9 @@ impl Session {
                         self.report(&error, sql.unwrap_or_default());
                         skip = true;
                     }
-                    if self.out.0.len() < ENOUGH {
+                    if self.receiver.is_some() {
+                        plain = false;
+                    } else if self.out.0.len() < ENOUGH {
                         continue;
                     }
                 }
@@ -148,8 +181,64 @@ impl Session {
         self.out.message(b'Z', |m| m.0.push(state));
     }
 
+    /// Takes a message in the middle of a `COPY`, and says whether it was the
+    /// last one.
+    fn receive(&mut self, letter: u8, body: &[u8]) -> Result<bool> {
+        let Some(mut receiver) = self.receiver.take() else { return Ok(true) };
+        let error = match letter {
+            b'd' => match receiver.take(&mut self.connection, body) {
+                Ok(()) => {
+                    self.receiver = Some(receiver);
+                    return Ok(false);
+                }
+                Err(error) => error,
+            },
+            b'c' => {
+                let count = receiver.finish(&mut self.connection)?;
+                self.complete(&format!("COPY {count}"));
+                return Ok(true);
+            }
+            // Some clients send these too early.
+            b'H' | b'S' => {
+                self.receiver = Some(receiver);
+                return Ok(false);
+            }
+            b'f' => {
+                let reason = Fields(body).text().unwrap_or("no reason was given");
+                let message = format!("the client ended COPY: {reason}");
+                Error::new(ErrorKind::Interrupted, message)
+            }
+            _ => Error::new(ErrorKind::Unsupported, "this message does not belong in a COPY"),
+        };
+        receiver.undo(&mut self.connection);
+        Err(error)
+    }
+
+    /// Runs a `COPY`, or only begins it if the rows come from the client.
+    fn copy(&mut self, copy: &Copy, output: &mut impl Write) -> io::Result<Result<()>> {
+        if copy.incoming {
+            let receiver = copy.receive(&mut self.connection, &mut self.out);
+            return Ok(receiver
+                .map(|receiver| self.receiver = Some(receiver))
+                .map_err(Error::anywhere));
+        }
+        let sent = copy.send(&mut self.connection, &mut self.out, |out| {
+            if out.0.len() >= ENOUGH {
+                output.write_all(&out.0)?;
+                out.0.clear();
+            }
+            Ok(())
+        })?;
+        Ok(sent.map(|count| self.complete(&format!("COPY {count}"))).map_err(Error::anywhere))
+    }
+
     /// Runs a text with any number of statements.
     fn simple(&mut self, sql: &str, output: &mut impl Write) -> io::Result<Result<()>> {
+        match copy::parse(sql) {
+            Ok(Some(copy)) => return self.copy(&copy, output),
+            Ok(None) => {}
+            Err(error) => return Ok(Err(error)),
+        }
         let courtesy = courtesy(sql);
         let sql = match &courtesy {
             Some(Courtesy::Ignore(tag)) => {
@@ -235,7 +324,25 @@ impl Session {
 
     /// The steps of the extended protocol, which most drivers use: read a
     /// statement, give it values, run it.
-    fn extended(&mut self, letter: u8, body: &[u8]) -> Result<()> {
+    fn extended(
+        &mut self,
+        letter: u8,
+        body: &[u8],
+        output: &mut impl Write,
+    ) -> io::Result<Result<()>> {
+        if letter == b'E'
+            && let Ok(name) = Fields(body).text()
+            && let Some(portal) = self.portals.get(name)
+            && let Some(statement) = self.statements.get(&portal.statement)
+            && let Some(copy) = statement.copy.clone()
+        {
+            self.connection.interrupt.store(false, Ordering::Relaxed);
+            return self.copy(&copy, output);
+        }
+        Ok(self.step(letter, body))
+    }
+
+    fn step(&mut self, letter: u8, body: &[u8]) -> Result<()> {
         let mut fields = Fields(body);
         match letter {
             b'P' => self.parse(&mut fields),
@@ -273,8 +380,14 @@ impl Session {
             let message = format!("there is a statement '{name}' already");
             return Err(Error::new(ErrorKind::Name, message));
         }
-        let mut statement =
-            Stored { prepared: None, ignore: None, sent, wanted: Vec::new(), fields: None };
+        let mut statement = Stored {
+            prepared: None,
+            ignore: None,
+            copy: None,
+            sent,
+            wanted: Vec::new(),
+            fields: None,
+        };
         let courtesy = courtesy(sql);
         let sql = match &courtesy {
             Some(Courtesy::Ignore(tag)) => {
@@ -284,7 +397,8 @@ impl Session {
             Some(Courtesy::Instead(other)) => other,
             None => sql,
         };
-        if !parse(sql)?.is_empty() {
+        statement.copy = copy::parse(sql)?;
+        if statement.copy.is_none() && !parse(sql)?.is_empty() {
             let prepared = self.connection.prepare(sql)?;
             let named: Vec<_> =
                 statement.sent.iter().map(|sent| type_of(*sent)).collect::<Result<_>>()?;

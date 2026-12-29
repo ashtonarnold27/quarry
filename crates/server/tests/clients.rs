@@ -251,3 +251,83 @@ fn nonsense_ends_only_its_own_connection() {
     }
     assert_eq!(client.query_one("SELECT 5", &[]).unwrap().get::<_, i64>(0), 5);
 }
+
+#[test]
+fn many_rows_are_copied_in_and_out() {
+    let mut client = connect(serve());
+    client.batch_execute("CREATE TABLE cities (id INTEGER PRIMARY KEY, name TEXT, size REAL, twice INTEGER GENERATED ALWAYS AS (id * 2) STORED)").unwrap();
+
+    // The pieces end where they like, also in the middle of a letter.
+    let text = "1\tLisbon\t0.5\n2\tA\\tB\\\\\t\\N\n3\tZürich\t0.4\n".as_bytes();
+    let mut copy = client.copy_in("COPY cities FROM STDIN").unwrap();
+    for piece in text.chunks(5) {
+        copy.write_all(piece).unwrap();
+        copy.flush().unwrap();
+    }
+    assert_eq!(copy.finish().unwrap(), 3);
+    let mut out = Vec::new();
+    client.copy_out("COPY cities TO STDOUT").unwrap().read_to_end(&mut out).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(text));
+
+    let csv = "COPY cities (name, id) FROM STDIN WITH (FORMAT csv, HEADER match, DELIMITER ';')";
+    let mut copy = client.copy_in(csv).unwrap();
+    copy.write_all(b"name;id\r\n\"Say \"\"hi\"\";\nor not\";4\r\n;5").unwrap();
+    assert_eq!(copy.finish().unwrap(), 2);
+    let query =
+        "COPY (SELECT id, name, twice FROM cities WHERE id > 3 ORDER BY id) TO STDOUT CSV HEADER";
+    let mut out = String::new();
+    client.copy_out(query).unwrap().read_to_string(&mut out).unwrap();
+    assert_eq!(out, "id,name,twice\n4,\"Say \"\"hi\"\";\nor not\",8\n5,,10\n");
+
+    let mut binary = Vec::new();
+    client.copy_out("COPY cities TO STDOUT BINARY").unwrap().read_to_end(&mut binary).unwrap();
+    client.batch_execute("DELETE FROM cities").unwrap();
+    let mut copy = client.copy_in("COPY cities FROM STDIN (FORMAT binary)").unwrap();
+    copy.write_all(&binary).unwrap();
+    assert_eq!(copy.finish().unwrap(), 5);
+}
+
+#[test]
+fn a_copy_adds_all_rows_or_none() {
+    let mut client = connect(serve());
+    client.batch_execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)").unwrap();
+    let mut transaction = client.transaction().unwrap();
+    transaction.execute("INSERT INTO t VALUES (1, 1)", &[]).unwrap();
+    let mut refused = |data: &str, code: SqlState, message: &str| {
+        let mut inside = transaction.transaction().unwrap();
+        let mut copy = inside.copy_in("COPY t FROM STDIN CSV").unwrap();
+        copy.write_all(data.as_bytes()).unwrap();
+        let error = copy.finish().unwrap_err();
+        let error = error.as_db_error().unwrap();
+        assert_eq!((error.code(), error.message()), (&code, message));
+        inside.rollback().unwrap();
+        let count: i64 = transaction.query_one("SELECT count(*) FROM t", &[]).unwrap().get(0);
+        assert_eq!(count, 1);
+    };
+    let wrong = SqlState::DATATYPE_MISMATCH;
+    refused("2,2\n3,x\n", wrong.clone(), "line 2: n: 'x' is not of type INTEGER");
+    refused("2,2\n3\n", wrong.clone(), "line 2: 2 values are needed, and 1 came");
+    refused("2,2\n3,\"3\n", wrong, "line 2: a quotation mark is missing");
+    let twice = "line 2: t.id must be unique, and 1 exists";
+    refused("2,2\n1,3\n", SqlState::UNIQUE_VIOLATION, twice);
+    // One that the client gives up.
+    let mut inside = transaction.transaction().unwrap();
+    let mut copy = inside.copy_in("COPY t FROM STDIN CSV").unwrap();
+    copy.write_all(b"2,2\n").unwrap();
+    drop(copy);
+    inside.rollback().unwrap();
+    transaction.commit().unwrap();
+    let count: i64 = client.query_one("SELECT count(*) FROM t", &[]).unwrap().get(0);
+    assert_eq!(count, 1);
+
+    for (sql, message) in [
+        ("COPY nothing FROM STDIN", "there is no table nothing"),
+        ("COPY t FROM '/etc/passwd'", "COPY works only with STDIN"),
+        ("COPY t (n, m) FROM STDIN", "table t has no column m"),
+        ("COPY (SELECT 1) FROM STDIN", "COPY can only fill a table"),
+        ("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE *)", "COPY has no option 'force_quote' here"),
+    ] {
+        let error = client.batch_execute(sql).unwrap_err();
+        assert_eq!(error.as_db_error().unwrap().message(), message, "{sql}");
+    }
+}

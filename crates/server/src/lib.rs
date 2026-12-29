@@ -5,6 +5,7 @@
 //! There are no passwords and there is no encryption, so this is for programs
 //! on the same machine.
 
+mod copy;
 mod courtesy;
 mod session;
 mod types;

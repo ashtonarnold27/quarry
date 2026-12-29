@@ -13,6 +13,7 @@ const EPOCH: i32 = 10_957;
 const MINUS: i16 = 0x4000;
 
 pub const TEXT_FORMAT: i16 = 0;
+pub const BINARY_FORMAT: i16 = 1;
 
 /// The number of a type, and how many bytes a value takes.
 pub fn oid(ty: Option<Type>) -> (i32, i16) {

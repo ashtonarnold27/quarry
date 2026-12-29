@@ -65,7 +65,7 @@ The tables `quarry_tables`, `quarry_columns`, `quarry_indexes` and `quarry_trigg
 
 ## Through the PostgreSQL protocol
 
-`quarry serve FILE` lets PostgreSQL clients use a database. `BEGIN` and `START TRANSACTION` accept isolation levels and `READ ONLY`, which change nothing: every transaction is serializable. `SET` is accepted and ignored. `\d` in `psql` lists and describes tables, views and indexes, and SQLAlchemy and pandas can create tables, fill them and read them. `COPY`, arrays and cursors made with `DECLARE` are not there.
+`quarry serve FILE` lets PostgreSQL clients use a database. `BEGIN` and `START TRANSACTION` accept isolation levels and `READ ONLY`, which change nothing: every transaction is serializable. `SET` is accepted and ignored. `\d` in `psql` lists and describes tables, views and indexes, and SQLAlchemy and pandas can create tables, fill them and read them. `COPY` fills a table or saves a query, in the formats `text`, `csv` and `binary`, so `\copy` in `psql` and the bulk loaders of drivers work. It adds all rows or none, and an error names the line and the column. Arrays and cursors made with `DECLARE` are not there.
 
 ## Not there
 

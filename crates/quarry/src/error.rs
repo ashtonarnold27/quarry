@@ -103,6 +103,13 @@ impl Error {
         self
     }
 
+    /// Forgets the place, for a text that the user did not write.
+    #[must_use]
+    pub fn anywhere(mut self) -> Self {
+        self.0.span = None;
+        self
+    }
+
     #[must_use]
     pub fn hint(mut self, hint: impl Into<String>) -> Self {
         self.0.hint = Some(hint.into());
