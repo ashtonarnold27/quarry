@@ -65,6 +65,18 @@ pub struct KeyRange {
     pub high: Option<(Scalar, bool)>,
 }
 
+/// Looks the keys of a join up instead of reading a whole table. Nobody can
+/// tell beforehand how many keys there will be, so this is decided while the
+/// query runs.
+#[derive(Clone, Debug)]
+pub struct Jump {
+    pub column: ColId,
+    /// Without an index the column is the key of the table itself.
+    pub index: Option<Arc<Index>>,
+    /// With more keys than this, reading everything is thought to be cheaper.
+    pub most: usize,
+}
+
 /// Reads a table, by itself or through an index.
 #[derive(Clone, Debug)]
 pub struct Access {
@@ -82,6 +94,8 @@ pub struct Access {
     /// A hash join above has listed its keys by the time this is read. Rows
     /// whose value in one of these columns is not among them can be dropped.
     pub sieves: Vec<ColId>,
+    /// Better ways to read it, if that list turns out to be short.
+    pub jumps: Vec<Jump>,
     pub columns: Vec<(usize, ColId)>,
     pub rowid: Option<ColId>,
     pub filter: Vec<Scalar>,
@@ -231,6 +245,8 @@ pub struct PlannerOptions {
     pub index_joins: bool,
     /// Hash joins tell the scans below which keys can match.
     pub sieves: bool,
+    /// Such a scan looks the keys up, no matter if that seems cheaper.
+    pub always_jump: bool,
     /// Without it tables are joined in the order they are written.
     pub reorder_joins: bool,
     /// Keep notes about how the plan came about, to be shown.
@@ -246,6 +262,7 @@ impl Default for PlannerOptions {
             merge_joins: true,
             index_joins: true,
             sieves: true,
+            always_jump: false,
             reorder_joins: true,
             record: false,
         }
@@ -908,6 +925,7 @@ impl<'a> Planner<'a> {
                 reverse,
                 once: false,
                 sieves: Vec::new(),
+                jumps: Vec::new(),
                 columns: relation.columns.to_vec(),
                 rowid: relation.rowid,
                 filter: cheap_first(left),
@@ -1009,8 +1027,19 @@ impl<'a> Planner<'a> {
             cost += leaves * SEQ_PAGE;
         }
         if access.index.is_some() && !access.covering {
-            cost += rows * descend(table.height);
-            cost += touched(table.leaves, rows * times) * RANDOM_PAGE / times;
+            // Rows that lie next to each other are found without going down the
+            // tree each time.
+            let close = access.index.as_ref().map_or(0.0, |i| closeness(&access.table, i, table));
+            let blocks = 1.0 + rows * table.leaves / table.entries.max(1.0);
+            let near = if times > 1.0 {
+                touched(table.leaves, blocks * times) * RANDOM_PAGE / times
+            } else {
+                RANDOM_PAGE + blocks * SEQ_PAGE
+            };
+            let far = touched(table.leaves, rows * times) * RANDOM_PAGE / times;
+            let descents = close * blocks.min(rows) + (1.0 - close) * rows;
+            cost += descents * descend(table.height);
+            cost += close * near.min(far) + (1.0 - close) * far;
         }
         let (each, once) = self.expr_cost(&access.filter);
         cost + rows * (ROW + each) + once / times
@@ -1506,13 +1535,52 @@ impl<'a> Planner<'a> {
                 let Scalar::Column(id) = *key else { continue };
                 let whole = matches!(self.columns.get(id).ty, Some(Type::Integer | Type::Date));
                 let share = right.rows / self.estimate(|e| e.distinct(id));
-                if whole && share < 0.7 && left.can_sieve(id) {
-                    *left = left.sieved(id, share);
+                if whole && (share < 0.7 || self.options.always_jump) && left.can_sieve(id) {
+                    *left = left.sieved(id, share, &|access| self.jump(access, id));
                 }
             }
         }
         plan.inputs_mut().into_iter().for_each(|input| *input = self.add_sieves(input));
         Arc::new(plan)
+    }
+
+    /// The best way to look up single values of a column, if there is one.
+    fn jump(&self, access: &Access, column: ColId) -> Option<Jump> {
+        const MOST: usize = 1 << 17;
+        let whole = access.index.is_none() && access.ranges.is_none();
+        let ordinal = access.columns.iter().find(|(_, id)| *id == column)?.0;
+        if !whole || !self.options.index_scans {
+            return None;
+        }
+        let path = |index: Option<&Arc<Index>>, ranges| Path {
+            access: Access { index: index.cloned(), ranges, filter: Vec::new(), ..access.clone() },
+            covered: 1.0,
+            passed: 1.0,
+            single: false,
+            order: Order::default(),
+        };
+        let all = self.path_cost(&path(None, None), 1.0);
+        let share = 1.0 / self.estimate(|e| e.distinct(column));
+        let lookup =
+            |index| Path { covered: share, ..path(index, Some(vec![KeyRange::default()])) };
+        let indexes = access.table.indexes.iter();
+        let mut ways: Vec<_> = indexes
+            .filter(|i| i.columns[0] == ordinal && i.filter.is_none())
+            .map(|index| (Some(index), lookup(Some(index))))
+            .collect();
+        if access.table.rowid_column == Some(ordinal) {
+            ways.push((None, lookup(None)));
+        }
+        let ways = ways.into_iter().map(|(index, path)| {
+            // The cost grows with the number of keys.
+            let pays = |keys: usize| {
+                let cost = self.path_cost(&path, keys as f64) * keys as f64;
+                cost < all * 0.7 || self.options.always_jump
+            };
+            let most = (0..).map(|n| 1 << n).take_while(|n| *n <= MOST && pays(*n)).last();
+            Jump { column, index: index.cloned(), most: most.unwrap_or(0) }
+        });
+        ways.max_by_key(|jump| jump.most).filter(|jump| jump.most > 0)
     }
 
     // Groups.
@@ -1856,6 +1924,19 @@ fn sorted(input: &Plan, keys: &[SortKey], limit: Option<u64>) -> Plan {
     make(op, input.columns.clone(), kept, startup, startup + kept * ROW, order)
 }
 
+/// How well the rows of a table follow the order of an index, from 0 to 1.
+fn closeness(table: &Table, index: &Index, shape: Shape) -> f64 {
+    let Some(stats) = &table.stats else { return 0.0 };
+    let Some(first) = stats.columns.get(index.columns[0]) else { return 0.0 };
+    // Within a value of the first column the second one gives the order, and
+    // nobody knows how that fits. It does not matter if they share a page.
+    let alike = shape.entries / first.distinct.max(1.0);
+    if index.columns.len() > 1 && alike > shape.entries / shape.leaves.max(1.0) {
+        return 0.0;
+    }
+    first.correlation * first.correlation
+}
+
 /// How many different pages are read when `count` rows are fetched from
 /// anywhere in `pages` pages.
 fn touched(pages: f64, count: f64) -> f64 {
@@ -1963,17 +2044,20 @@ impl Physical {
         }
     }
 
-    fn sieved(&self, id: ColId, share: f64) -> Plan {
+    fn sieved(&self, id: ColId, share: f64, jump: &dyn Fn(&Access) -> Option<Jump>) -> Plan {
+        // Rows that are looked up come in another order.
+        let free = self.order.keys.is_empty();
         let mut plan = self.clone();
         plan.rows = (plan.rows * share).max(plan.rows.min(1.0));
         let source = self.source(id);
         if let Op::Scan(access) = &mut plan.op {
             if !access.sieves.contains(&id) {
                 access.sieves.push(id);
+                access.jumps.extend(jump(access).filter(|_| free));
             }
         } else if let Some(i) = source {
             let input = plan.inputs_mut().swap_remove(i);
-            *input = input.sieved(id, share);
+            *input = input.sieved(id, share, jump);
         }
         Arc::new(plan)
     }

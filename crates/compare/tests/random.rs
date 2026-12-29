@@ -73,6 +73,11 @@ fn planners() -> Vec<(&'static str, PlannerOptions)> {
         with("no merge joins", |o| o.merge_joins = false),
         with("no index joins", |o| o.index_joins = false),
         with("no sieves", |o| o.sieves = false),
+        with("always jump", |o| {
+            o.always_jump = true;
+            o.merge_joins = false;
+            o.index_joins = false;
+        }),
         with("no reordering", |o| o.reorder_joins = false),
         with("only merge joins", |o| (o.hash_joins, o.index_joins) = (false, false)),
         with("nothing", |o| {

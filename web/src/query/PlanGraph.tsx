@@ -352,6 +352,12 @@ function Details({ node, onClose }: { node: PlanNode; onClose(): void }) {
               {stats.loops > 1 && ` in ${plural(stats.loops, 'run')}`}
               {stats.cut > 0 && stats.cut === stats.loops && ', then nobody wanted more'}
             </dd>
+            {stats.jumped > 0 && (
+              <>
+                <dt>Change of plan</dt>
+                <dd>looked up {plural(stats.jumped, 'key')} instead of reading everything</dd>
+              </>
+            )}
             <dt>Time, with inputs</dt>
             <dd>{time(stats.time)}</dd>
             <dt>Pages read</dt>

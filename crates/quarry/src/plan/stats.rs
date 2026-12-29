@@ -6,6 +6,8 @@
 
 use std::hash::{Hash, Hasher};
 
+use std::mem::take;
+
 use crate::catalog::Table;
 use crate::codec::key_rowid;
 use crate::error::{Result, err};
@@ -30,6 +32,10 @@ pub struct ColumnStats {
     /// The share of rows without a value.
     pub nulls: f64,
     pub distinct: f64,
+    /// How well the order of the values follows that of the rows: 1 if they
+    /// rise from the first row to the last, 0 if there is no connection, and -1
+    /// if they fall.
+    pub correlation: f64,
     /// The most common values, each with its share of the rows.
     pub common: Vec<(Value, f64)>,
     /// The other values cut into parts of equal size: the limits of each part.
@@ -82,7 +88,7 @@ impl TableStats {
         let width = table.columns.len();
         let mut sketches = vec![HyperLogLog::default(); width];
         let mut nulls = vec![0u64; width];
-        let mut sample: Vec<Row> = Vec::new();
+        let mut sample: Vec<(u64, Row)> = Vec::new();
         let mut rng = Rng::new(0x5EED);
         let mut rows = 0u64;
         let mut cursor = table.tree().cursor();
@@ -94,11 +100,11 @@ impl TableStats {
             }
             // Reservoir sampling: every row has the same chance to stay.
             if sample.len() < SAMPLE {
-                sample.push(row);
+                sample.push((rows, row));
             } else {
                 let at = rng.below(rows + 1) as usize;
                 if at < SAMPLE {
-                    sample[at] = row;
+                    sample[at] = (rows, row);
                 }
             }
             rows += 1;
@@ -107,11 +113,13 @@ impl TableStats {
         let whole = rows as usize == sample.len();
         let columns = (0..width).map(|i| {
             let nulls = nulls[i] as f64 / (rows as f64).max(1.0);
-            let mut values: Vec<_> =
-                sample.iter_mut().map(|r| shorten(std::mem::take(&mut r[i]))).collect();
-            values.retain(|v| !v.is_null());
+            let values = sample.iter_mut().map(|(at, row)| (shorten(take(&mut row[i])), *at));
+            let mut values: Vec<_> = values.filter(|(value, _)| !value.is_null()).collect();
             values.sort_unstable();
-            summarise(&values, sketches[i].count(), nulls, whole)
+            let (values, places): (Vec<_>, Vec<_>) = values.into_iter().unzip();
+            let correlation = correlation(&places);
+            let summary = summarise(&values, sketches[i].count(), nulls, whole);
+            ColumnStats { correlation, ..summary }
         });
         Ok(Self { rows: rows as f64, columns: columns.collect() })
     }
@@ -121,6 +129,7 @@ impl TableStats {
         for column in &self.columns {
             row.push(Value::Real(column.nulls));
             row.push(Value::Real(column.distinct));
+            row.push(Value::Real(column.correlation));
             row.push(Value::Integer(column.common.len() as i64));
             for (value, share) in &column.common {
                 row.extend([value.clone(), Value::Real(*share)]);
@@ -144,6 +153,7 @@ impl TableStats {
         while let Ok(first) = next() {
             let mut column = ColumnStats { nulls: real(first)?, ..ColumnStats::default() };
             column.distinct = real(next()?)?;
+            column.correlation = real(next()?)?;
             for _ in 0..count(next()?)? {
                 let value = next()?.clone();
                 column.common.push((value, real(next()?)?));
@@ -155,6 +165,21 @@ impl TableStats {
         }
         Ok(stats)
     }
+}
+
+/// How close to a straight line the numbers are, as Pearson defines it.
+fn correlation(numbers: &[u64]) -> f64 {
+    let count = numbers.len() as f64;
+    let middle = (count - 1.0) / 2.0;
+    let average = numbers.iter().map(|n| *n as f64).sum::<f64>() / count.max(1.0);
+    let (mut both, mut place, mut number) = (0.0, 0.0, 0.0);
+    for (i, n) in numbers.iter().enumerate() {
+        let (x, y) = (i as f64 - middle, *n as f64 - average);
+        both += x * y;
+        place += x * x;
+        number += y * y;
+    }
+    if both == 0.0 { 0.0 } else { both / (place * number).sqrt() }
 }
 
 fn shorten(value: Value) -> Value {
@@ -195,7 +220,7 @@ fn summarise(values: &[Value], distinct: f64, nulls: f64, whole: bool) -> Column
         (0..=buckets).map(|b| rest[b * (rest.len() - 1) / buckets].clone()).collect()
     };
     let common = common.into_iter().map(|i| (runs[i][0].clone(), share(runs[i]))).collect();
-    ColumnStats { nulls, distinct, common, bounds }
+    ColumnStats { nulls, distinct, common, bounds, ..ColumnStats::default() }
 }
 
 /// Estimates how many different values it has seen, in 4 KB.
@@ -249,6 +274,19 @@ mod tests {
             let error = sketch.count() / size as f64 - 1.0;
             assert!(error.abs() < 0.05, "{size}: {error}");
         }
+    }
+
+    #[test]
+    fn correlation_tells_order_from_chaos() {
+        let rising: Vec<u64> = (0..1000).collect();
+        assert!((correlation(&rising) - 1.0).abs() < 1e-9);
+        let falling: Vec<u64> = rising.iter().rev().copied().collect();
+        assert!((correlation(&falling) + 1.0).abs() < 1e-9);
+        let mut rng = Rng::new(1);
+        let chaos: Vec<u64> = rising.iter().map(|_| rng.below(1000)).collect();
+        assert!(correlation(&chaos).abs() < 0.1);
+        assert_eq!(correlation(&[5, 5, 5]), 0.0);
+        assert_eq!(correlation(&[]), 0.0);
     }
 
     #[test]

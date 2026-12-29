@@ -13,7 +13,7 @@ function node(id: number, children: PlanNode[] = [], stats: Partial<Stats> = {})
     rows: 10,
     cost: 1,
     columns: [],
-    stats: { rows: 10, loops: 1, cut: 0, time: 0, hits: 0, misses: 0, ...stats },
+    stats: { rows: 10, loops: 1, cut: 0, time: 0, hits: 0, misses: 0, jumped: 0, ...stats },
     children,
   };
 }

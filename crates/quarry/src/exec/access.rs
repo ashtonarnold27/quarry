@@ -13,8 +13,8 @@ use crate::error::{Result, err};
 use crate::plan::Scalar;
 use crate::plan::physical::{Access, KeyRange};
 use crate::sql::ast::BinaryOp;
-use crate::storage::btree::{BTree, Cursor};
-use crate::value::{Row, Value};
+use crate::storage::btree::Cursor;
+use crate::value::{Row, Type, Value};
 
 /// From a key up to but not including another, or to the end.
 type Bounds = (Vec<u8>, Option<Vec<u8>>);
@@ -97,6 +97,13 @@ impl Repeats {
     }
 }
 
+/// Another way to read a table, for when a join turns out to want few keys.
+pub struct Jumper {
+    pub index: Option<Arc<Index>>,
+    pub most: usize,
+    pub sieve: Rc<Sieve>,
+}
+
 /// Reads the rows of a table that lie in some ranges of a tree.
 pub struct Reader {
     pub table: Arc<Table>,
@@ -110,10 +117,15 @@ pub struct Reader {
     /// Conditions on columns that are looked at before the row is made, in the
     /// order of the table.
     pub tests: Vec<(usize, Test)>,
+    pub jumpers: Vec<Jumper>,
     repeats: Option<Repeats>,
     /// Bounds that are still to be read, the next one last.
     open: Vec<Bounds>,
-    current: Option<(Cursor, Bounds)>,
+    current: Option<Bounds>,
+    /// Stays where it was from one range to the next.
+    cursor: Cursor,
+    /// Where the last row was that an index pointed at.
+    rows: Cursor,
 }
 
 impl Reader {
@@ -127,14 +139,13 @@ impl Reader {
             wanted: access.columns.iter().map(|(ordinal, _)| *ordinal).collect(),
             with_rowid: access.rowid.is_some(),
             tests: Vec::new(),
+            jumpers: Vec::new(),
             repeats: Repeats::of(access),
             open: Vec::new(),
             current: None,
+            cursor: access.index.as_ref().map_or(access.table.tree(), |i| i.tree()).cursor(),
+            rows: access.table.tree().cursor(),
         }
-    }
-
-    fn tree(&self) -> BTree {
-        self.index.as_ref().map_or_else(|| self.table.tree(), |index| index.tree())
     }
 
     /// Works out what to read. `row` supplies values for the limits.
@@ -143,6 +154,9 @@ impl Reader {
         self.open.clear();
         if let Some(repeats) = &mut self.repeats {
             repeats.last = None;
+        }
+        if !self.jumpers.is_empty() && self.jump(ctx) {
+            return Ok(());
         }
         match &self.ranges {
             None => self.open.push((Vec::new(), None)),
@@ -165,18 +179,49 @@ impl Reader {
         Ok(())
     }
 
+    /// Reads only the keys that a join listed, if they are few.
+    fn jump(&mut self, ctx: &Ctx) -> bool {
+        // Whatever way the last run took, a scan of everything is the default.
+        self.index = None;
+        self.cursor = self.table.tree().cursor();
+        let lists = self.jumpers.iter().map(|j| (j, j.sieve.keys(j.most)));
+        let Some((jumper, keys)) =
+            lists.filter_map(|(j, keys)| Some((j, keys?))).min_by_key(|(_, keys)| keys.len())
+        else {
+            return false;
+        };
+        ctx.jumped(keys.len());
+        if let Some(index) = &jumper.index {
+            let is_date = self.table.columns[index.columns[0]].ty == Type::Date;
+            self.open.extend(keys.into_iter().map(|key| {
+                let value = if is_date { Value::Date(key as i32) } else { Value::Integer(key) };
+                let mut start = Vec::new();
+                encode_key(&mut start, &value);
+                let end = prefix_end(&start);
+                (start, end)
+            }));
+            self.cursor = index.tree().cursor();
+            self.index = Some(index.clone());
+        } else {
+            let end = |key: i64| key.checked_add(1).map(|end| rowid_key(end).to_vec());
+            self.open.extend(keys.into_iter().map(|key| (rowid_key(key).to_vec(), end(key))));
+        }
+        self.open.sort_unstable_by(|a, b| b.cmp(a));
+        true
+    }
+
     /// Appends the columns of the next row to `out`.
     pub fn read(&mut self, ctx: &Ctx, out: &mut Row) -> Result<bool> {
         loop {
-            let Some((cursor, (start, end))) = &mut self.current else {
+            let cursor = &mut self.cursor;
+            let Some((start, end)) = &self.current else {
                 let Some(bounds) = self.open.pop() else { return Ok(false) };
-                let mut cursor = self.tree().cursor();
                 match (&bounds, self.reverse) {
-                    ((start, _), false) => cursor.seek(ctx.txn, start)?,
+                    ((start, _), false) => cursor.seek_near(ctx.txn, start)?,
                     ((_, Some(end)), true) => cursor.seek_before(ctx.txn, end)?,
                     ((_, None), true) => cursor.last(ctx.txn)?,
                 }
-                self.current = Some((cursor, bounds));
+                self.current = Some(bounds);
                 continue;
             };
             let entry = cursor.entry().filter(|entry| {
@@ -236,10 +281,12 @@ impl Reader {
                             out.truncate(base);
                         }
                     } else {
-                        let record = self.table.tree().get(ctx.txn, &key[split..])?;
-                        let record = record.ok_or_else(|| {
+                        self.rows.seek_near(ctx.txn, &key[split..])?;
+                        let row = self.rows.entry().filter(|row| row.key == &key[split..]);
+                        let record = row.ok_or_else(|| {
                             err!(Corrupt, "index {} points at a missing row", index.name)
                         })?;
+                        let record = record.value(ctx.txn)?;
                         found = passes_tests(&self.table, &self.tests, rowid, &record)?;
                         if found {
                             self.table.decode_some(rowid, &record, &self.wanted, out)?;

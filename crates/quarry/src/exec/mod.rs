@@ -56,6 +56,8 @@ pub struct OpStats {
     pub time: f64,
     pub page_hits: u64,
     pub page_misses: u64,
+    /// Keys of a join that a scan looked up instead of reading everything.
+    pub jumped: u64,
 }
 
 /// One moment of a query, for the replay.
@@ -184,6 +186,12 @@ impl<'a> Ctx<'a> {
             for (page, hit) in self.txn.take_trail() {
                 self.record(Event::Page { op, page, hit });
             }
+        }
+    }
+
+    fn jumped(&self, keys: usize) {
+        if let Some(op) = self.current.get() {
+            self.stats.borrow_mut()[op].jumped += keys as u64;
         }
     }
 

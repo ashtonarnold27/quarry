@@ -65,6 +65,25 @@ impl Sieve {
         bytes
     }
 
+    /// The keys, unless there are more than `most`.
+    pub fn keys(&self, most: usize) -> Option<Vec<i64>> {
+        match &*self.keys.borrow() {
+            Keys::Any => None,
+            Keys::Bits(low, words) => {
+                let count: usize = words.iter().map(|w| w.count_ones() as usize).sum();
+                (count <= most).then(|| {
+                    let bits = |(n, word): (usize, &u64)| {
+                        let (word, first) = (*word, low.wrapping_add(64 * n as i64));
+                        let set = (0..64).filter(move |bit| word >> bit & 1 == 1);
+                        set.map(move |bit| first.wrapping_add(bit))
+                    };
+                    words.iter().enumerate().flat_map(bits).collect()
+                })
+            }
+            Keys::Set(set) => (set.len() <= most).then(|| set.iter().copied().collect()),
+        }
+    }
+
     pub fn passes(&self, raw: Raw) -> bool {
         let key = match raw {
             Raw::Integer(i) => i,
@@ -110,6 +129,9 @@ mod tests {
                 assert_eq!(sieve.passes(Raw::Integer(key)), list.contains(&key), "{key} {list:?}");
             }
             assert!(!sieve.passes(Raw::Null));
+            assert_eq!(sieve.keys(list.len()).map(|k| k.len()), Some(list.len()));
+            assert!(sieve.keys(4).unwrap().iter().all(|key| list.contains(key)));
+            assert!(list.is_empty() || sieve.keys(list.len() - 1).is_none());
         }
     }
 

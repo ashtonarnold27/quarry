@@ -47,6 +47,7 @@ fn node(plan: &PlanNode) -> Json {
             time: s.time,
             hits: s.page_hits,
             misses: s.page_misses,
+            jumped: s.jumped,
         }
     });
     object! {

@@ -389,7 +389,7 @@ Project sales.region, coalesce(t.sold, 0) AS t.sold  (cost 2.8, about 5 rows)
 EXPLAIN SELECT c.owner, t.due FROM (SELECT DISTINCT owner FROM chores) AS c JOIN LATERAL (SELECT due FROM chores WHERE owner = c.owner AND NOT done ORDER BY due LIMIT 2) AS t ON t.due > '2024-02-01';
 ----
 plan
-Lateral Join  (cost 1523.9, about 89 rows)
+Lateral Join  (cost 1523.3, about 89 rows)
   -> Hash Distinct by chores.owner  (cost 145.2, about 50 rows)
     -> Table Scan chores  (cost 81.1, about 5006 rows)
   for each chores.owner:

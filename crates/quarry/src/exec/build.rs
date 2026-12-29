@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::access::{Reader, Scan, Test};
+use super::access::{Jumper, Reader, Scan, Test};
 use super::aggregate::{HashAggregate, SortedAggregate};
 use super::join::{HashJoin, IndexJoin, Lateral, MergeJoin, NestedLoop};
 use super::keys::SortBy;
@@ -121,6 +121,14 @@ impl Builder<'_> {
                 for (ordinal, id) in &access.columns {
                     let own = self.sieves.iter().filter(|(other, _)| other == id);
                     reader.tests.extend(own.map(|(_, s)| (*ordinal, Test::Listed(s.clone()))));
+                }
+                for jump in &access.jumps {
+                    let own = self.sieves.iter().filter(|(id, _)| *id == jump.column);
+                    reader.jumpers.extend(own.map(|(_, sieve)| Jumper {
+                        index: jump.index.clone(),
+                        most: jump.most,
+                        sieve: sieve.clone(),
+                    }));
                 }
                 reader.tests.sort_by_key(|(ordinal, _)| *ordinal);
                 Box::new(Scan { reader, filter, started: false, width: 0 })

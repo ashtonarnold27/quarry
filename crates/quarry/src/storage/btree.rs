@@ -705,6 +705,26 @@ impl Cursor {
         self.settle_forward(txn)
     }
 
+    /// Like `seek`, but looks around first. Someone who asks for many keys often
+    /// asks for neighbours.
+    pub fn seek_near(&mut self, txn: &Txn, key: &[u8]) -> Result<()> {
+        if let Some((page, index)) = self.path.last_mut()
+            && let count = page.cell_count()
+            && count > 0
+        {
+            let next = (*index + 1).min(count - 1);
+            if leaf_cell(page, next).key == key {
+                *index = next;
+                return Ok(());
+            }
+            if leaf_cell(page, 0).key <= key && key <= leaf_cell(page, count - 1).key {
+                *index = search_leaf(page, key).0;
+                return Ok(());
+            }
+        }
+        self.seek(txn, key)
+    }
+
     pub fn first(&mut self, txn: &Txn) -> Result<()> {
         self.path.clear();
         self.descend(txn, self.root, false)?;

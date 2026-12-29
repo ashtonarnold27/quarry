@@ -150,6 +150,9 @@ fn show(node: &PlanNode, depth: usize, lines: &mut Vec<String>) {
             if stats.page_hits + stats.page_misses > 0 {
                 let _ = write!(line, ", pages {}", stats.page_hits + stats.page_misses);
             }
+            if stats.jumped > 0 {
+                let _ = write!(line, ", looked up {} keys instead", stats.jumped);
+            }
             line.push(')');
         }
     }

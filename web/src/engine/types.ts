@@ -18,6 +18,8 @@ export interface Stats {
   time: number;
   hits: number;
   misses: number;
+  /** Keys of a join that a scan looked up instead of reading everything. */
+  jumped: number;
 }
 
 export interface PlanNode {
