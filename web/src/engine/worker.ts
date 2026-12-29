@@ -1,0 +1,80 @@
+// The database runs in a worker, so that a long query never freezes the page.
+
+import init, { CrashLab, Engine } from './pkg/quarry_wasm.js';
+import wasmUrl from './pkg/quarry_wasm_bg.wasm?url';
+import type { Calls } from './types';
+
+let engine: Engine | undefined;
+let bank: Engine | undefined;
+let lab: CrashLab | undefined;
+let ready: Promise<unknown> | undefined;
+
+const BANK = `
+  CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY, owner TEXT, balance INTEGER CHECK (balance >= 0)
+  );
+  INSERT INTO accounts VALUES (1, 'Ada', 100), (2, 'Grace', 100), (3, 'Edsger', 100)`;
+
+function database(): Engine {
+  if (!engine) throw new Error('There is no database yet.');
+  return engine;
+}
+
+function crashLab(): CrashLab {
+  if (!lab) throw new Error('The lab is not set up yet.');
+  return lab;
+}
+
+function replace(next: Engine): null {
+  engine?.free();
+  engine = next;
+  return null;
+}
+
+const calls: Calls = {
+  sample: (name) => replace(new Engine(name)),
+  open: (bytes) => replace(Engine.open(bytes)),
+  export: () => database().export(),
+  run: (session, sql, trace, off) => JSON.parse(database().run(session, sql, trace, off)),
+  schema: () => JSON.parse(database().schema()),
+  tree: (root) => JSON.parse(database().tree(root)),
+  page: (root, id) => JSON.parse(database().page(root, id)),
+  storage: () => JSON.parse(database().storage()),
+  check: () => database().check(),
+  bank: () => {
+    bank?.free();
+    bank = new Engine('empty');
+    bank.run(0, BANK, 0, 0);
+    return null;
+  },
+  say: (session, sql) => {
+    if (!bank) throw new Error('The bank is not open yet.');
+    return {
+      run: JSON.parse(bank.run(session, sql, 0, 0)),
+      sessions: JSON.parse(bank.transactions()),
+    };
+  },
+  lab: (sync, seed) => {
+    lab?.free();
+    lab = new CrashLab(sync, seed);
+    return null;
+  },
+  transfer: () => JSON.parse(crashLab().transfer()),
+  look: () => JSON.parse(crashLab().look()),
+  crash: (after) => JSON.parse(crashLab().crash(after)),
+  restart: () => JSON.parse(crashLab().restart()),
+};
+
+self.onmessage = async (
+  message: MessageEvent<{ id: number; name: keyof Calls; args: never[] }>,
+) => {
+  const { id, name, args } = message.data;
+  try {
+    ready ??= init({ module_or_path: wasmUrl });
+    await ready;
+    const call = calls[name] as (...args: never[]) => unknown;
+    self.postMessage({ id, value: call(...args) });
+  } catch (error) {
+    self.postMessage({ id, error: error instanceof Error ? error.message : String(error) });
+  }
+};

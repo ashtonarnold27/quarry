@@ -1,0 +1,115 @@
+export interface Example {
+  title: string;
+  /** What there is to see. */
+  about: string;
+  sql: string;
+}
+
+export const EXAMPLES: Example[] = [
+  {
+    title: 'The busiest stations',
+    about: 'Three joins. The planner picks their order, whatever order you write.',
+    sql: `SELECT s.city, count(*) AS tickets, round(sum(t.price)) AS revenue
+FROM tickets t
+JOIN trips tr ON tr.id = t.trip
+JOIN legs l ON l.id = tr.leg
+JOIN stations s ON s.id = l.origin
+WHERE t.class = 'suite'
+GROUP BY s.city
+ORDER BY revenue DESC
+LIMIT 8;`,
+  },
+  {
+    title: 'One passenger’s journeys',
+    about: 'Indexes find a few rows among 40,000 and read only a handful of pages.',
+    sql: `SELECT tr.day, o.city AS origin, d.city AS destination, t.class, t.price
+FROM tickets t
+JOIN trips tr ON tr.id = t.trip
+JOIN legs l ON l.id = tr.leg
+JOIN stations o ON o.id = l.origin
+JOIN stations d ON d.id = l.destination
+WHERE t.passenger = 1234
+ORDER BY tr.day;`,
+  },
+  {
+    title: 'Later than usual',
+    about: 'The subquery would run once per trip. Quarry turns it into one join.',
+    sql: `SELECT n.name, count(*) AS very_late
+FROM trips t
+JOIN trains n ON n.id = t.train
+WHERE t.delay > (
+  SELECT 4 * avg(u.delay) FROM trips u WHERE u.train = t.train
+)
+GROUP BY n.name
+ORDER BY very_late DESC;`,
+  },
+  {
+    title: 'Lisbon to Stockholm',
+    about: 'A recursive query walks the network and keeps the fastest routes.',
+    sql: `WITH RECURSIVE route(at, path, minutes, rides) AS (
+  SELECT id, city, 0, 0 FROM stations WHERE city = 'Lisbon'
+  UNION ALL
+  SELECT s.id, r.path || ' – ' || s.city, r.minutes + l.minutes, r.rides + 1
+  FROM route r
+  JOIN legs l ON l.origin = r.at
+  JOIN stations s ON s.id = l.destination
+  WHERE r.rides < 10 AND r.path NOT LIKE '%' || s.city || '%'
+)
+SELECT r.minutes / 60 AS hours, r.rides, r.path
+FROM route r
+JOIN stations s ON s.id = r.at
+WHERE s.city = 'Stockholm'
+ORDER BY r.minutes
+LIMIT 5;`,
+  },
+  {
+    title: 'Best month of each operator',
+    about: 'Window functions rank rows inside each group.',
+    sql: `WITH monthly AS (
+  SELECT n.operator, extract(month FROM tr.day) AS month, sum(t.price) AS revenue
+  FROM tickets t
+  JOIN trips tr ON tr.id = t.trip
+  JOIN trains n ON n.id = tr.train
+  GROUP BY n.operator, extract(month FROM tr.day)
+)
+SELECT operator, month, revenue
+FROM (
+  SELECT operator, month, revenue,
+         rank() OVER (PARTITION BY operator ORDER BY revenue DESC) AS place
+  FROM monthly
+) AS ranked
+WHERE place = 1
+ORDER BY revenue DESC;`,
+  },
+  {
+    title: 'An outer join that is not',
+    about: 'The filter drops unmatched rows anyway, so an inner join will do.',
+    sql: `SELECT p.name, t.price
+FROM passengers p
+LEFT JOIN tickets t ON t.passenger = p.id
+WHERE t.class = 'suite' AND p.country = 'Norway'
+ORDER BY t.price DESC
+LIMIT 10;`,
+  },
+  {
+    title: 'Never slept in a suite',
+    about: 'NOT EXISTS becomes an anti join.',
+    sql: `SELECT p.country, count(*) AS passengers
+FROM passengers p
+WHERE NOT EXISTS (
+  SELECT 1 FROM tickets t
+  WHERE t.passenger = p.id AND t.class = 'suite'
+)
+GROUP BY p.country
+ORDER BY passengers DESC;`,
+  },
+  {
+    title: 'Break a rule',
+    about: 'The second change breaks a foreign key, so the whole statement is undone.',
+    sql: `UPDATE trips SET delay = 0
+WHERE day = '2025-06-01' AND delay > 0
+RETURNING id, train, day;
+
+DELETE FROM stations WHERE city = 'Vienna';`,
+  },
+];
