@@ -14,6 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::error::{Result, fail};
+use crate::storage::btree::check_format;
 use crate::storage::file::Storage;
 use crate::storage::page::{PAGE_SIZE, Page, PageId};
 use crate::storage::txn::Meta;
@@ -110,6 +111,12 @@ impl Pager {
     pub fn is_blank(&self) -> Result<bool> {
         let mut inner = self.lock();
         Ok(inner.wal.frames() == 0 && inner.database.is_empty()?)
+    }
+
+    /// More pages than this cannot be in the files.
+    pub fn most_pages(&self) -> Result<u64> {
+        let mut inner = self.lock();
+        Ok(inner.database.len()?.div_ceil(PAGE_SIZE as u64) + inner.wal.frames())
     }
 
     pub fn begin(&self) -> Result<u64> {
@@ -285,6 +292,7 @@ impl Inner {
             }
             fail!(Corrupt, "page {id} does not match its checksum");
         }
+        check_format(&page)?;
         let page = Arc::new(page);
         self.stats.evictions += u64::from(self.cache.insert(key, page.clone()));
         Ok((page, false))

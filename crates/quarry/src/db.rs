@@ -71,7 +71,11 @@ impl Database {
         let database =
             Self { pager: Arc::new(pager), catalog: Arc::new(Mutex::new(None)), recovery };
         // Reads the header, so that a wrong file is refused at once.
-        Session::begin(&database, Duration::ZERO)?;
+        let session = Session::begin(&database, Duration::ZERO)?;
+        let (count, most) = (session.txn.meta.page_count, database.pager.most_pages()?);
+        if u64::from(count) > most.max(1) {
+            fail!(Corrupt, "the file should have {count} pages, and has only {most}");
+        }
         Ok(database)
     }
 

@@ -42,9 +42,78 @@ enum Stored<'a> {
     Spilled(usize, PageId),
 }
 
+/// A tree of 2^32 pages with the fewest children that a page can have is not
+/// as high as this.
+const MAX_DEPTH: usize = 32;
+
+/// Checks that a page that comes from a file keeps the rules that all code here
+/// relies on. A checksum finds chance damage, but anybody can write a file with
+/// the right checksums.
+///
+/// What a page says about others is checked on the way: see [`tree_page`].
+pub fn check_format(page: &Page) -> Result<()> {
+    let leaf = match page.kind()? {
+        PageKind::Leaf => true,
+        PageKind::Internal => false,
+        PageKind::Meta | PageKind::Overflow | PageKind::Free => return Ok(()),
+    };
+    let mut used = 0;
+    let mut last: Option<&[u8]> = None;
+    for i in 0..page.checked_cell_count()? {
+        let cell = page.cell(i);
+        let (key, length) = parse(cell, leaf)?;
+        if key.len() > MAX_KEY || length > MAX_CELL || last.is_some_and(|last| last >= key) {
+            fail!(Corrupt, "cell {i} is too long or out of order");
+        }
+        used += length;
+        last = Some(key);
+    }
+    page.check_space(used)
+}
+
+/// The key and the length of a cell that may be damaged.
+fn parse(bytes: &[u8], leaf: bool) -> Result<(&[u8], usize)> {
+    let mut at = if leaf { 0 } else { 4 };
+    let bytes_at = |start: usize, len: u64| {
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        Some((bytes.get(start..end)?, end))
+    };
+    let key_len = read_varint(bytes, &mut at)?;
+    let rest = if leaf { read_varint(bytes, &mut at)? } else { 0 };
+    let after = if rest & 1 == 1 { 4 } else { rest >> 1 };
+    let found = bytes_at(at, key_len).and_then(|(key, end)| Some((key, bytes_at(end, after)?.1)));
+    match found {
+        Some(found) => Ok(found),
+        None => fail!(Corrupt, "a cell goes past the end of its page"),
+    }
+}
+
+/// Reads a page on the way down a tree.
+fn tree_page(txn: &Txn, id: PageId, depth: usize) -> Result<Arc<Page>> {
+    let page = txn.read(id)?;
+    if !page.is_in_tree() {
+        fail!(Corrupt, "page {id} should be part of a tree");
+    }
+    if depth > MAX_DEPTH {
+        fail!(Corrupt, "page {id} leads back to itself");
+    }
+    Ok(page)
+}
+
+/// Goes down to the leaf that would hold a key.
+fn find_leaf(txn: &Txn, root: PageId, key: &[u8]) -> Result<Arc<Page>> {
+    let mut page = tree_page(txn, root, 0)?;
+    let mut depth = 0;
+    while !page.is_leaf() {
+        depth += 1;
+        page = tree_page(txn, child_at(&page, search_internal(&page, key)), depth)?;
+    }
+    Ok(page)
+}
+
 fn number(bytes: &[u8], at: &mut usize) -> usize {
-    // Pages are checked against their checksum when they are read, so a cell
-    // that cannot be parsed is a bug and not damage.
+    // Pages are checked when they are read from a file, so a cell that cannot
+    // be parsed is a bug and not damage.
     read_varint(bytes, at).expect("cells are well formed") as usize
 }
 
@@ -88,6 +157,9 @@ impl<'a> LeafCell<'a> {
         match self.value {
             Stored::Here(value) => Ok(Cow::Borrowed(value)),
             Stored::Spilled(len, first) => {
+                if len.div_ceil(USABLE) > txn.meta.page_count as usize {
+                    fail!(Corrupt, "a value is longer than the database");
+                }
                 let mut value = Vec::with_capacity(len);
                 let mut next = first;
                 while value.len() < len {
@@ -168,9 +240,12 @@ fn search_internal(page: &Page, key: &[u8]) -> usize {
 
 /// The shortest key above `left` and not above `right`. Internal pages store
 /// these instead of whole keys, which makes them hold more children.
-fn separator(left: &[u8], right: &[u8]) -> Vec<u8> {
+fn separator(left: &[u8], right: &[u8]) -> Result<Vec<u8>> {
+    if left >= right {
+        fail!(Corrupt, "two pages of a tree are in the wrong order");
+    }
     let same = left.iter().zip(right).take_while(|(a, b)| a == b).count();
-    right[..=same].to_vec()
+    Ok(right[..=same].to_vec())
 }
 
 /// Copies cells out of a page, with their lengths known.
@@ -231,10 +306,7 @@ impl BTree {
     }
 
     pub fn get(&self, txn: &Txn, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut page = txn.read(self.root)?;
-        while !page.is_leaf() {
-            page = txn.read(child_at(&page, search_internal(&page, key)))?;
-        }
+        let page = find_leaf(txn, self.root, key)?;
         match search_leaf(&page, key) {
             (index, true) => Ok(Some(leaf_cell(&page, index).value(txn)?.into_owned())),
             _ => Ok(None),
@@ -242,10 +314,7 @@ impl BTree {
     }
 
     pub fn contains(&self, txn: &Txn, key: &[u8]) -> Result<bool> {
-        let mut page = txn.read(self.root)?;
-        while !page.is_leaf() {
-            page = txn.read(child_at(&page, search_internal(&page, key)))?;
-        }
+        let page = find_leaf(txn, self.root, key)?;
         Ok(search_leaf(&page, key).1)
     }
 
@@ -254,7 +323,7 @@ impl BTree {
     pub fn insert(&self, txn: &mut Txn, key: &[u8], value: &[u8]) -> Result<bool> {
         check_length(key)?;
         let cell = make_leaf(txn, key, value)?;
-        let (replaced, split) = insert_into(txn, self.root, key, cell, true)?;
+        let (replaced, split) = insert_into(txn, self.root, 0, key, cell, true)?;
         if let Some((key, right)) = split {
             // The root stays where it is: its content moves to a new page.
             let content = txn.read(self.root)?;
@@ -277,7 +346,7 @@ impl BTree {
             let cell = make_leaf(txn, key, &[])?;
             if !page.insert_cell(page.cell_count(), &cell, cell_length(true)) {
                 children.push(store(txn, &page)?);
-                between.push(separator(&keys[i - 1], key));
+                between.push(separator(&keys[i - 1], key)?);
                 page.reset(PageKind::Leaf);
                 assert!(page.insert_cell(0, &cell, cell_length(true)), "an empty page has room");
             }
@@ -315,7 +384,7 @@ impl BTree {
 
     /// Removes an entry. Says whether it was there.
     pub fn delete(&self, txn: &mut Txn, key: &[u8]) -> Result<bool> {
-        let found = delete_from(txn, self.root, key)?;
+        let found = delete_from(txn, self.root, 0, key)?;
         let root = txn.read(self.root)?;
         if !root.is_leaf() && root.cell_count() == 0 {
             // Only one child is left, so it can take the place of the root.
@@ -342,11 +411,17 @@ impl BTree {
         let mut open = vec![(self.root, 0)];
         while let Some((id, depth)) = open.pop() {
             pages.push((id, depth));
-            let page = txn.read(id)?;
+            if pages.len() > txn.meta.page_count as usize {
+                fail!(Corrupt, "a page belongs to a tree twice");
+            }
+            let page = tree_page(txn, id, depth as usize)?;
             if page.is_leaf() {
                 for i in 0..page.cell_count() {
                     let mut next = leaf_cell(&page, i).overflow().unwrap_or(0);
                     while next != 0 {
+                        if pages.len() > txn.meta.page_count as usize {
+                            fail!(Corrupt, "a page belongs to a tree twice");
+                        }
                         pages.push((next, depth));
                         next = txn.read(next)?.link();
                     }
@@ -402,7 +477,7 @@ impl BTree {
     /// small. The planner calls this for tables it has no statistics on.
     pub fn estimate(&self, txn: &Txn) -> Result<Shape> {
         const PATHS: usize = 4;
-        let root = txn.read(self.root)?;
+        let root = tree_page(txn, self.root, 0)?;
         if root.is_leaf() {
             return Ok(Shape { height: 1, leaves: 1.0, entries: root.cell_count() as f64 });
         }
@@ -410,14 +485,16 @@ impl BTree {
         let paths = children.min(PATHS);
         let mut sum = Shape::default();
         for path in 0..paths {
-            let mut page = txn.read(child_at(&root, (2 * path + 1) * children / (2 * paths)))?;
+            let child =
+                |page: &Page, children| child_at(page, (2 * path + 1) * children / (2 * paths));
+            let mut page = tree_page(txn, child(&root, children), 1)?;
             let mut leaves = children as f64;
             let mut height = 2;
             while !page.is_leaf() {
                 let children = page.cell_count() + 1;
                 leaves *= children as f64;
                 height += 1;
-                page = txn.read(child_at(&page, (2 * path + 1) * children / (2 * paths)))?;
+                page = tree_page(txn, child(&page, children), height as usize)?;
             }
             sum.height = height;
             sum.leaves += leaves / paths as f64;
@@ -479,7 +556,11 @@ fn make_leaf(txn: &mut Txn, key: &[u8], value: &[u8]) -> Result<Vec<u8>> {
 fn free_overflow(txn: &mut Txn, first: Option<PageId>) -> Result<()> {
     let mut next = first.unwrap_or(0);
     while next != 0 {
-        let link = txn.read(next)?.link();
+        let page = txn.read(next)?;
+        if page.kind()? != PageKind::Overflow {
+            fail!(Corrupt, "page {next} should be an overflow page");
+        }
+        let link = page.link();
         txn.free(next)?;
         next = link;
     }
@@ -490,11 +571,12 @@ fn free_overflow(txn: &mut Txn, first: Option<PageId>) -> Result<()> {
 fn insert_into(
     txn: &mut Txn,
     id: PageId,
+    depth: usize,
     key: &[u8],
     cell: Vec<u8>,
     rightmost: bool,
 ) -> Result<(bool, Option<Split>)> {
-    let page = txn.read(id)?;
+    let page = tree_page(txn, id, depth)?;
     if page.is_leaf() {
         let (index, found) = search_leaf(&page, key);
         let old = found.then(|| leaf_cell(&page, index)).map(|old| (old.length, old.overflow()));
@@ -515,7 +597,7 @@ fn insert_into(
     let child = child_at(&page, index);
     let last = index == page.cell_count();
     drop(page);
-    let (replaced, split) = insert_into(txn, child, key, cell, rightmost && last)?;
+    let (replaced, split) = insert_into(txn, child, depth + 1, key, cell, rightmost && last)?;
     let Some((key, right)) = split else { return Ok((replaced, None)) };
     // The child kept the lower half. Its old place now leads to the upper one.
     set_child(txn.write(id)?, index, right);
@@ -559,7 +641,7 @@ fn divide(
 ) -> Result<Vec<u8>> {
     let kind = txn.read(left)?.kind()?;
     if kind == PageKind::Leaf {
-        let key = separator(parse_leaf(&cells[cut - 1]).key, parse_leaf(&cells[cut]).key);
+        let key = separator(parse_leaf(&cells[cut - 1]).key, parse_leaf(&cells[cut]).key)?;
         fill(txn.write(left)?, kind, &cells[..cut], 0);
         fill(txn.write(right)?, kind, &cells[cut..], 0);
         return Ok(key);
@@ -572,8 +654,8 @@ fn divide(
     Ok(key.to_vec())
 }
 
-fn delete_from(txn: &mut Txn, id: PageId, key: &[u8]) -> Result<bool> {
-    let page = txn.read(id)?;
+fn delete_from(txn: &mut Txn, id: PageId, depth: usize, key: &[u8]) -> Result<bool> {
+    let page = tree_page(txn, id, depth)?;
     if page.is_leaf() {
         let (index, found) = search_leaf(&page, key);
         if found {
@@ -587,7 +669,7 @@ fn delete_from(txn: &mut Txn, id: PageId, key: &[u8]) -> Result<bool> {
     }
     let index = search_internal(&page, key);
     let child = child_at(&page, index);
-    let found = delete_from(txn, child, key)?;
+    let found = delete_from(txn, child, depth + 1, key)?;
     if found && page.cell_count() > 0 && txn.read(child)?.used_space() < UNDERFULL {
         // Prefer the sibling on the left. Only the first child has none.
         merge(txn, id, index.saturating_sub(1))?;
@@ -602,6 +684,9 @@ fn merge(txn: &mut Txn, parent: PageId, index: usize) -> Result<()> {
     let (left_id, key) = internal_cell(&page, index);
     let right_id = child_at(&page, index + 1);
     let (left, right) = (txn.read(left_id)?, txn.read(right_id)?);
+    if left_id == right_id || left.kind()? != right.kind()? {
+        fail!(Corrupt, "pages {left_id} and {right_id} cannot be neighbours");
+    }
     let old_length = make_internal(left_id, key).len();
 
     let mut cells = cells_of(&left);
@@ -623,7 +708,7 @@ fn merge(txn: &mut Txn, parent: PageId, index: usize) -> Result<()> {
     }
     let cut = halfway(&cells);
     let new_key = if left.is_leaf() {
-        separator(parse_leaf(&cells[cut - 1]).key, parse_leaf(&cells[cut]).key)
+        separator(parse_leaf(&cells[cut - 1]).key, parse_leaf(&cells[cut]).key)?
     } else {
         parse_internal(&cells[cut.min(cells.len() - 2)]).1.to_vec()
     };
@@ -647,7 +732,7 @@ fn check_page(
     depth: u32,
     leaf_depth: &mut Option<u32>,
 ) -> Result<u64> {
-    let page = txn.read(id)?;
+    let page = tree_page(txn, id, depth as usize)?;
     let count = page.cell_count();
     let key = |i| if page.is_leaf() { leaf_cell(&page, i).key } else { internal_cell(&page, i).1 };
     for i in 0..count {
@@ -667,9 +752,6 @@ fn check_page(
             }
         }
         return Ok(count as u64);
-    }
-    if page.kind()? != PageKind::Internal {
-        fail!(Corrupt, "page {id} should be part of a tree");
     }
     let mut entries = 0;
     for i in 0..=count {
@@ -693,12 +775,12 @@ impl Cursor {
     /// Goes to the first entry whose key is at least `key`.
     pub fn seek(&mut self, txn: &Txn, key: &[u8]) -> Result<()> {
         self.path.clear();
-        let mut page = txn.read(self.root)?;
+        let mut page = tree_page(txn, self.root, 0)?;
         while !page.is_leaf() {
             let index = search_internal(&page, key);
             let child = child_at(&page, index);
             self.path.push((page, index));
-            page = txn.read(child)?;
+            page = tree_page(txn, child, self.path.len())?;
         }
         let index = search_leaf(&page, key).0;
         self.path.push((page, index));
@@ -740,12 +822,12 @@ impl Cursor {
     /// Goes to the last entry whose key is below `key`.
     pub fn seek_before(&mut self, txn: &Txn, key: &[u8]) -> Result<()> {
         self.path.clear();
-        let mut page = txn.read(self.root)?;
+        let mut page = tree_page(txn, self.root, 0)?;
         while !page.is_leaf() {
             let index = search_internal(&page, key);
             let child = child_at(&page, index);
             self.path.push((page, index));
-            page = txn.read(child)?;
+            page = tree_page(txn, child, self.path.len())?;
         }
         let index = search_leaf(&page, key).0;
         self.path.push((page, index));
@@ -755,7 +837,7 @@ impl Cursor {
     /// Walks down one edge. At the right edge it ends after the last entry.
     fn descend(&mut self, txn: &Txn, mut id: PageId, right: bool) -> Result<()> {
         loop {
-            let page = txn.read(id)?;
+            let page = tree_page(txn, id, self.path.len())?;
             let index = if right { page.cell_count() } else { 0 };
             if page.is_leaf() {
                 self.path.push((page, index));

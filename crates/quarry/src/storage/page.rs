@@ -143,6 +143,32 @@ impl Page {
         &mut self.0[offset..]
     }
 
+    pub fn is_in_tree(&self) -> bool {
+        self.0[0] == PageKind::Leaf as u8 || self.0[0] == PageKind::Internal as u8
+    }
+
+    /// The number of cells, if there can be so many and each is in its place.
+    pub fn checked_cell_count(&self) -> Result<usize> {
+        let count = self.cell_count();
+        let cells = self.content_start()..PAGE_SIZE;
+        if cells.start < HEADER + count * SLOT
+            || cells.start > PAGE_SIZE
+            || !(0..count).all(|i| cells.contains(&self.cell_offset(i)))
+        {
+            fail!(Corrupt, "the cells of a page are out of place");
+        }
+        Ok(count)
+    }
+
+    /// Checks that the cells and the garbage between them fill their part of
+    /// the page.
+    pub fn check_space(&self, used: usize) -> Result<()> {
+        if used + self.u16(6) != PAGE_SIZE - self.content_start() {
+            fail!(Corrupt, "a page has another amount of free space than it says");
+        }
+        Ok(())
+    }
+
     fn content_start(&self) -> usize {
         self.u16(4)
     }

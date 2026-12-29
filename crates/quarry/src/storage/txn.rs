@@ -147,6 +147,9 @@ impl Txn {
     }
 
     pub fn read(&self, id: PageId) -> Result<Arc<Page>> {
+        if id >= self.meta.page_count {
+            fail!(Corrupt, "page {id} is past the end of the database");
+        }
         let own = self.changes.as_ref().and_then(|c| c.pages.get(&id));
         let (page, hit) = match own {
             Some(page) => (page.clone(), true),
@@ -201,7 +204,7 @@ impl Txn {
                 fail!(Corrupt, "page {id} is in use but listed as free");
             }
             self.meta.free_list = page.link();
-            self.meta.free_count -= 1;
+            self.meta.free_count = self.meta.free_count.saturating_sub(1);
             id
         } else {
             let id = self.meta.page_count;
@@ -220,7 +223,7 @@ impl Txn {
         page.set_link(self.meta.free_list);
         self.put(id, page)?;
         self.meta.free_list = id;
-        self.meta.free_count += 1;
+        self.meta.free_count = self.meta.free_count.saturating_add(1);
         Ok(())
     }
 
