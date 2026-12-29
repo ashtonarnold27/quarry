@@ -2,6 +2,7 @@ import { Maximize, Pause, Play, RotateCcw, SkipForward } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlanNode, Report, TraceEvent } from '../engine/types';
 import { count, plural, time } from '../ui/format';
+import { type Point, pan, pinch, zoom } from './camera';
 import {
   CARD,
   family,
@@ -76,6 +77,8 @@ function Canvas({
   const box = useRef<HTMLDivElement>(null);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
   const moved = useRef(false);
+  const fingers = useRef(new Map<number, Point>());
+  const dragged = useRef(0);
 
   const fitView = useCallback(() => {
     const element = box.current;
@@ -101,14 +104,12 @@ function Canvas({
       event.preventDefault();
       moved.current = true;
       const { left, top } = element.getBoundingClientRect();
-      const [px, py] = [event.clientX - left, event.clientY - top];
+      const [px, py]: Point = [event.clientX - left, event.clientY - top];
       setView((v) => {
         if (!event.ctrlKey && !event.metaKey) {
           return { ...v, x: v.x - event.deltaX, y: v.y - event.deltaY };
         }
-        const scale = Math.min(Math.max(v.scale * Math.exp(-event.deltaY / 300), 0.25), 2);
-        const by = scale / v.scale;
-        return { scale, x: px - (px - v.x) * by, y: py - (py - v.y) * by };
+        return zoom(v, Math.exp(-event.deltaY / 300), [px, py]);
       });
     };
     element.addEventListener('wheel', wheel, { passive: false });
@@ -122,21 +123,31 @@ function Canvas({
     <div
       className="canvas"
       ref={box}
-      onPointerDown={(down) => {
-        if ((down.target as Element).closest('button')) return;
-        const start = view;
-        const element = down.currentTarget;
-        element.setPointerCapture(down.pointerId);
+      onPointerDown={(e) => {
+        if ((e.target as Element).closest('.fit')) return;
+        fingers.current.set(e.pointerId, [e.clientX, e.clientY]);
+        if (fingers.current.size === 1) dragged.current = 0;
+      }}
+      onPointerMove={(e) => {
+        const before = fingers.current.get(e.pointerId);
+        if (!before) return;
+        const now: Point = [e.clientX, e.clientY];
+        dragged.current += Math.hypot(now[0] - before[0], now[1] - before[1]);
+        // A press that trembles is still a press on a card.
+        if (dragged.current < 5) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
         moved.current = true;
-        element.onpointermove = (move) =>
-          setView({
-            ...start,
-            x: start.x + move.clientX - down.clientX,
-            y: start.y + move.clientY - down.clientY,
-          });
-        element.onpointerup = () => {
-          element.onpointermove = null;
-        };
+        fingers.current.set(e.pointerId, now);
+        const other = [...fingers.current].find(([id]) => id !== e.pointerId)?.[1];
+        const { left, top } = e.currentTarget.getBoundingClientRect();
+        setView((v) => (other ? pinch(v, before, now, other, [left, top]) : pan(v, before, now)));
+      }}
+      onPointerUp={(e) => fingers.current.delete(e.pointerId)}
+      // The browser takes the finger back when it scrolls the page.
+      onPointerCancel={(e) => fingers.current.delete(e.pointerId)}
+      onClickCapture={(e) => {
+        if (dragged.current >= 5) e.stopPropagation();
+        dragged.current = 0;
       }}
     >
       <div

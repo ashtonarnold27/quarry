@@ -128,8 +128,13 @@ export const useStore = create<State>((set, get) => {
             hint: null,
             span: null,
           };
-          set({ run: { parsing: 0, results: [{ sql, error: why }] }, ranSql: sql, shown: 0 });
           await replaceWith(restore);
+          set({
+            run: { parsing: 0, results: [{ sql, error: why }] },
+            ranSql: sql,
+            shown: 0,
+            running: false,
+          });
         } else {
           set({ problem: message });
         }
