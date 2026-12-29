@@ -33,6 +33,9 @@ pub const FRAME: usize = FRAME_HEADER + PAGE_SIZE;
 /// A longer log gives its space back when it starts again.
 const KEEP: u64 = 4000 * FRAME as u64;
 
+/// The file grows by this much at once, for the same reason.
+const STEP: usize = 64 * FRAME;
+
 /// Where the log keeps one version of a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
@@ -47,6 +50,8 @@ pub struct Wal {
     /// The checksum that the next frame continues from.
     chain: u32,
     frames: u64,
+    /// The length of the file.
+    length: u64,
     /// The committed versions of each page, oldest first.
     index: FastMap<PageId, Vec<Version>>,
 }
@@ -71,13 +76,14 @@ impl Wal {
         if header[..8] == *MAGIC && ![0, VERSION].contains(&version) {
             fail!(Corrupt, "the log has format {version}, and this engine reads {VERSION}");
         }
-        let mut wal = Self { file, salt: 0, chain: 0, frames: 0, index: FastMap::default() };
+        let mut wal = Self { file, salt: 0, chain: 0, frames: 0, length, index: FastMap::default() };
         let found = u32::from_le_bytes(header[24..28].try_into().expect("four bytes"));
         if got < HEADER || found != checksum(0, &header[..24]) || &header[..8] != MAGIC {
             // The log is empty, or the power failed while it was starting
             // again. That happens only after a checkpoint has been synced, so
             // the database file has everything.
             wal.file.truncate(0)?;
+            wal.length = 0;
             wal.restart(mix(length))?;
             return Ok((wal, Recovery { discarded: length, ..Recovery::default() }));
         }
@@ -103,7 +109,8 @@ impl Wal {
         recovery.frames = wal.frames;
         recovery.discarded = wal.unfinished(length)?;
         if recovery.discarded > 0 {
-            wal.file.truncate(Self::offset(wal.frames))?;
+            wal.length = Self::offset(wal.frames);
+            wal.file.truncate(wal.length)?;
             wal.file.sync()?;
         }
         Ok((wal, recovery))
@@ -186,7 +193,12 @@ impl Wal {
             bytes.extend_from_slice(&chain.to_le_bytes());
             bytes.extend_from_slice(page.bytes());
         }
+        let end = Self::offset(self.frames) + bytes.len() as u64;
+        if end > self.length {
+            bytes.resize(bytes.len() + STEP, 0);
+        }
         self.file.write_at(Self::offset(self.frames), &bytes)?;
+        self.length = self.length.max(end + (bytes.len() - pages.len() * FRAME) as u64);
         self.chain = chain;
         for (id, _) in pages {
             let version = Version { commit, frame: self.frames };
@@ -223,10 +235,12 @@ impl Wal {
         header[16..24].copy_from_slice(&self.salt.to_le_bytes());
         self.chain = checksum(0, &header[..24]);
         header[24..28].copy_from_slice(&self.chain.to_le_bytes());
-        if self.file.len()? > KEEP {
+        if self.length > KEEP {
             self.file.truncate(0)?;
+            self.length = 0;
         }
         self.file.write_at(0, &header)?;
+        self.length = self.length.max(HEADER as u64);
         self.file.sync()?;
         self.frames = 0;
         self.index.clear();
