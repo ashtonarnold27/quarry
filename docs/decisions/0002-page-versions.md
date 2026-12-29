@@ -12,6 +12,6 @@
 
 **Serializable for free.** A transaction may start to write only if its snapshot is still the newest. If another one has committed since, it gets a `Conflict` and has to start again. So a writer always works on the present state, and the histories are the same as if transactions had run one after another. There is no lost update and no write skew.
 
-A single statement outside a transaction has not shown anything to anyone, so the engine starts it again by itself.
+A transaction that has not read anything yet has nothing to lose. When it gets its turn to write, it moves on to the newest commit instead of failing. This covers every single statement outside a transaction, and all transactions that begin with a change.
 
-**Cost.** Two writers cannot work at the same time, even on different tables. For an embedded database, where a write takes less than a millisecond, that is a good trade. For a server with long write transactions it would not be.
+**Cost.** Two writers cannot work at the same time, even on different tables. For an embedded database, where a write takes less than a millisecond, that is a good trade. For a server it is the main limit: with 16 clients that all write, PostgreSQL does [four times as much](../performance.md).

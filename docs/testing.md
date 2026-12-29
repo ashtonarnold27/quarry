@@ -4,7 +4,7 @@ A database that is wrong once in a million is useless, so most of the tests look
 
 ## Random queries against SQLite
 
-[`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows, set operations, grouping sets, lateral joins and partial indexes. Where SQLite has no such thing, the generator also writes the query in words that SQLite knows, such as a `UNION ALL` for a `ROLLUP`. Each query runs in SQLite once and in Quarry under twelve planner settings: with everything on, with one ability switched off at a time, and with most of them off. All answers must be equal.
+[`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows, set operations, grouping sets, lateral joins and partial indexes. Where SQLite has no such thing, the generator also writes the query in words that SQLite knows, such as a `UNION ALL` for a `ROLLUP`. Each query runs in SQLite once and in Quarry under thirteen planner settings: with everything on, with one ability switched off at a time, with most of them off, and one in which every scan that can change its plan does so. All answers must be equal.
 
 Each query also runs as a prepared one, with a plan that was made for other values.
 
@@ -35,9 +35,13 @@ The 22 queries of [TPC-H](https://www.tpc.org/tpch/) are the standard test for a
 
 The engine writes through a small [`Storage`](../crates/quarry/src/storage/file.rs) trait. One implementation, `SimDisk`, plays a disk that loses power. Each write that was not synced may then be there, be missing, or be there in part.
 
-The test runs random transactions, cuts the power at a random write, recovers, and checks three things: every reported commit is there, no transaction is there in part, and every tree is sound. It does this in 150 histories with four cuts each. Taking either of the two syncs out of the engine makes the test fail, which shows that it tests something.
+The test runs random transactions, cuts the power at a random write, recovers, and checks three things: every reported commit is there, no transaction is there in part, and every tree is sound. It does this in 150 histories with four cuts each. A second test has four threads that write and one that reads. No commit may be missing that a writer was told about or that the reader saw. Taking either of the two syncs out of the engine makes the test fail, which shows that it tests something.
 
 The crash lab in the playground is the same disk with a user interface.
+
+## The server
+
+The tests use [`postgres`](https://crates.io/crates/postgres), an ordinary driver that knows nothing of Quarry: values of every type in both formats, error codes, transactions of two clients, rows fetched a few at a time, stopping a query. Other tests send nonsense, which may end only its own connection. `psql`, psycopg, SQLAlchemy, asyncpg, pg8000, node-postgres and `pgbench` were tried by hand.
 
 ## The rest
 

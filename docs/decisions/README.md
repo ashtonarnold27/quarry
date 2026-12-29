@@ -10,3 +10,4 @@ Each note says what was decided, what the other options were, and what the choic
 6. [Rows one at a time](0006-executor.md)
 7. [SQLite as the judge](0007-sqlite-as-judge.md)
 8. [The same engine in the browser](0008-browser.md)
+9. [Speaking PostgreSQL's protocol](0009-postgresql-protocol.md)

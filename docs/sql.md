@@ -43,6 +43,12 @@ The tables `quarry_tables`, `quarry_columns` and `quarry_indexes` describe the d
 
 `.import FILE [TABLE]` in the shell and the Database menu of the playground turn a CSV file into a table. The delimiter (comma, semicolon, tab or bar), the header and a type for each column are found by looking at the data. A column stays `TEXT` if any of its values would change as a number, such as the postcode `01067`. An `id` that is unique becomes the primary key.
 
+`.export FILE QUERY` writes the result of a query to a CSV file.
+
+## Through the PostgreSQL protocol
+
+`quarry serve FILE` lets PostgreSQL clients use a database. `BEGIN` and `START TRANSACTION` accept isolation levels and `READ ONLY`, which change nothing: every transaction is serializable. `SET` is accepted and ignored. `COPY`, cursors made with `DECLARE`, and the tables of `pg_catalog` are not there.
+
 ## Not there
 
 Triggers, row values such as `(a, b) = (1, 2)`, and indexes on expressions or in descending order. A database file belongs to one process at a time.

@@ -59,10 +59,16 @@ A hash join also leaves a *sieve* for the scan of its other side: the keys that 
 
 1. The transaction hands its changed pages to the pager.
 2. The log appends them. The last one carries a mark that says "commit". Each checksum continues from the one before.
-3. The log is synced. Only now is the commit reported.
-4. New transactions see the new versions. Older ones go on reading the old ones.
+3. New transactions see the new versions, and the next writer can start. Older ones go on reading the old ones.
+4. The log is synced, together with other commits that have joined it meanwhile. Only now is the commit reported, to whoever made it and to whoever read it.
 
 After a crash, recovery follows the chain of checksums from the start of the log. The last mark that it can reach is the last commit. Everything after that is cut off.
+
+## Around the engine
+
+**The server** ([`crates/server`](../crates/server/src)) speaks the [PostgreSQL protocol](decisions/0009-postgresql-protocol.md). `wire.rs` reads and writes messages, `types.rs` translates values, `session.rs` does what a client asks, and `courtesy.rs` answers questions that only PostgreSQL would know.
+
+**CSV files** ([`crates/csv`](../crates/csv/src)) are read in one pass that finds the delimiter, the header and the types, and a second one that inserts the rows.
 
 ## The playground
 
