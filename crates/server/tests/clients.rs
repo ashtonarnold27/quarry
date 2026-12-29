@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Days, NaiveDate};
 use postgres::error::SqlState;
@@ -56,6 +56,14 @@ fn values_of_every_type_go_in_and_come_out() {
             (4, Some("thing 4".into()), 2.0, true, day(4))
         ]
     );
+    // The type that the client names decides what this is.
+    let time = SystemTime::UNIX_EPOCH + Duration::from_micros(1_709_231_405_250_000);
+    let row = client
+        .query_one("SELECT $1::timestamp, $1 + INTERVAL '1 day', 12.50::text", &[&time])
+        .unwrap();
+    assert_eq!(row.get::<_, SystemTime>(0), time);
+    assert_eq!(row.get::<_, SystemTime>(1), time + Duration::from_secs(86_400));
+    assert_eq!(row.get::<_, &str>(2), "12.50");
 }
 
 #[test]

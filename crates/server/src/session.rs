@@ -259,7 +259,9 @@ impl Session {
         };
         if !parse(sql)?.is_empty() {
             let prepared = self.connection.prepare(sql)?;
-            let description = self.connection.describe(&prepared)?;
+            let named: Vec<_> =
+                statement.sent.iter().map(|sent| type_of(*sent)).collect::<Result<_>>()?;
+            let description = self.connection.describe_for(&prepared, &named)?;
             statement.wanted = description.params;
             statement.fields = description.fields;
             statement.prepared = Some(prepared);

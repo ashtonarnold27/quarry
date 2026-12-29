@@ -233,3 +233,6 @@ impl From<&str> for Value {
         Self::text(value)
     }
 }
+
+// Rows are lists of these, so every byte here costs time in every query.
+const _: () = assert!(size_of::<Value>() == 24);

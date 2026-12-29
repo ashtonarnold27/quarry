@@ -1,6 +1,7 @@
 // The JSON that `crates/wasm` writes.
 
-export type SqlType = 'INTEGER' | 'REAL' | 'NUMERIC' | 'TEXT' | 'BOOLEAN' | 'DATE' | 'TIMESTAMP' | 'INTERVAL';
+export type SqlType =
+  'INTEGER' | 'REAL' | 'NUMERIC' | 'TEXT' | 'BOOLEAN' | 'DATE' | 'TIMESTAMP' | 'INTERVAL';
 
 export interface SqlError {
   kind: string;

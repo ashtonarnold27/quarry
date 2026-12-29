@@ -21,9 +21,31 @@ impl Connection {
     /// Looks at a statement whose parameters have no values yet. A driver uses
     /// this to turn what it was given into values of the right types.
     pub fn describe(&self, prepared: &Prepared) -> Result<Description> {
+        self.describe_for(prepared, &[])
+    }
+
+    /// The same, for a driver that named some of the types itself. What comes
+    /// of `$1 + INTERVAL '1 day'` depends on that.
+    pub fn describe_for(&self, prepared: &Prepared, named: &[Option<Type>]) -> Result<Description> {
+        let timed = |ty: &Type| matches!(ty, Type::Timestamp | Type::Interval);
+        // All other types bend to what the statement wants.
+        let named: Vec<_> = named.iter().map(|ty| ty.filter(timed)).collect();
+        let found = self.look_at(prepared, &named)?;
+        let wanted: Vec<_> = found.params.iter().map(|ty| ty.filter(timed)).collect();
+        // One place can tell what a parameter is in all the others.
+        if wanted.iter().any(Option::is_some) && wanted != named {
+            return self.look_at(prepared, &wanted);
+        }
+        Ok(found)
+    }
+
+    fn look_at(&self, prepared: &Prepared, named: &[Option<Type>]) -> Result<Description> {
         let catalog = self.catalog()?;
         let mut binder = Binder::new(&catalog, &[]);
-        binder.open = Some(Vec::new());
+        let named = named.iter().enumerate();
+        let named = named.map(|(i, ty)| binder.columns.add(format!("${}", i + 1), *ty));
+        let named = named.collect();
+        binder.open = Some(named);
         let fields = match prepared.statement() {
             Statement::Query(query) => {
                 let outputs = binder.query(query)?.outputs;
@@ -66,7 +88,10 @@ impl Connection {
             _ => None,
         };
         let params = binder.open.take().unwrap_or_default();
-        let params = params.into_iter().map(|id| binder.columns.wanted(id)).collect();
+        let params = params
+            .into_iter()
+            .map(|id| binder.columns.get(id).ty.or_else(|| binder.columns.wanted(id)));
+        let params = params.collect();
         Ok(Description { params, fields })
     }
 }
