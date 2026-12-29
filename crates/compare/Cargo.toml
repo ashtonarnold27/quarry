@@ -1,0 +1,21 @@
+[package]
+name = "compare"
+description = "Holds Quarry against SQLite: random queries and benchmarks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quarry.workspace = true
+rusqlite.workspace = true
+tpchgen.workspace = true
+
+[dev-dependencies]
+md5 = "0.8"
+samples.workspace = true
+
+[lints]
+workspace = true

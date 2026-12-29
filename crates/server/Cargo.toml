@@ -1,0 +1,19 @@
+[package]
+name = "quarry-server"
+description = "Speaks the PostgreSQL protocol, so that its clients can use Quarry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+quarry.workspace = true
+
+[dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+postgres = { version = "0.19", features = ["with-chrono-0_4"] }
+
+[lints]
+workspace = true

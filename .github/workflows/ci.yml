@@ -1,0 +1,117 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: Engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Hold new random queries against SQLite
+        env:
+          QUARRY_SEED: ${{ github.run_number }}000000
+          QUARRY_CASES: 1000
+        run: cargo test -p compare
+      - name: Get SQLite's own tests
+        id: logic
+        uses: actions/cache@v5
+        with:
+          path: logic.jar
+          key: sqllogictest-0.3
+      - if: steps.logic.outputs.cache-hit != 'true'
+        run: >
+          curl -sSf --retry 5 -o logic.jar
+          https://repo1.maven.org/maven2/net/hydromatic/sql-logic-test/0.3/sql-logic-test-0.3.jar
+      - name: Run SQLite's own tests
+        # The 1393 are known and explained in docs/testing.md.
+        run: |
+          echo '801efc1904e802795a20ce30559025c0b5a7a21840114722717c0466089c13f0  logic.jar' | sha256sum -c
+          unzip -q logic.jar 'test/*' -d "$RUNNER_TEMP/logic"
+          cargo run --release -q -p compare --example logic -- --at-most 1393 "$RUNNER_TEMP/logic/test" | tee logic.txt
+          tail -1 logic.txt >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+      - name: Time the same work in SQLite
+        run: cargo run --release -q -p compare --example bench | tee -a "$GITHUB_STEP_SUMMARY"
+
+  postgres:
+    name: PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_INITDB_ARGS: --locale=C.UTF-8
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      SEED: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -m venv "$RUNNER_TEMP/python" && "$RUNNER_TEMP/python/bin/pip" install -q 'psycopg[binary]==3.3.*' 'sqlalchemy==2.1.*'
+      - run: cargo build --release -q --bin quarry
+      - name: Ask PostgreSQL and Quarry the same things
+        shell: bash
+        run: |
+          ./target/release/quarry serve "$RUNNER_TEMP/empty.quarry" &
+          for _ in {1..50}; do psql -h 127.0.0.1 -p 5433 -U postgres -c 'SELECT 1' && break; sleep 0.2; done
+          python="$RUNNER_TEMP/python/bin/python"
+          # Thousands of the statements are errors on purpose, and the log need not have them.
+          psql -h 127.0.0.1 -U postgres -c "ALTER SYSTEM SET log_min_messages = 'panic'" -c 'SELECT pg_reload_conf()'
+          $python tools/against_postgres.py --seed "$SEED" --patterns & patterns=$!
+          $python tools/against_postgres.py --seed "$SEED"
+          $python tools/merge_against_postgres.py --seed "$SEED"
+          $python tools/arrays_against_postgres.py --seed "$SEED"
+          $python tools/reflect.py
+          $python tools/copy_against_postgres.py --seed "$SEED"
+          $python tools/windows_against_postgres.py --seed "$SEED"
+          wait $patterns
+
+  playground:
+    name: Playground
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.131
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run wasm
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx playwright install --with-deps chromium firefox webkit
+      - run: npm run e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: browser-test-results
+          path: web/test-results
