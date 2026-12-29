@@ -139,11 +139,12 @@ impl<'a> Changes<'a> {
                 table.tree().delete(self.txn, &rowid_key(change.rowid))?;
             }
         }
+        let is_parent = self.is_parent(table);
         for change in rows.iter_mut() {
             let rowid = self.new_id(table, change);
             let moved = rowid != change.rowid;
             self.put(table, rowid, &change.new, (!moved).then_some(&change.old))?;
-            if self.is_parent(table) {
+            if is_parent {
                 self.gone.push((table.clone(), change.old.clone(), false));
             }
             self.note(table, Some(&change.old), Some(&change.new), set);
@@ -182,8 +183,9 @@ impl<'a> Changes<'a> {
     /// Writes a row and its index entries. `old` is the row that it replaces
     /// under the same row id.
     fn put(&mut self, table: &Arc<Table>, rowid: i64, row: &Row, old: Option<&Row>) -> Result<()> {
-        let key = rowid_key(rowid);
-        if old.is_none() && table.tree().contains(self.txn, &key)? {
+        let (key, record) = (rowid_key(rowid), table.encode_row(row));
+        let is_new = old.is_none();
+        if table.tree().insert_near(self.txn, &key, &record, !is_new)? && is_new {
             let column = table.rowid_column.map_or("rowid", |c| &table.columns[c].name);
             fail!(Constraint, "{}.{column} must be unique, and {rowid} exists", table.name);
         }
@@ -211,7 +213,6 @@ impl<'a> Changes<'a> {
             }
             index.tree().insert(self.txn, &index_key(table, index, row, rowid)?, &[])?;
         }
-        table.tree().insert(self.txn, &key, &table.encode_row(row))?;
         self.want_parents(table, row, old);
         Ok(())
     }
@@ -219,11 +220,11 @@ impl<'a> Changes<'a> {
     /// Notes which other rows must exist for this one.
     fn want_parents(&mut self, table: &Table, row: &Row, old: Option<&Row>) {
         for (i, foreign) in table.foreign_keys.iter().enumerate() {
+            if old.is_some_and(|old| foreign.columns.iter().all(|&c| old[c] == row[c])) {
+                continue;
+            }
             let values: Vec<_> = foreign.columns.iter().map(|&c| row[c].clone()).collect();
-            let same = old.is_some_and(|old| {
-                foreign.columns.iter().zip(&values).all(|(&c, value)| old[c] == *value)
-            });
-            if !same && !values.iter().any(Value::is_null) {
+            if !values.iter().any(Value::is_null) {
                 self.wanted.insert((table.name.clone(), i, values));
             }
         }

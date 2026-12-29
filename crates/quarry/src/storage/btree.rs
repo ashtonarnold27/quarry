@@ -217,6 +217,10 @@ fn set_child(page: &mut Page, index: usize, child: PageId) {
 /// The first position in a leaf whose key is not below `key`.
 fn search_leaf(page: &Page, key: &[u8]) -> (usize, bool) {
     let (mut low, mut high) = (0, page.cell_count());
+    // New rows mostly go to the end.
+    if high > 0 && leaf_cell(page, high - 1).key < key {
+        return (high, false);
+    }
     while low < high {
         let middle = (low + high) / 2;
         match leaf_cell(page, middle).key.cmp(key) {
@@ -321,9 +325,46 @@ impl BTree {
     /// Adds an entry, or replaces the value if the key is there. Says whether
     /// it replaced one.
     pub fn insert(&self, txn: &mut Txn, key: &[u8], value: &[u8]) -> Result<bool> {
+        self.put(txn, key, value, true, None)
+    }
+
+    /// Adds an entry, or replaces one only if `replace` says so. Says whether
+    /// the key was there. Many rows go in next to the one before, so this looks
+    /// there first.
+    pub fn insert_near(
+        &self,
+        txn: &mut Txn,
+        key: &[u8],
+        value: &[u8],
+        replace: bool,
+    ) -> Result<bool> {
+        let place = match txn.place_in(self.root) {
+            Some((leaf, is_last)) if belongs(&*txn.read(leaf)?, key, is_last) => Some(leaf),
+            _ => None,
+        };
+        self.put(txn, key, value, replace, Some(place))
+    }
+
+    /// `near` is there if the place should be remembered, and holds the leaf if
+    /// it is known already.
+    fn put(
+        &self,
+        txn: &mut Txn,
+        key: &[u8],
+        value: &[u8],
+        replace: bool,
+        near: Option<Option<PageId>>,
+    ) -> Result<bool> {
         check_length(key)?;
         let cell = make_leaf(txn, key, value)?;
-        let (replaced, split) = insert_into(txn, self.root, 0, key, cell, true)?;
+        let mut descent = Descent { txn, key, replace, remember: None };
+        if let Some(Some(leaf)) = near
+            && let Some(found) = descent.change_leaf(leaf, &cell)?
+        {
+            return Ok(found);
+        }
+        descent.remember = near.map(|_| self.root);
+        let (replaced, split) = descent.insert(self.root, 0, cell, true)?;
         if let Some((key, right)) = split {
             // The root stays where it is: its content moves to a new page.
             let content = txn.read(self.root)?;
@@ -567,41 +608,97 @@ fn free_overflow(txn: &mut Txn, first: Option<PageId>) -> Result<()> {
     Ok(())
 }
 
-/// `rightmost` says that no page of this level is further right.
-fn insert_into(
-    txn: &mut Txn,
-    id: PageId,
-    depth: usize,
-    key: &[u8],
-    cell: Vec<u8>,
-    rightmost: bool,
-) -> Result<(bool, Option<Split>)> {
-    let page = tree_page(txn, id, depth)?;
-    if page.is_leaf() {
-        let (index, found) = search_leaf(&page, key);
-        let old = found.then(|| leaf_cell(&page, index)).map(|old| (old.length, old.overflow()));
+/// The way down to the leaf of a key, and what to do there.
+struct Descent<'a> {
+    txn: &'a mut Txn,
+    key: &'a [u8],
+    /// Whether an entry with the same key makes way for the new one.
+    replace: bool,
+    /// The root of the tree, if the leaf should be remembered.
+    remember: Option<PageId>,
+}
+
+/// Whether a key goes to this leaf and to no other.
+fn belongs(leaf: &Page, key: &[u8], is_last: bool) -> bool {
+    let count = leaf.cell_count();
+    leaf.is_leaf()
+        && count > 0
+        && leaf_cell(leaf, 0).key <= key
+        && (is_last || key <= leaf_cell(leaf, count - 1).key)
+}
+
+impl Descent<'_> {
+    /// Changes the leaf that the key belongs to, and says whether the key was
+    /// there. None if there is not enough room, and then nothing has changed.
+    fn change_leaf(&mut self, id: PageId, cell: &[u8]) -> Result<Option<bool>> {
+        let page = self.txn.read(id)?;
+        let (index, found) = search_leaf(&page, self.key);
+        if found && !self.replace {
+            return Ok(Some(true));
+        }
+        let old = found.then(|| leaf_cell(&page, index));
+        let old = old.map(|old| (old.length, old.overflow()));
+        let has_room = page.free_space() >= Page::space_for(cell.len());
+        if !has_room && old.is_none_or(|(length, _)| cell.len() > length) {
+            return Ok(None);
+        }
         // A page that nobody else looks at is changed without copying it.
         drop(page);
         if let Some((length, overflow)) = old {
-            free_overflow(txn, overflow)?;
-            let page = txn.write(id)?;
-            if page.replace_cell(index, length, &cell) {
-                return Ok((true, None));
+            free_overflow(self.txn, overflow)?;
+            let page = self.txn.write(id)?;
+            if page.replace_cell(index, length, cell) {
+                return Ok(Some(true));
             }
             page.remove_cell(index, length);
         }
-        let appending = rightmost && !found;
-        return Ok((found, place(txn, id, index, cell, appending)?));
+        let added = self.txn.write(id)?.insert_cell(index, cell, cell_length(true));
+        assert!(added, "there was enough room");
+        Ok(Some(found))
     }
-    let index = search_internal(&page, key);
-    let child = child_at(&page, index);
-    let last = index == page.cell_count();
-    drop(page);
-    let (replaced, split) = insert_into(txn, child, depth + 1, key, cell, rightmost && last)?;
-    let Some((key, right)) = split else { return Ok((replaced, None)) };
-    // The child kept the lower half. Its old place now leads to the upper one.
-    set_child(txn.write(id)?, index, right);
-    Ok((replaced, place(txn, id, index, make_internal(child, &key), rightmost)?))
+
+    /// Puts a cell into the part of the tree below a page. Says whether the key
+    /// was there already. `rightmost` says that no page of this level is
+    /// further right.
+    fn insert(
+        &mut self,
+        id: PageId,
+        depth: usize,
+        cell: Vec<u8>,
+        rightmost: bool,
+    ) -> Result<(bool, Option<Split>)> {
+        let page = tree_page(self.txn, id, depth)?;
+        if page.is_leaf() {
+            drop(page);
+            if let Some(found) = self.change_leaf(id, &cell)? {
+                if let Some(root) = self.remember {
+                    self.txn.remember_place(root, id, rightmost);
+                }
+                return Ok((found, None));
+            }
+            let page = self.txn.read(id)?;
+            let (index, found) = search_leaf(&page, self.key);
+            if found {
+                let old = leaf_cell(&page, index);
+                let (length, overflow) = (old.length, old.overflow());
+                drop(page);
+                free_overflow(self.txn, overflow)?;
+                self.txn.write(id)?.remove_cell(index, length);
+            }
+            let appending = rightmost && !found;
+            return Ok((found, place(self.txn, id, index, cell, appending)?));
+        }
+        let index = search_internal(&page, self.key);
+        let child = child_at(&page, index);
+        let last = index == page.cell_count();
+        drop(page);
+        let (found, split) = self.insert(child, depth + 1, cell, rightmost && last)?;
+        let Some((key, right)) = split else { return Ok((found, None)) };
+        // The child kept the lower half. Its old place now leads to the upper one.
+        set_child(self.txn.write(id)?, index, right);
+        let cell = make_internal(child, &key);
+        Ok((found, place(self.txn, id, index, cell, rightmost)?))
+    }
 }
 
 /// Puts a cell into a page, and splits the page if it is full.
@@ -617,9 +714,20 @@ fn place(
     if page.insert_cell(index, &cell, cell_length(leaf)) {
         return Ok(None);
     }
+    let appending = rightmost && index == page.cell_count();
+    if leaf && appending {
+        // The page stays as it is, and the cell begins the next one.
+        let (last, new) = (leaf_cell(page, index - 1).key, parse_leaf(&cell).key);
+        let key = separator(last, new)?;
+        let right = txn.allocate(PageKind::Leaf)?;
+        assert!(
+            txn.write(right)?.insert_cell(0, &cell, cell_length(true)),
+            "an empty page has room"
+        );
+        return Ok(Some((key, right)));
+    }
     let link = page.link();
     let mut cells = cells_of(page);
-    let appending = rightmost && index == cells.len();
     cells.insert(index, cell);
     // Rows mostly arrive in key order. Splitting in the middle would then
     // leave every page half empty for ever, so leave the left page full.

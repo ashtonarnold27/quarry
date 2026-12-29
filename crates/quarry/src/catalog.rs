@@ -283,14 +283,9 @@ impl Table {
     /// its value is left out.
     pub fn encode_row(&self, row: &[Value]) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(64);
-        match self.rowid_column {
-            Some(column) => {
-                let mut stored = row.to_vec();
-                stored[column] = Value::Null;
-                encode_record(&mut bytes, &stored);
-            }
-            None => encode_record(&mut bytes, row),
-        }
+        // The row id is the key already.
+        let stored = |(i, value)| if self.rowid_column == Some(i) { &Value::Null } else { value };
+        encode_record(&mut bytes, row.iter().enumerate().map(stored));
         bytes
     }
 
@@ -652,7 +647,7 @@ impl Catalog {
 /// Writes one entry of the catalog tree.
 fn put(txn: &mut Txn, kind: &str, name: &str, row: &[Value]) -> Result<()> {
     let mut value = Vec::new();
-    encode_record(&mut value, row);
+    encode_record(&mut value, row.iter());
     BTree { root: txn.meta.catalog }.insert(txn, &entry_key(kind, name), &value)?;
     txn.meta.schema_version = txn.meta.schema_version.wrapping_add(1);
     Ok(())

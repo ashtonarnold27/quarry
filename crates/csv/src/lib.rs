@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use quarry::decimal::Decimal;
 use quarry::sql::ast::Ident;
-use quarry::{Connection, Error, ErrorKind, Outcome, Result, Row, Type, Value, date, time};
+use quarry::{Connection, Error, ErrorKind, Result, Row, Type, Value, date, time};
 
 use read::{Cell, Record, read};
 pub use write::write;
@@ -191,12 +191,7 @@ pub fn load(connection: &mut Connection, table: &str, text: &str) -> Result<Impo
     let mut fill = || {
         connection.execute(&create)?;
         let mut insert = connection.prepare(&insert)?;
-        let mut added = 0;
-        for row in &rows {
-            if let Outcome::Changed(n) = connection.run_prepared(&mut insert, row)? {
-                added += n;
-            }
-        }
+        let added = connection.insert_all(&mut insert, &rows, &mut 0)?;
         connection.execute(&format!("ANALYZE {}; COMMIT", ident(table)))?;
         Ok(added)
     };

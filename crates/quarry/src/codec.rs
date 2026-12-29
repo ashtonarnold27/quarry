@@ -75,7 +75,7 @@ const LONG_MANTISSA: u8 = 32;
 const SHORT_TEXT: u8 = 16;
 
 /// Appends a row: the number of columns, then each value behind a tag.
-pub fn encode_record(out: &mut Vec<u8>, values: &[Value]) {
+pub fn encode_record<'a>(out: &mut Vec<u8>, values: impl ExactSizeIterator<Item = &'a Value>) {
     put_varint(out, values.len() as u64);
     for value in values {
         match value {
@@ -577,7 +577,7 @@ mod tests {
         #[test]
         fn records_read_back(row in proptest::collection::vec(any_type().prop_flat_map(value), 0..9)) {
             let mut bytes = Vec::new();
-            encode_record(&mut bytes, &row);
+            encode_record(&mut bytes, row.iter());
             prop_assert_eq!(&decode_record(&bytes).unwrap(), &row);
             let wanted: Vec<usize> = (0..row.len() + 2).step_by(2).collect();
             let mut seen = Vec::new();

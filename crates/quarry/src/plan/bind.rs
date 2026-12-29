@@ -1561,7 +1561,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Fits a value to the column that it will be stored in.
-    fn assign(&mut self, mut expr: Scalar, column: &Column, span: Span) -> Result<Scalar> {
+    pub fn assign(&mut self, mut expr: Scalar, column: &Column, span: Span) -> Result<Scalar> {
         let Column { name, ty, .. } = column;
         let found = expr.ty(&self.columns);
         let loses = [(Type::Real, Type::Decimal), (Type::Timestamp, Type::Date)];

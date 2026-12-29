@@ -72,6 +72,9 @@ pub struct Txn {
     /// The same as it is in the file.
     stored: Meta,
     changes: Option<Changes>,
+    /// The leaf where the last row went in some of the trees, by their roots,
+    /// and whether it is the last leaf. Emptied when a tree gets or loses a page.
+    places: FastMap<PageId, (PageId, bool)>,
     /// How long to wait for another writer.
     pub patience: Duration,
     hits: Cell<u64>,
@@ -102,6 +105,7 @@ impl Txn {
             meta: Meta { page_count: 1, ..Meta::default() },
             stored: Meta::default(),
             changes: None,
+            places: FastMap::default(),
             patience: Duration::ZERO,
             hits: Cell::new(0),
             misses: Cell::new(0),
@@ -197,6 +201,7 @@ impl Txn {
     /// A new page, from the free list if it has one.
     pub fn allocate(&mut self, kind: PageKind) -> Result<PageId> {
         self.changes()?;
+        self.places.clear();
         let id = if self.meta.free_list != 0 {
             let id = self.meta.free_list;
             let page = self.read(id)?;
@@ -218,9 +223,18 @@ impl Txn {
         Ok(id)
     }
 
+    pub fn place_in(&self, root: PageId) -> Option<(PageId, bool)> {
+        self.places.get(&root).copied()
+    }
+
+    pub fn remember_place(&mut self, root: PageId, leaf: PageId, is_last: bool) {
+        self.places.insert(root, (leaf, is_last));
+    }
+
     pub fn free(&mut self, id: PageId) -> Result<()> {
         let mut page = Page::new(PageKind::Free);
         page.set_link(self.meta.free_list);
+        self.places.clear();
         self.put(id, page)?;
         self.meta.free_list = id;
         self.meta.free_count = self.meta.free_count.saturating_add(1);
@@ -230,6 +244,7 @@ impl Txn {
     /// Gives up all pages from this one on, and the list of free ones. Nothing
     /// may refer to any of them.
     pub fn shrink(&mut self, page_count: u32) {
+        self.places.clear();
         self.meta.page_count = page_count;
         self.meta.free_list = 0;
         self.meta.free_count = 0;
@@ -255,6 +270,7 @@ impl Txn {
 
     /// Undoes everything since the newest savepoint, and forgets it.
     pub fn rollback_to_savepoint(&mut self) {
+        self.places.clear();
         let Some(changes) = &mut self.changes else { return };
         let Some(newest) = changes.savepoints.pop() else { return };
         for (id, before) in newest.before {

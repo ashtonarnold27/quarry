@@ -19,6 +19,9 @@ const LONGEST: usize = 64 << 20;
 
 const SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";
 
+/// How many rows are added at a time.
+const TOGETHER: usize = 1000;
+
 /// What to undo if a row is refused in the middle of a transaction.
 const MARK: &str = "\"the start of COPY\"";
 
@@ -449,6 +452,8 @@ impl Copy {
                 line: 0,
                 over: false,
             },
+            rows: Vec::new(),
+            lines: Vec::new(),
             count: 0,
         })
     }
@@ -461,6 +466,9 @@ pub struct Receiver {
     /// Whether it is part of a transaction that began before.
     nested: bool,
     state: State,
+    /// Rows that are added together soon, and the lines that they come from.
+    rows: Vec<Row>,
+    lines: Vec<u64>,
     count: u64,
 }
 
@@ -520,42 +528,74 @@ impl Receiver {
 
     fn go(&mut self, connection: &mut Connection, last: bool) -> Result<()> {
         let mut waiting = std::mem::take(&mut self.state.waiting);
-        let mut done = 0;
-        let mut row = Row::new();
+        let mut start = 0;
+        let mut read = Ok(());
         while !self.state.over {
-            let Some((cells, length)) = self.state.next(&waiting[done..], last)? else { break };
-            done += length;
-            let Some(cells) = cells else { continue };
-            let format = self.state.options.format;
-            row.clear();
-            for (i, (cell, ty)) in cells.iter().zip(&self.types).enumerate() {
-                let value = match (cell, format) {
-                    (None, _) => Ok(Value::Null),
-                    (Some(bytes), Format::Binary) => {
-                        // Short numbers do not say so.
-                        let short = *ty == Some(Type::Real) && bytes.len() == 4;
-                        read(bytes, BINARY_FORMAT, if short { 700 } else { 0 }, *ty)
+            match self.state.next(&waiting[start..], last) {
+                Ok(Some((cells, length))) => {
+                    start += length;
+                    let Some(cells) = cells else { continue };
+                    match self.state.row(&cells, &self.types) {
+                        Ok(row) => self.rows.push(row),
+                        Err(error) => read = Err(error),
                     }
-                    (Some(bytes), _) => read(bytes, TEXT_FORMAT, 0, *ty),
-                };
-                row.push(value.map_err(|error| {
-                    let message = format!("{}: {}", self.state.columns[i], error.message());
-                    self.state.wrong(&message)
-                })?);
+                    self.lines.push(self.state.line);
+                }
+                Ok(None) => break,
+                Err(error) => read = Err(error),
             }
-            connection.run_prepared(&mut self.insert, &row).map_err(|error| {
-                let message = format!("line {}: {}", self.state.line, error.message());
-                Error::new(error.kind(), message)
-            })?;
-            self.count += 1;
+            if read.is_err() {
+                break;
+            }
+            if self.rows.len() == TOGETHER {
+                self.add(connection)?;
+            }
         }
-        waiting.drain(..done);
+        waiting.drain(..start);
         self.state.waiting = waiting;
+        // A mistake in an earlier line comes first.
+        if last || read.is_err() {
+            self.add(connection)?;
+        }
+        read
+    }
+
+    /// Adds the rows that have gathered.
+    fn add(&mut self, connection: &mut Connection) -> Result<()> {
+        let mut done = 0;
+        let added = connection.insert_all(&mut self.insert, &self.rows, &mut done);
+        self.count += added.map_err(|error| match self.lines.get(done) {
+            Some(line) => Error::new(error.kind(), format!("line {line}: {}", error.message())),
+            None => error,
+        })?;
+        self.rows.clear();
+        self.lines.clear();
         Ok(())
     }
 }
 
 impl State {
+    /// The values of a line.
+    fn row(&self, cells: &Cells<'_>, types: &[Option<Type>]) -> Result<Row> {
+        let binary = self.options.format == Format::Binary;
+        let mut row = Row::with_capacity(cells.len());
+        for (i, (cell, ty)) in cells.iter().zip(types).enumerate() {
+            let value = match cell {
+                None => Ok(Value::Null),
+                Some(bytes) if binary => {
+                    // Short numbers do not say so.
+                    let short = *ty == Some(Type::Real) && bytes.len() == 4;
+                    read(bytes, BINARY_FORMAT, if short { 700 } else { 0 }, *ty)
+                }
+                Some(bytes) => read(bytes, TEXT_FORMAT, 0, *ty),
+            };
+            let wrong =
+                |error: Error| self.wrong(&format!("{}: {}", self.columns[i], error.message()));
+            row.push(value.map_err(wrong)?);
+        }
+        Ok(row)
+    }
+
     fn wrong(&self, message: &str) -> Error {
         Error::new(ErrorKind::Type, format!("line {}: {message}", self.line))
     }

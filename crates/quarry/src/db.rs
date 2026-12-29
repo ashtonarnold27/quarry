@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use crate::again::{serves_all, shape};
 use crate::catalog::{self, Catalog, Table};
 use crate::change::{Changes, Updated, check_table};
-use crate::error::{Error, ErrorKind, Result, err, fail};
+use crate::error::{Error, ErrorKind, Result, Span, err, fail};
 use crate::exec::RunOptions;
 use crate::exec::build::{Execution, Measured};
 use crate::exec::eval::Env;
@@ -396,7 +396,7 @@ impl Connection {
     pub fn prepare(&self, sql: &str) -> Result<Prepared> {
         let mut statements = parse(sql)?;
         match (statements.pop(), statements.is_empty()) {
-            (Some((statement, _)), true) => Ok(Prepared { statement, known: None }),
+            (Some((statement, _)), true) => Ok(Prepared { statement, known: None, filling: None }),
             _ => fail!(Syntax, "only a single statement can be prepared"),
         }
     }
@@ -405,14 +405,57 @@ impl Connection {
     /// and kept until the schema, the statistics or the types of the values
     /// change. It cannot take advantage of the values themselves.
     pub fn run_prepared(&mut self, prepared: &mut Prepared, params: &[Value]) -> Result<Outcome> {
-        let Prepared { statement, known } = prepared;
+        let Prepared { statement, known, filling } = prepared;
         let statement = &*statement;
+        if let Statement::Insert(insert) = statement {
+            let done = self.in_session(params, Watch::default(), |runner, session| {
+                session.atomically(|s| match Filling::of(filling, s, insert) {
+                    Some(filling) => runner.fill(s, filling, std::iter::once(params), &mut 0),
+                    None => Ok(runner.insert(s, insert)?.0),
+                })
+            });
+            return done;
+        }
         if !matches!(statement, Statement::Query(_) | Statement::Update(_) | Statement::Delete(_)) {
             return Ok(self.run(statement, params, Watch::default())?.0);
         }
         self.in_session(params, Watch::default(), |runner, session| {
             runner.run_known(session, statement, known)
         })
+    }
+
+    /// Runs a prepared `INSERT` once for each row of parameters, as a single
+    /// statement: it adds all rows or none. After an error, `done` tells how
+    /// many rows came before the one that is to blame.
+    pub fn insert_all(
+        &mut self,
+        prepared: &mut Prepared,
+        rows: &[Row],
+        done: &mut usize,
+    ) -> Result<u64> {
+        let Prepared { statement: Statement::Insert(insert), filling, .. } = prepared else {
+            fail!(Unsupported, "this is not an INSERT");
+        };
+        *done = 0;
+        let outcome = self.in_session(&[], Watch::default(), |runner, session| {
+            session.atomically(|s| {
+                if let Some(filling) = Filling::of(filling, s, insert) {
+                    return runner.fill(s, filling, rows.iter().map(Vec::as_slice), done);
+                }
+                let mut count = 0;
+                for row in rows {
+                    let runner = Runner { params: row, ..*runner };
+                    match runner.insert(s, insert)?.0 {
+                        Outcome::Changed(n) => count += n,
+                        Outcome::Rows { rows, .. } => count += rows.len() as u64,
+                        Outcome::Done(_) => {}
+                    }
+                    *done += 1;
+                }
+                Ok(Outcome::Changed(count))
+            })
+        })?;
+        Ok(if let Outcome::Changed(count) = outcome { count } else { 0 })
     }
 
     /// Runs a statement with the plan of an earlier one that was the same but
@@ -565,6 +608,76 @@ impl Connection {
 pub struct Prepared {
     statement: Statement,
     known: Option<Known>,
+    filling: Option<Filling>,
+}
+
+/// An `INSERT` with nothing but parameters and constants, ready to run.
+struct Filling {
+    /// The one that it was made for. See [`Known::catalog`].
+    catalog: Arc<Catalog>,
+    table: Arc<Table>,
+    targets: Vec<usize>,
+    /// None if the statement does more than that.
+    rows: Option<Vec<Vec<Cell>>>,
+}
+
+enum Cell {
+    Is(Value),
+    Param(usize, Span),
+}
+
+impl Filling {
+    /// The one that is known, if it still fits, or else a new one. None if the
+    /// statement has to go the long way, which also explains what is wrong.
+    fn of<'k>(known: &'k mut Option<Self>, session: &Session, insert: &Insert) -> Option<&'k Self> {
+        if !known.as_ref().is_some_and(|known| Arc::ptr_eq(&known.catalog, &session.catalog)) {
+            *known = Self::new(&session.catalog, insert);
+        }
+        known.as_ref().filter(|known| known.rows.is_some())
+    }
+
+    fn new(catalog: &Arc<Catalog>, insert: &Insert) -> Option<Self> {
+        let table = catalog.table(&insert.table).ok()?.clone();
+        let targets = insert_targets(&table, &insert.columns).ok()?;
+        let query = &insert.source;
+        let plain = insert.on_conflict.is_none()
+            && insert.returning.is_empty()
+            && query.with.is_empty()
+            && query.order_by.is_empty()
+            && query.limit.is_none()
+            && query.offset.is_none();
+        let rows = match &query.body {
+            SetExpr::Values(rows) if plain => {
+                let mut binder = Binder::new(catalog, &[]);
+                rows.iter().map(|row| Self::cells(&mut binder, &table, &targets, row)).collect()
+            }
+            _ => None,
+        };
+        Some(Self { catalog: catalog.clone(), table, targets, rows })
+    }
+
+    fn cells(
+        binder: &mut Binder,
+        table: &Table,
+        targets: &[usize],
+        row: &[Expr],
+    ) -> Option<Vec<Cell>> {
+        if row.len() != targets.len() {
+            return None;
+        }
+        let cell = |(expr, &column): (&Expr, &usize)| match &expr.kind {
+            ExprKind::Param(index) => Some(Cell::Param(*index, expr.span)),
+            ExprKind::Literal(value) => {
+                let value = Scalar::Const(value.clone());
+                match binder.assign(value, &table.columns[column], expr.span) {
+                    Ok(Scalar::Const(value)) => Some(Cell::Is(value)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        row.iter().zip(targets).map(cell).collect()
+    }
 }
 
 impl Prepared {
@@ -961,6 +1074,60 @@ impl<'a> Runner<'a> {
         RowEnv(RefCell::new(Rng::new(!self.seed)), self.now)
     }
 
+    /// Runs an `INSERT` for each of some lists of parameters. `done` counts
+    /// them, as far as it gets.
+    fn fill<'p>(
+        &self,
+        session: &mut Session,
+        filling: &Filling,
+        params: impl Iterator<Item = &'p [Value]>,
+        done: &mut usize,
+    ) -> Result<Outcome> {
+        let Filling { catalog, table, targets, rows } = filling;
+        let rows = rows.as_deref().unwrap_or_default();
+        let env = self.env();
+        let mut binder = Binder::new(catalog, &[]);
+        let mut changes = Changes::new(&mut session.txn, catalog.clone(), &env);
+        let mut count = 0;
+        let mut sources: Vec<Row> = Vec::with_capacity(rows.len());
+        for params in params {
+            // A wrong value anywhere comes before a constraint that fails.
+            for cells in rows {
+                let mut values = Vec::with_capacity(cells.len());
+                for (cell, &column) in cells.iter().zip(targets) {
+                    let column = &table.columns[column];
+                    values.push(match cell {
+                        Cell::Is(value) => value.clone(),
+                        Cell::Param(index, span) => match params.get(*index) {
+                            None => fail!(Name, "parameter ${} has no value", index + 1),
+                            Some(Value::Null) => Value::Null,
+                            Some(value)
+                                if value.type_of() == Some(column.ty) && column.size.is_none() =>
+                            {
+                                value.clone()
+                            }
+                            Some(value) => {
+                                let value = Scalar::Const(value.clone());
+                                binder.assign(value, column, *span)?.eval(&[], &env)?
+                            }
+                        },
+                    });
+                }
+                sources.push(values);
+            }
+            for values in sources.drain(..) {
+                let mut row = new_row(table, targets, values, &env)?;
+                changes.insert(table, &mut row)?;
+                count += 1;
+            }
+            *done += 1;
+        }
+        changes.finish()?;
+        let changes = std::mem::take(&mut changes.changes);
+        self.fire(session, &changes)?;
+        Ok(Outcome::Changed(count))
+    }
+
     fn insert(&self, session: &mut Session, insert: &Insert) -> Result<(Outcome, Option<Report>)> {
         let catalog = session.catalog.clone();
         let table = catalog.table(&insert.table)?.clone();
@@ -1243,6 +1410,10 @@ impl<'a> Runner<'a> {
 
 /// A row with some values, and defaults for the rest.
 fn new_row(table: &Table, targets: &[usize], values: Vec<Value>, env: &dyn Env) -> Result<Row> {
+    if targets.len() == table.columns.len() && targets.is_sorted() {
+        // Every column has a value, so none is generated.
+        return Ok(values);
+    }
     let mut row: Row = table.columns.iter().map(|c| c.default.clone()).collect();
     for (at, column) in table.columns.iter().enumerate() {
         if let Some(expr) = &column.computed_default

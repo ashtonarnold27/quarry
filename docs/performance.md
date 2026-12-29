@@ -4,27 +4,27 @@ The same SQL on the same data in Quarry and in SQLite, both in memory. The datab
 
 | Work | Quarry | SQLite | Quarry is |
 | --- | ---: | ---: | ---: |
-| Load 51,000 rows and build 8 indexes | 242.8 ms | 104.2 ms | 2.3× slower |
-| Look up one row by key | 1.3 µs | 2.2 µs | 1.8× faster |
+| Load 51,000 rows and build 8 indexes | 146.2 ms | 75.7 ms | 1.9× slower |
+| Look up one row by key | 1.2 µs | 2.2 µs | 1.9× faster |
 | Look up 13 rows by index | 4.4 µs | 3.7 µs | 1.2× slower |
-| Filter 40,000 rows | 3.0 ms | 1.7 ms | 1.7× slower |
-| Group 40,000 rows | 6.8 ms | 7.8 ms | 1.2× faster |
-| Best 10 of 40,000 | 3.3 ms | 1.5 ms | 2.3× slower |
-| Sort 40,000 rows | 24.1 ms | 15.5 ms | 1.6× slower |
+| Filter 40,000 rows | 3.0 ms | 1.9 ms | 1.6× slower |
+| Group 40,000 rows | 6.8 ms | 7.9 ms | 1.2× faster |
+| Best 10 of 40,000 | 3.3 ms | 1.6 ms | 2.1× slower |
+| Sort 40,000 rows | 17.3 ms | 13.4 ms | 1.3× slower |
 | Join four tables, a few rows | 38 µs | 22 µs | 1.7× slower |
-| Join five tables and group | 4.0 ms | 4.0 ms | 1.0× faster |
-| Join without an index | 486 µs | 204 µs | 2.4× slower |
-| Correlated subquery | 1.8 ms | 1513.5 ms | 831.9× faster |
-| NOT EXISTS | 2.9 ms | 5.0 ms | 1.7× faster |
-| Count distinct | 796 µs | 406 µs | 2.0× slower |
-| Distinct values, often repeated | 53 µs | 16 µs | 3.4× slower |
-| Window over 8,000 rows | 3.1 ms | 5.8 ms | 1.9× faster |
-| Recursive: all cities from Lisbon | 53 µs | 21 µs | 2.6× slower |
-| Look up one row by key, prepared | 0.9 µs | 0.5 µs | 2.0× slower |
-| Look up 13 rows by index, prepared | 4.1 µs | 1.8 µs | 2.2× slower |
-| Join four tables, a few rows, prepared | 37 µs | 14 µs | 2.5× slower |
-| Change 7,000 rows | 9.0 ms | 2.8 ms | 3.3× slower |
-| Commit one row to disk | 63 µs | 68 µs | 1.1× faster |
+| Join five tables and group | 5.5 ms | 5.0 ms | 1.1× slower |
+| Join without an index | 491 µs | 207 µs | 2.4× slower |
+| Correlated subquery | 1.8 ms | 1533.5 ms | 846.4× faster |
+| NOT EXISTS | 2.9 ms | 4.8 ms | 1.7× faster |
+| Count distinct | 790 µs | 399 µs | 2.0× slower |
+| Distinct values, often repeated | 53 µs | 15 µs | 3.5× slower |
+| Window over 8,000 rows | 3.0 ms | 5.9 ms | 2.0× faster |
+| Recursive: all cities from Lisbon | 55 µs | 21 µs | 2.6× slower |
+| Look up one row by key, prepared | 0.9 µs | 0.5 µs | 1.9× slower |
+| Look up 13 rows by index, prepared | 4.1 µs | 1.9 µs | 2.2× slower |
+| Join four tables, a few rows, prepared | 37 µs | 15 µs | 2.5× slower |
+| Change 7,000 rows | 7.5 ms | 2.6 ms | 2.9× slower |
+| Commit one row to disk | 56 µs | 57 µs | 1.0× faster |
 
 Repeat it with `cargo run --release -p compare --example bench`.
 
@@ -85,6 +85,8 @@ Without prepared statements (`-M simple`) every lookup arrives as a text with an
 | 4 | 69,900 | 53,400 | 1.3× faster |
 | 16 | 144,900 | 75,500 | 1.9× faster |
 
+`COPY` of a million rows with a number, a text, a real and a date takes 0.9 seconds with the commit, and 1.2 to 1.5 seconds in PostgreSQL.
+
 The scripts are in [`crates/server/bench`](../crates/server/bench). Run one with `pgbench -h 127.0.0.1 -p 5433 -n -M prepared -c 4 -f lookup.sql`.
 
 ## How to read it
@@ -116,6 +118,8 @@ Each step came from a profile, and was measured with this benchmark.
 | XXH64 for the checksums instead of a CRC-32 from tables, and page 0 in the log only if it changed | A payment in memory: 28 µs to 14 µs, 16 clients that write: 1.7 times as many commits |
 | Plan small queries with less memory traffic: fewer copies of names, columns and expressions | One row by key: 8.9 µs to 6.9 µs |
 | Keep the plan of a text for the next one like it | One row by key: 6.9 µs to 1.3 µs, a join of four tables: 110 µs to 38 µs |
+| Look for the place of a row next to the one before, and add rows of one `COPY` as one statement | A million rows through `COPY`: 2.1 s to 0.9 s |
+| Run a prepared `INSERT` without binding it again | One row: 1.7 µs to 0.5 µs |
 | Share a sync between commits | Four clients that write: 1.7 times as many commits as one |
 
 ## What would help most

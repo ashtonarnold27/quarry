@@ -31,6 +31,8 @@ Mistakes that this found, all of them in queries that looked too odd to write a 
 
 A connection [keeps plans](decisions/0012-plans-that-come-back.md) for statements that differ only in their values. [Another test](../crates/quarry/tests/again.rs) sends 7,000 such statements to two databases, one of which plans each from the start, and compares results and errors.
 
+A prepared `INSERT` takes a shorter way too, and [a test](../crates/quarry/tests/fill.rs) checks with random values, right and wrong ones, that it stores the same rows and gives the same errors as the text.
+
 ## SQLite's own tests
 
 SQLite has a collection of tests that hold for any SQL database: sqllogictest. Its answers were checked in SQLite, PostgreSQL, MySQL, SQL Server and Oracle. A copy is [on Maven Central](https://central.sonatype.com/artifact/net.hydromatic/sql-logic-test), with 622 files, 211,000 statements and 5.7 million queries.
