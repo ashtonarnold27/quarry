@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 quarry = { path = "crates/quarry" }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

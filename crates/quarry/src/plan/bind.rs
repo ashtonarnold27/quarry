@@ -192,20 +192,20 @@ impl<'a> Binder<'a> {
         let scope = Scope { outer, ..Scope::default() };
         let width = rows[0].len();
         let mut bound = Vec::new();
-        let mut types = vec![None; width];
         for row in rows {
             if row.len() != width {
                 let span = row[0].span;
                 return Err(err!(Type, "this row has {} values, not {width}", row.len()).at(span));
             }
             let mut scalars = Vec::new();
-            for (expr, ty) in row.iter().zip(&mut types) {
-                let scalar = self.expr(expr, &scope, &mut Calls::none("VALUES"))?;
-                *ty = unify(*ty, scalar.ty(&self.columns)).map_err(|e| e.at(expr.span))?;
-                scalars.push(scalar);
+            for expr in row {
+                scalars.push(self.expr(expr, &scope, &mut Calls::none("VALUES"))?);
             }
             bound.push(scalars);
         }
+        let column = |i: usize| bound.iter().zip(rows).map(move |(b, r)| (&b[i], r[i].span));
+        let types: Vec<_> =
+            (0..width).map(|i| self.shared_type(column(i))).collect::<Result<_>>()?;
         for row in &mut bound {
             for (scalar, ty) in row.iter_mut().zip(&types) {
                 if let Some(ty) = ty {
@@ -326,6 +326,7 @@ impl<'a> Binder<'a> {
             spans.resize(items.len(), span);
         }
 
+        let own = plan.columns();
         let mut groups: Vec<(ColId, Scalar)> = Vec::new();
         for expr in &select.group_by {
             let group = match ordinal(expr, items.len(), "GROUP BY")? {
@@ -336,7 +337,7 @@ impl<'a> Binder<'a> {
                 return Err(err!(Name, "GROUP BY cannot contain an aggregate").at(expr.span));
             }
             if !groups.iter().any(|(_, g)| *g == group) {
-                groups.push((self.column_for(&group, &expr.to_string()), group));
+                groups.push((self.column_for(&group, &own, &expr.to_string()), group));
             }
         }
         calls.place = "HAVING";
@@ -348,8 +349,16 @@ impl<'a> Binder<'a> {
         calls.windows = windows;
         calls.place = "ORDER BY";
         let mut keys = Vec::new();
+        // Keys that name a selected column, by its place.
+        let mut selected = Vec::new();
         for item in order_by {
-            keys.push(sort_key(self.order_expr(&item.expr, &scope, &items, &mut calls)?, item));
+            let place = selected_item(&item.expr, &items)?;
+            let expr = match place {
+                Some(_) => Scalar::default(),
+                None => self.expr(&item.expr, &scope, &mut calls)?,
+            };
+            keys.push(sort_key(expr, item));
+            selected.push(place);
         }
 
         let aggregates = calls.aggregates.unwrap_or_default();
@@ -383,13 +392,14 @@ impl<'a> Binder<'a> {
             plan = Logical::Window { input: Box::new(plan), calls: windows };
         }
 
+        let own = plan.columns();
         let mut exprs: Vec<(ColId, Scalar)> = Vec::new();
         let mut outputs = Vec::new();
         for (name, expr) in items {
             let id = match exprs.iter().find(|(_, e)| *e == expr) {
                 Some((id, _)) => *id,
                 None => {
-                    let id = self.column_for(&expr, &name);
+                    let id = self.column_for(&expr, &own, &name);
                     exprs.push((id, expr));
                     id
                 }
@@ -399,7 +409,11 @@ impl<'a> Binder<'a> {
         let shown = exprs.len();
         // Sort by the output columns, and by extra ones where those are not
         // enough.
-        for (key, item) in keys.iter_mut().zip(order_by) {
+        for ((key, item), place) in keys.iter_mut().zip(order_by).zip(selected) {
+            if let Some(i) = place {
+                key.expr = Scalar::Column(outputs[i].1);
+                continue;
+            }
             let expr = std::mem::take(&mut key.expr);
             let id = match exprs.iter().find(|(_, e)| *e == expr) {
                 Some((id, _)) => *id,
@@ -408,7 +422,7 @@ impl<'a> Binder<'a> {
                     return Err(error.at(item.expr.span));
                 }
                 None => {
-                    let id = self.column_for(&expr, &item.expr.to_string());
+                    let id = self.column_for(&expr, &own, &item.expr.to_string());
                     exprs.push((id, expr));
                     id
                 }
@@ -432,10 +446,12 @@ impl<'a> Binder<'a> {
         Ok(BoundQuery { plan, outputs })
     }
 
-    /// The id for the result of an expression. A plain column keeps its own.
-    fn column_for(&mut self, expr: &Scalar, name: &str) -> ColId {
+    /// The id for the result of an expression. A plain column of the input keeps
+    /// its own. One of an outer query must not, or it would seem to come from
+    /// in here.
+    fn column_for(&mut self, expr: &Scalar, own: &[ColId], name: &str) -> ColId {
         match expr {
-            Scalar::Column(id) => *id,
+            Scalar::Column(id) if own.contains(id) => *id,
             _ => {
                 let ty = expr.ty(&self.columns);
                 self.columns.add(name, ty)
@@ -492,24 +508,6 @@ impl<'a> Binder<'a> {
     }
 
     /// `ORDER BY` sees names given in `SELECT` first, and then input columns.
-    fn order_expr(
-        &mut self,
-        expr: &Expr,
-        scope: &Scope,
-        items: &[(String, Scalar)],
-        calls: &mut Calls,
-    ) -> Result<Scalar> {
-        if let Some(i) = ordinal(expr, items.len(), "ORDER BY")? {
-            return Ok(items[i].1.clone());
-        }
-        if let ExprKind::Column { table: None, name } = &expr.kind
-            && let Some((_, item)) = items.iter().find(|(n, _)| *n == name.name)
-        {
-            return Ok(item.clone());
-        }
-        self.expr(expr, scope, calls)
-    }
-
     /// Rewrites an expression over input rows to one over groups.
     fn regroup(
         &mut self,
@@ -1104,6 +1102,22 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// The one type for all of these. A quoted text can stand for a date here
+    /// too, if there is a real date among them.
+    fn shared_type<'s>(
+        &self,
+        exprs: impl Iterator<Item = (&'s Scalar, Span)> + Clone,
+    ) -> Result<Option<Type>> {
+        let dated = exprs.clone().any(|(e, _)| e.ty(&self.columns) == Some(Type::Date));
+        let mut shared = None;
+        for (expr, span) in exprs {
+            if !(dated && matches!(expr, Scalar::Const(Value::Text(_)))) {
+                shared = unify(shared, expr.ty(&self.columns)).map_err(|e| e.at(span))?;
+            }
+        }
+        Ok(shared)
+    }
+
     fn expr(&mut self, expr: &Expr, scope: &Scope, calls: &mut Calls) -> Result<Scalar> {
         // Errors about types point at the innermost expression that has a
         // place in the text.
@@ -1205,7 +1219,7 @@ impl<'a> Binder<'a> {
                 let (plan, id) = match wanted {
                     Scalar::Column(id) => (plan, id),
                     converted => {
-                        let id = self.column_for(&converted, "value");
+                        let id = self.column_for(&converted, &[], "value");
                         let exprs = vec![(id, converted)];
                         (Logical::Project { input: Box::new(plan), exprs }, id)
                     }
@@ -1286,7 +1300,6 @@ impl<'a> Binder<'a> {
             None => None,
         };
         let mut bound = Vec::new();
-        let mut ty = None;
         for (when, then) in branches {
             let condition = match &operand {
                 Some(operand) => {
@@ -1297,18 +1310,15 @@ impl<'a> Binder<'a> {
                 None => self.condition(when, scope, calls)?,
             };
             let result = self.expr(then, scope, calls)?;
-            ty = unify(ty, result.ty(&self.columns)).map_err(|e| e.at(then.span))?;
             bound.push((condition, result));
         }
+        let last = otherwise.map(|expr| expr.span).unwrap_or_default();
         let mut otherwise = match otherwise {
-            Some(expr) => {
-                let result = self.expr(expr, scope, calls)?;
-                ty = unify(ty, result.ty(&self.columns)).map_err(|e| e.at(expr.span))?;
-                result
-            }
+            Some(expr) => self.expr(expr, scope, calls)?,
             None => Scalar::Const(Value::Null),
         };
-        if let Some(ty) = ty {
+        let results = bound.iter().zip(branches).map(|((_, r), (_, then))| (r, then.span));
+        if let Some(ty) = self.shared_type(results.chain([(&otherwise, last)]))? {
             for (_, result) in &mut bound {
                 *result = coerce(std::mem::take(result), ty, &self.columns)?;
             }
@@ -1361,17 +1371,12 @@ impl<'a> Binder<'a> {
             fail!(Type, "{name}() takes {count} arguments, not {given}");
         }
         let mut args = Vec::new();
-        let mut shared = None;
         for expr in &call.args {
             args.push(self.expr(expr, scope, calls)?);
         }
         let wanted = |i: usize| signature.args[i.min(most - 1)];
-        for (i, arg) in args.iter().enumerate() {
-            if wanted(i) == Arg::Any {
-                let ty = arg.ty(&self.columns);
-                shared = unify(shared, ty).map_err(|e| e.at(call.args[i].span))?;
-            }
-        }
+        let any = args.iter().zip(&call.args).enumerate().filter(|(i, _)| wanted(*i) == Arg::Any);
+        let shared = self.shared_type(any.map(|(_, (arg, expr))| (arg, expr.span)))?;
         for (i, arg) in args.iter_mut().enumerate() {
             let ty = match wanted(i) {
                 Arg::Is(ty) => Some(ty),
@@ -1751,6 +1756,14 @@ fn lookup(scope: &Scope, table: Option<&Ident>, name: &Ident) -> Result<ColId> {
         scope.sources.iter().flat_map(|s| &s.columns).map(|(n, _)| n.as_str()).collect();
     let error = err!(Name, "there is no column {name}").at(name.span);
     Err(suggest(error, &name.name, &names))
+}
+
+/// The selected column that an `ORDER BY` key names, if it does.
+fn selected_item(key: &Expr, items: &[(String, Scalar)]) -> Result<Option<usize>> {
+    if let ExprKind::Column { table: None, name } = &key.kind {
+        return Ok(items.iter().position(|(n, _)| *n == name.name));
+    }
+    ordinal(key, items.len(), "ORDER BY")
 }
 
 /// Whether a query reads from a table of this name.

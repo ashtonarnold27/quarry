@@ -38,7 +38,7 @@ impl<'a> Execution<'a> {
         let mut builder = Builder {
             plan,
             params: Vec::new(),
-            states: plan.subplans.iter().map(|_| None).collect(),
+            states: Vec::new(),
             first: Vec::new(),
             measure: options.clock.is_some(),
         };
@@ -50,8 +50,7 @@ impl<'a> Execution<'a> {
         let root = builder.build(&plan.root, &mut 0);
         let slots = positions(outputs, &plan.root.columns);
         let mut ctx = Ctx::new(txn, options, next);
-        ctx.subplans =
-            builder.states.into_iter().map(|s| RefCell::new(s.unwrap_or_default())).collect();
+        ctx.subplans = builder.states.into_iter().map(RefCell::new).collect();
         txn.watch(options.trace > 0);
         Self { ctx, root, slots }
     }
@@ -71,18 +70,6 @@ pub fn count(plan: &Plan) -> usize {
     1 + plan.inputs().into_iter().map(count).sum::<usize>()
 }
 
-impl Default for SubPlanState {
-    fn default() -> Self {
-        Self {
-            kind: SubPlanKind::Exists,
-            params: Vec::new(),
-            operator: None,
-            slot: 0,
-            cache: Default::default(),
-        }
-    }
-}
-
 fn positions(wanted: &[ColId], layout: &[ColId]) -> Vec<usize> {
     let place = |id: &ColId| layout.iter().position(|other| other == id);
     wanted.iter().map(|id| place(id).expect("the planner keeps needed columns")).collect()
@@ -92,7 +79,8 @@ struct Builder<'p> {
     plan: &'p QueryPlan,
     /// The outer columns that the subquery being built depends on.
     params: Vec<ColId>,
-    states: Vec<Option<SubPlanState>>,
+    /// One for each place where a subquery is used.
+    states: Vec<SubPlanState>,
     /// The number of the first operator of each subquery.
     first: Vec<usize>,
     measure: bool,
@@ -311,8 +299,7 @@ impl Builder<'_> {
             Scalar::Column(id) => *part = self.place(*id, layout),
             Scalar::Subquery(subquery) => {
                 let index = subquery.index.expect("every subquery was planned");
-                self.subplan(index, layout);
-                *part = Scalar::SubPlan(index);
+                *part = Scalar::SubPlan(self.subplan(index, layout));
             }
             _ => {}
         });
@@ -329,8 +316,10 @@ impl Builder<'_> {
         }))
     }
 
-    /// Builds a subquery. `layout` is the row of the query around it.
-    fn subplan(&mut self, index: usize, layout: &[ColId]) {
+    /// Builds a subquery. `layout` is the row of the query around it. The
+    /// planner may repeat a condition where rows look different, so each use
+    /// finds its parameters by itself.
+    fn subplan(&mut self, index: usize, layout: &[ColId]) -> usize {
         let subplan = &self.plan.subplans[index];
         let kind = match &subplan.kind {
             SubqueryKind::Scalar => SubPlanKind::Scalar,
@@ -342,8 +331,8 @@ impl Builder<'_> {
         let operator = Some(self.build(&subplan.plan, &mut self.first[index].clone()));
         self.params = outer;
         let slot = subplan.column.map_or(0, |id| positions(&[id], &subplan.plan.columns)[0]);
-        self.states[index] =
-            Some(SubPlanState { kind, params, operator, slot, cache: Default::default() });
+        self.states.push(SubPlanState { kind, params, operator, slot, cache: Default::default() });
+        self.states.len() - 1
     }
 }
 

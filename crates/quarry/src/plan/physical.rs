@@ -1578,7 +1578,7 @@ impl JoinGraph<'_> {
             let new = uses & !left != 0 && uses & !right != 0;
             // A condition on one table that could not be pushed down runs with
             // the first join of that table.
-            let alone = left == *uses || right == *uses;
+            let alone = uses.count_ones() == 1 && (left == *uses || right == *uses);
             if uses & !(left | right) == 0 && (new || alone) {
                 on.push(condition.clone());
             }

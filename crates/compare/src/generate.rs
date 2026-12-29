@@ -1,0 +1,496 @@
+//! Random tables, queries and changes, in the SQL that both engines share.
+//!
+//! Every query has one right answer: `LIMIT` comes only with a complete order,
+//! and numbers are such that sums do not depend on the order of rows.
+
+use quarry::util::Rng;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ty {
+    Int,
+    Real,
+    Text,
+    Date,
+}
+
+const TYPES: [Ty; 4] = [Ty::Int, Ty::Real, Ty::Text, Ty::Date];
+const COLUMNS: [(&str, Ty); 6] = [
+    ("id", Ty::Int),
+    ("k", Ty::Int),
+    ("n", Ty::Int),
+    ("r", Ty::Real),
+    ("s", Ty::Text),
+    ("d", Ty::Date),
+];
+const WORDS: [&str; 8] = ["", "a", "ab", "abc", "b", "Ba", "c_d", "x%y"];
+
+pub const TABLES: [&str; 3] = ["t", "u", "v"];
+
+type Scope = Vec<(String, Ty)>;
+
+pub struct Generator {
+    rng: Rng,
+    alias: usize,
+}
+
+pub struct Query {
+    pub sql: String,
+    /// The columns that the result is ordered by.
+    pub sorted_by: Vec<usize>,
+}
+
+impl Generator {
+    pub fn new(seed: u64) -> Self {
+        Self { rng: Rng::new(seed), alias: 0 }
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.rng.next_u64() % n as u64) as usize
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+
+    fn literal(&mut self, ty: Ty) -> String {
+        match ty {
+            Ty::Int => (self.below(12) as i64 - 2).to_string(),
+            Ty::Real => format!("{:?}", self.below(24) as f64 / 4.0 - 1.0),
+            Ty::Text => format!("'{}'", self.pick(&WORDS)),
+            Ty::Date => format!("'2024-0{}-1{}'", 1 + self.below(3), self.below(4)),
+        }
+    }
+
+    fn value(&mut self, ty: Ty) -> String {
+        if self.chance(15) { "NULL".into() } else { self.literal(ty) }
+    }
+
+    fn rows(&mut self, count: usize, first_id: usize) -> String {
+        let mut rows = Vec::new();
+        for i in 0..count {
+            let mut row = vec![(first_id + i).to_string()];
+            row.extend(COLUMNS[1..].iter().map(|(_, ty)| self.value(*ty)));
+            rows.push(format!("({})", row.join(", ")));
+        }
+        rows.join(", ")
+    }
+
+    /// Statements that make three tables with rows and some indexes.
+    pub fn setup(&mut self) -> Vec<String> {
+        let mut statements = Vec::new();
+        for table in TABLES {
+            statements.push(format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER, r REAL, s TEXT, d DATE)"
+            ));
+            let count = self.pick(&[0, 3, 10, 25, 40, 60]);
+            if count > 0 {
+                let rows = self.rows(count, 1);
+                statements.push(format!("INSERT INTO {table} VALUES {rows}"));
+            }
+            for i in 0..self.below(4) {
+                let first = self.pick(&["k", "n", "r", "s", "d"]);
+                let second = self.pick(&["", "", ", id", ", k", ", s"]);
+                let second = if second.ends_with(first) { "" } else { second };
+                statements.push(format!("CREATE INDEX {table}_{i} ON {table} ({first}{second})"));
+            }
+        }
+        if self.chance(70) {
+            statements.push("ANALYZE".into());
+        }
+        statements
+    }
+
+    fn column(&mut self, ty: Ty, scope: &Scope) -> Option<String> {
+        let fitting: Vec<_> = scope.iter().filter(|(_, t)| *t == ty).collect();
+        // Inner tables come last, and should be used most.
+        let at = self.below(fitting.len().max(1)).max(self.below(fitting.len().max(1)));
+        fitting.get(at).map(|(name, _)| name.clone())
+    }
+
+    fn atom(&mut self, ty: Ty, scope: &Scope) -> String {
+        if self.chance(75)
+            && let Some(column) = self.column(ty, scope)
+        {
+            return column;
+        }
+        self.literal(ty)
+    }
+
+    pub fn expr(&mut self, ty: Ty, scope: &Scope, depth: usize) -> String {
+        if depth == 0 || self.chance(45) {
+            return self.atom(ty, scope);
+        }
+        let d = depth - 1;
+        if ty == Ty::Date {
+            // Two date literals would just be two texts.
+            return match self.column(ty, scope) {
+                Some(column) if self.chance(50) => {
+                    format!("coalesce({}, {column})", self.literal(ty))
+                }
+                Some(column) => column,
+                None => self.literal(ty),
+            };
+        }
+        if self.chance(15) {
+            let condition = self.condition(scope, d);
+            let (a, b) = (self.expr(ty, scope, d), self.expr(ty, scope, d));
+            return format!("CASE WHEN {condition} THEN {a} ELSE {b} END");
+        }
+        if self.chance(15) {
+            let (a, b) = (self.expr(ty, scope, d), self.expr(ty, scope, d));
+            let function =
+                if ty == Ty::Date { "coalesce" } else { self.pick(&["coalesce", "nullif"]) };
+            return format!("{function}({a}, {b})");
+        }
+        if self.chance(6) {
+            return self.scalar_subquery(ty, scope, d);
+        }
+        match ty {
+            Ty::Int => match self.below(5) {
+                0 => format!("length({})", self.expr(Ty::Text, scope, d)),
+                1 => format!("abs({})", self.expr(Ty::Int, scope, d)),
+                2 => {
+                    let (a, op) = (self.expr(Ty::Int, scope, d), self.pick(&["/", "%"]));
+                    format!("({a} {op} {})", 2 + self.below(4))
+                }
+                _ => {
+                    let op = self.pick(&["+", "-", "*"]);
+                    format!("({} {op} {})", self.expr(Ty::Int, scope, d), self.atom(Ty::Int, scope))
+                }
+            },
+            Ty::Real => {
+                let other = self.pick(&[Ty::Int, Ty::Real]);
+                let op = self.pick(&["+", "-"]);
+                format!("({} {op} {})", self.expr(Ty::Real, scope, d), self.expr(other, scope, d))
+            }
+            Ty::Text => match self.below(3) {
+                0 => format!("upper({})", self.expr(Ty::Text, scope, d)),
+                1 => format!("lower({})", self.expr(Ty::Text, scope, d)),
+                _ => format!(
+                    "({} || {})",
+                    self.expr(Ty::Text, scope, d),
+                    self.expr(Ty::Text, scope, d)
+                ),
+            },
+            Ty::Date => unreachable!("dates were handled above"),
+        }
+    }
+
+    /// Both sides of a comparison. One of them is a column where that is
+    /// possible, because two date literals would just be two texts.
+    fn pair(&mut self, scope: &Scope, depth: usize) -> (String, String) {
+        let ty = self.pick(&TYPES);
+        let left = match self.column(ty, scope) {
+            Some(column) if ty == Ty::Date || self.chance(60) => column,
+            _ => self.expr(Ty::Int, scope, depth),
+        };
+        let ty = scope.iter().find(|(name, _)| *name == left).map_or(Ty::Int, |(_, ty)| *ty);
+        (left, self.expr(ty, scope, depth))
+    }
+
+    pub fn condition(&mut self, scope: &Scope, depth: usize) -> String {
+        let d = depth.saturating_sub(1);
+        if depth > 0 && self.chance(35) {
+            let (a, b) = (self.condition(scope, d), self.condition(scope, d));
+            return match self.below(5) {
+                0 | 1 => format!("({a} AND {b})"),
+                2 | 3 => format!("({a} OR {b})"),
+                _ => format!("NOT ({a})"),
+            };
+        }
+        let not = if self.chance(30) { "NOT " } else { "" };
+        match self.below(if depth > 0 { 9 } else { 6 }) {
+            0..=2 => {
+                let (a, b) = self.pair(scope, d);
+                format!("{a} {} {b}", self.pick(&["=", "=", "=", "<>", "<", "<=", ">", ">="]))
+            }
+            3 => {
+                let ty = self.pick(&TYPES);
+                format!("{} IS {not}NULL", self.atom(ty, scope))
+            }
+            4 => {
+                let text = self.expr(Ty::Text, scope, d);
+                let pattern = self.pick(&["a%", "%b", "%a%", "_", "ab", "%", "", "c_d", "B%"]);
+                format!("{text} {not}LIKE '{pattern}'")
+            }
+            5 => {
+                let (a, low) = self.pair(scope, 0);
+                if self.chance(50) {
+                    // The same type again, by asking for the same column.
+                    format!("{a} {not}BETWEEN {low} AND {low}")
+                } else {
+                    let ints: Vec<_> =
+                        (0..1 + self.below(3)).map(|_| self.value(Ty::Int)).collect();
+                    format!("{} {not}IN ({})", self.atom(Ty::Int, scope), ints.join(", "))
+                }
+            }
+            6 => {
+                let (from, inner) = self.from(scope, 1);
+                let condition = self.condition(&inner, d);
+                format!("{not}EXISTS (SELECT 1 FROM {from} WHERE {condition})")
+            }
+            7 => {
+                let (from, inner) = self.from(scope, 1);
+                let ty = self.pick(&[Ty::Int, Ty::Text]);
+                let column = self.column(ty, &inner).expect("every table has all types");
+                let outer = self.expr(ty, scope, d);
+                let condition = self.condition(&inner, d);
+                format!("{outer} {not}IN (SELECT {column} FROM {from} WHERE {condition})")
+            }
+            _ => {
+                let ty = self.pick(&[Ty::Int, Ty::Real]);
+                let op = self.pick(&["=", "<", ">="]);
+                let subquery = self.scalar_subquery(ty, scope, d);
+                format!("{} {op} {subquery}", self.expr(ty, scope, d))
+            }
+        }
+    }
+
+    fn aggregate(&mut self, ty: Ty, scope: &Scope, depth: usize) -> String {
+        let arg = self.expr(ty, scope, depth);
+        let distinct = if self.chance(20) { "DISTINCT " } else { "" };
+        match ty {
+            Ty::Int if self.chance(25) => "count(*)".into(),
+            Ty::Int if self.chance(30) => {
+                let other = self.pick(&TYPES);
+                let arg = self.expr(other, scope, depth);
+                format!("count({distinct}{arg})")
+            }
+            Ty::Int => format!("{}({distinct}{arg})", self.pick(&["sum", "min", "max"])),
+            Ty::Real if self.chance(40) => {
+                let arg = self.expr(Ty::Int, scope, depth);
+                format!("avg({distinct}{arg})")
+            }
+            Ty::Real => format!("{}({distinct}{arg})", self.pick(&["sum", "min", "max", "avg"])),
+            // A lone literal would be text here and a date there.
+            Ty::Date => match self.column(Ty::Date, scope) {
+                Some(column) => format!("{}({column})", self.pick(&["min", "max"])),
+                None => "count(*)".into(),
+            },
+            Ty::Text => format!("{}({arg})", self.pick(&["min", "max"])),
+        }
+    }
+
+    /// One row and one value, whatever the tables hold.
+    fn scalar_subquery(&mut self, ty: Ty, scope: &Scope, depth: usize) -> String {
+        let (from, inner) = self.from(scope, 1);
+        // Only the own tables: an aggregate over outer columns would belong to
+        // the outer query.
+        let own: Scope = inner[scope.len()..].to_vec();
+        let aggregate = self.aggregate(ty, &own, 0);
+        let filter = if self.chance(80) {
+            format!(" WHERE {}", self.condition(&inner, depth))
+        } else {
+            String::new()
+        };
+        format!("(SELECT {aggregate} FROM {from}{filter})")
+    }
+
+    fn source(&mut self, depth: usize) -> (String, Scope) {
+        self.alias += 1;
+        let alias = format!("{}{}", self.pick(&["a", "b", "c"]), self.alias);
+        if depth > 0 && self.chance(18) {
+            let (select, types) = self.select(depth - 1);
+            let scope = types.iter().enumerate().map(|(i, ty)| (format!("{alias}.c{i}"), *ty));
+            let mut scope: Scope = scope.collect();
+            // Every scope has every type, so that nothing else must check.
+            let (_, extra) = self.source(0);
+            let table = self.pick(&TABLES);
+            let other = extra[0].0.split('.').next().expect("it is qualified").to_owned();
+            scope.extend(extra);
+            return (format!("({select}) AS {alias} CROSS JOIN {table} AS {other}"), scope);
+        }
+        let table = self.pick(&TABLES);
+        let scope = COLUMNS.iter().map(|(name, ty)| (format!("{alias}.{name}"), *ty)).collect();
+        (format!("{table} AS {alias}"), scope)
+    }
+
+    /// Tables with joins. The scope begins with the outer one.
+    fn from(&mut self, outer: &Scope, most: usize) -> (String, Scope) {
+        let depth = most.saturating_sub(1);
+        let (mut from, own) = self.source(depth);
+        let mut scope = outer.clone();
+        scope.extend(own.clone());
+        let mut inside = own;
+        for _ in 1..1 + self.below(most) {
+            let (source, columns) = self.source(0);
+            let simple = columns[1 + self.below(2)].0.clone();
+            inside.extend(columns.clone());
+            scope.extend(columns);
+            let kind = self.pick(&[
+                "JOIN",
+                "JOIN",
+                "JOIN",
+                "LEFT JOIN",
+                "LEFT JOIN",
+                "FULL JOIN",
+                "RIGHT JOIN",
+            ]);
+            let condition = match self.below(5) {
+                0 => self.condition(&inside, 1),
+                1 => {
+                    let other = self.column(Ty::Int, &inside).expect("ids are there");
+                    format!("{simple} = {other} AND {}", self.condition(&inside, 0))
+                }
+                _ => {
+                    let other = self.column(Ty::Int, &inside).expect("ids are there");
+                    format!("{simple} = {other}")
+                }
+            };
+            from = format!("{from} {kind} {source} ON {condition}");
+        }
+        (from, scope)
+    }
+
+    fn window(&mut self, scope: &Scope) -> String {
+        let partition = match self.below(3) {
+            0 => String::new(),
+            _ => format!("PARTITION BY {} ", self.atom(Ty::Int, scope)),
+        };
+        let order = self.column(Ty::Int, scope).expect("ids are there");
+        let direction = self.pick(&["", " DESC"]);
+        let arg = self.column(Ty::Int, scope).expect("ids are there");
+        let call = match self.below(6) {
+            0 => "rank()".into(),
+            1 => "dense_rank()".into(),
+            2 => "count(*)".into(),
+            _ => format!("{}({arg})", self.pick(&["sum", "min", "max"])),
+        };
+        let order = if call.contains("rank") || self.chance(60) {
+            format!("ORDER BY {order}{direction}")
+        } else {
+            String::new()
+        };
+        format!("{call} OVER ({partition}{order})")
+    }
+
+    /// A `SELECT` whose columns are named `c0`, `c1` and so on.
+    fn select(&mut self, depth: usize) -> (String, Vec<Ty>) {
+        let most = 1 + self.below(depth + 2);
+        let (from, scope) = self.from(&Vec::new(), most);
+        let filter = if self.chance(75) {
+            format!(" WHERE {}", self.condition(&scope, depth + 1))
+        } else {
+            String::new()
+        };
+        let width = 1 + self.below(4);
+        let types: Vec<_> = (0..width).map(|_| self.pick(&TYPES)).collect();
+        let mut exprs = Vec::new();
+        let mut tail = String::new();
+        if self.chance(35) {
+            let mut keys = Vec::new();
+            for ty in &types {
+                // Without a group key even no rows make one group.
+                if self.chance(50)
+                    && let Some(column) = self.column(*ty, &scope)
+                {
+                    let key = match ty {
+                        Ty::Int if self.chance(20) => format!("({column} % 3)"),
+                        _ => column,
+                    };
+                    exprs.push(key.clone());
+                    keys.push(key);
+                } else {
+                    exprs.push(self.aggregate(*ty, &scope, 1));
+                }
+            }
+            if !keys.is_empty() {
+                tail = format!(" GROUP BY {}", keys.join(", "));
+            }
+            if self.chance(30) {
+                let ty = self.pick(&[Ty::Int, Ty::Real]);
+                let aggregate = self.aggregate(ty, &scope, 0);
+                let op = self.pick(&["<", ">", "<>"]);
+                tail += &format!(" HAVING {aggregate} {op} {}", self.literal(ty));
+            }
+        } else {
+            for ty in &types {
+                let expr = match ty {
+                    Ty::Int if self.chance(12) => self.window(&scope),
+                    Ty::Date => self.column(Ty::Date, &scope).expect("every scope has dates"),
+                    _ => self.expr(*ty, &scope, depth.min(2)),
+                };
+                exprs.push(expr);
+            }
+        }
+        // A date that comes from an aggregate that fell back to a count.
+        let distinct = if self.chance(15) { "DISTINCT " } else { "" };
+        let list: Vec<_> = exprs.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
+        (format!("SELECT {distinct}{} FROM {from}{filter}{tail}", list.join(", ")), types)
+    }
+
+    pub fn query(&mut self) -> Query {
+        let depth = self.below(3);
+        let (mut sql, types) = self.select(depth);
+        if self.chance(12) {
+            // The other side needs the same types, so it is a plain one.
+            let (from, scope) = self.from(&Vec::new(), 2);
+            let columns: Vec<_> = types
+                .iter()
+                .map(|ty| self.column(*ty, &scope).expect("every scope has every type"))
+                .collect();
+            let op = self.pick(&["UNION", "UNION ALL", "INTERSECT", "EXCEPT"]);
+            let condition = self.condition(&scope, 1);
+            sql = format!("{sql} {op} SELECT {} FROM {from} WHERE {condition}", columns.join(", "));
+        }
+        let mut sorted_by = Vec::new();
+        if self.chance(50) {
+            let mut left: Vec<_> = (0..types.len()).collect();
+            let complete = self.chance(50);
+            let count = if complete { types.len() } else { 1 + self.below(types.len()) };
+            for _ in 0..count {
+                sorted_by.push(left.swap_remove(self.below(left.len())));
+            }
+            let keys: Vec<_> = sorted_by
+                .iter()
+                .map(|i| {
+                    let nulls = self.pick(&["", "", "", " NULLS FIRST", " NULLS LAST"]);
+                    format!("c{i}{}{nulls}", self.pick(&["", " DESC"]))
+                })
+                .collect();
+            sql += &format!(" ORDER BY {}", keys.join(", "));
+            if complete && self.chance(60) {
+                sql += &format!(" LIMIT {}", self.below(12));
+                if self.chance(40) {
+                    sql += &format!(" OFFSET {}", self.below(6));
+                }
+            }
+        }
+        Query { sql, sorted_by }
+    }
+
+    /// A statement that changes one table.
+    pub fn change(&mut self) -> String {
+        let table = self.pick(&TABLES);
+        let scope: Scope = COLUMNS.iter().map(|(name, ty)| ((*name).into(), *ty)).collect();
+        match self.below(6) {
+            0 | 1 => {
+                let (count, first) = (1 + self.below(20), self.below(250));
+                format!("INSERT INTO {table} VALUES {}", self.rows(count, first))
+            }
+            2 => {
+                let (count, first) = (1 + self.below(20), self.below(250));
+                format!(
+                    "INSERT INTO {table} VALUES {} ON CONFLICT (id) DO UPDATE SET n = excluded.n, s = {table}.s || excluded.s",
+                    self.rows(count, first)
+                )
+            }
+            3 => {
+                let condition = self.condition(&scope, 1);
+                format!("DELETE FROM {table} WHERE {condition} AND id % 3 = {}", self.below(3))
+            }
+            4 => {
+                let (first, second) =
+                    (self.expr(Ty::Int, &scope, 1), self.expr(Ty::Text, &scope, 0));
+                let condition = self.condition(&scope, 2);
+                format!("UPDATE {table} SET k = {first}, s = {second} WHERE {condition}")
+            }
+            // Ids change places. From above, since SQLite checks row by row.
+            _ => format!("UPDATE {table} SET id = -id WHERE id > {}", self.below(200)),
+        }
+    }
+}
