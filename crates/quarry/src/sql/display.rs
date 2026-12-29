@@ -121,6 +121,7 @@ impl Display for Expr {
                 expr.within(f, OPERAND)?;
                 write!(f, " {}IN ({query})", not(*negated))
             }
+            ExprKind::Row(values) => write!(f, "({})", commas(values)),
             ExprKind::Exists(query) => write!(f, "EXISTS ({query})"),
             ExprKind::Subquery(query) => write!(f, "({query})"),
             ExprKind::Case { operand, branches, otherwise } => {
@@ -462,6 +463,7 @@ impl Display for Statement {
                         ExprKind::Column { .. } | ExprKind::Call { .. } => write!(f, "{expr}")?,
                         _ => write!(f, "({expr})")?,
                     }
+                    f.write_str(if index.falls[i] { " DESC" } else { "" })?;
                 }
                 f.write_str(")")?;
                 tail(f, index.filter.as_ref(), &[])

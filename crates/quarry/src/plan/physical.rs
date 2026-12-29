@@ -842,7 +842,9 @@ impl<'a> Planner<'a> {
                 continue;
             }
             paths.extend(self.path(relation, Some(index), &key, &conditions, false));
-            if key.iter().any(|id| self.falling.contains(id)) {
+            // Someone may want a rising column to fall, or the reverse.
+            let turned = |(id, falls): (_, &bool)| *falls || self.falling.contains(id);
+            if key.iter().zip(&index.falls).any(turned) {
                 paths.extend(self.path(relation, Some(index), &key, &conditions, true));
             }
         }
@@ -928,7 +930,9 @@ impl<'a> Planner<'a> {
             keys
         };
         let useful = |id: &&ColId| self.interesting.contains(id) || fixed.contains(id);
-        let keys: Vec<_> = sorted.iter().take_while(useful).map(|id| (*id, reverse)).collect();
+        let falls = |i: usize| index.is_some_and(|x| x.falls.get(i) == Some(&true)) != reverse;
+        let keys = sorted.iter().take_while(useful).enumerate().map(|(i, id)| (*id, falls(i)));
+        let keys: Vec<_> = keys.collect();
         let sorts = keys.iter().any(|(id, _)| !fixed.contains(id));
         if index.is_some_and(|i| i.filter.is_none()) && !limited && !covering && !sorts {
             return None;
@@ -1089,11 +1093,11 @@ impl<'a> Planner<'a> {
         let (mut leaves, mut conditions) = (Vec::new(), Vec::new());
         flatten(logical, &mut leaves, &mut conditions);
         let count = leaves.len();
-        if count > 30 {
-            return Err(err!(Unsupported, "a query can join at most 30 tables"));
+        if count > 64 {
+            return Err(err!(Unsupported, "a query can join at most 64 tables"));
         }
         let ids: Vec<Vec<ColId>> = leaves.iter().map(|leaf| leaf.columns()).collect();
-        let tables_of = |expr: &Scalar| -> u32 {
+        let tables_of = |expr: &Scalar| -> u64 {
             let used = expr.columns();
             let uses = |i: &usize| ids[*i].iter().any(|id| used.contains(id));
             (0..count).filter(uses).map(|i| 1 << i).sum()
@@ -1185,7 +1189,7 @@ impl<'a> Planner<'a> {
         }
         graph.others.extend(extra);
 
-        let all = (1u32 << count) - 1;
+        let all = u64::MAX >> (64 - count);
         let result = if !self.options.reorder_joins {
             let mut set = graph.sets[0].clone();
             for i in 1..count {
@@ -1213,11 +1217,11 @@ impl<'a> Planner<'a> {
         graph: &JoinGraph<'g>,
         count: usize,
         names: &[String],
-    ) -> FastMap<u32, JoinSet<'g>> {
-        let all = (1u32 << count) - 1;
-        let mut best: FastMap<u32, JoinSet> =
+    ) -> FastMap<u64, JoinSet<'g>> {
+        let all = u64::MAX >> (64 - count);
+        let mut best: FastMap<u64, JoinSet> =
             graph.sets.iter().map(|set| (set.tables, set.clone())).collect();
-        let mut sets: Vec<u32> = (1..=all).filter(|s| s.count_ones() > 1).collect();
+        let mut sets: Vec<u64> = (1..=all).filter(|s| s.count_ones() > 1).collect();
         sets.sort_by_key(|s| s.count_ones());
         let groups = graph.groups();
         for tables in sets {
@@ -1750,7 +1754,7 @@ struct JoinGraph<'g> {
     classes: Vec<Vec<Member>>,
     /// Conditions other than plain equality, with the tables they use and the
     /// share of pairs that pass.
-    others: Vec<(u32, Scalar, f64)>,
+    others: Vec<(u64, Scalar, f64)>,
 }
 
 /// A column that must equal all others of its class.
@@ -1766,7 +1770,7 @@ struct Member {
 #[derive(Clone)]
 struct JoinSet<'g> {
     /// One bit for each table.
-    tables: u32,
+    tables: u64,
     rows: f64,
     plans: Vec<Plan>,
     /// The table itself, if there is only one.
@@ -1774,13 +1778,13 @@ struct JoinSet<'g> {
 }
 
 impl<'g> JoinGraph<'g> {
-    fn joined(&self, tables: u32, found: Found) -> JoinSet<'g> {
+    fn joined(&self, tables: u64, found: Found) -> JoinSet<'g> {
         JoinSet { tables, rows: self.rows(tables), plans: prune(found.plans), leaf: None }
     }
 
     /// Rows after joining a set. It depends only on the set, never on the order
     /// of the joins, or the search would compare apples with pears.
-    fn rows(&self, tables: u32) -> f64 {
+    fn rows(&self, tables: u64) -> f64 {
         let mut rows: f64 =
             self.sets.iter().filter(|set| set.tables & tables != 0).map(|set| set.rows).product();
         for class in &self.classes {
@@ -1801,10 +1805,10 @@ impl<'g> JoinGraph<'g> {
         rows.max(1.0)
     }
 
-    fn is_linked(&self, left: u32, right: u32) -> bool {
+    fn is_linked(&self, left: u64, right: u64) -> bool {
         let both = left | right;
         self.classes.iter().any(|class| {
-            let within = |set: u32| class.iter().any(|m| set >> m.table & 1 == 1);
+            let within = |set: u64| class.iter().any(|m| set >> m.table & 1 == 1);
             within(left) && within(right)
         }) || self
             .others
@@ -1813,13 +1817,13 @@ impl<'g> JoinGraph<'g> {
     }
 
     /// The tables in groups, such that no condition links one group to another.
-    fn groups(&self) -> Vec<u32> {
+    fn groups(&self) -> Vec<u64> {
         let links = self
             .classes
             .iter()
             .map(|class| class.iter().map(|m| 1 << m.table).fold(0, |a, b| a | b))
             .chain(self.others.iter().map(|(uses, ..)| *uses));
-        let mut groups: Vec<u32> = self.sets.iter().map(|set| set.tables).collect();
+        let mut groups: Vec<u64> = self.sets.iter().map(|set| set.tables).collect();
         for link in links {
             let (touched, mut rest): (Vec<_>, Vec<_>) =
                 groups.into_iter().partition(|group| group & link != 0);
@@ -1831,8 +1835,8 @@ impl<'g> JoinGraph<'g> {
 
     /// Whether nothing links the set to any other table, so that a cross join
     /// cannot be avoided.
-    fn is_isolated(&self, tables: u32) -> bool {
-        let all = self.sets.iter().map(|set| set.tables).sum::<u32>();
+    fn is_isolated(&self, tables: u64) -> bool {
+        let all = self.sets.iter().map(|set| set.tables).sum::<u64>();
         (0..self.sets.len()).filter(|i| tables >> i & 1 == 1).any(|i| {
             let own = 1 << i;
             !self.is_linked(own, all & !own)
@@ -1840,10 +1844,10 @@ impl<'g> JoinGraph<'g> {
     }
 
     /// The conditions that can be checked once both sides are together.
-    fn between(&self, left: u32, right: u32) -> Vec<Scalar> {
+    fn between(&self, left: u64, right: u64) -> Vec<Scalar> {
         let mut on = Vec::new();
         for class in &self.classes {
-            let member = |set: u32| class.iter().find(|m| set >> m.table & 1 == 1);
+            let member = |set: u64| class.iter().find(|m| set >> m.table & 1 == 1);
             if let (Some(l), Some(r)) = (member(left), member(right)) {
                 let (l, r) = (Scalar::Column(l.id), Scalar::Column(r.id));
                 on.push(Scalar::binary(BinaryOp::Eq, l, r));

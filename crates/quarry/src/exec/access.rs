@@ -9,9 +9,7 @@ use super::sieve::Sieve;
 use super::{Ctx, Operator};
 use crate::catalog::{COMPUTED, Index, Table};
 use crate::change::compact;
-use crate::codec::{
-    Raw, check_columns, decode_key, encode_key, key_rowid, prefix_end, rowid_key, skip_key,
-};
+use crate::codec::{Raw, check_columns, key_rowid, prefix_end, rowid_key};
 use crate::error::{Result, err};
 use crate::plan::Scalar;
 use crate::plan::physical::{Access, KeyRange};
@@ -182,8 +180,8 @@ impl Repeats {
             return Ok(true);
         }
         let mut end = 0;
-        for &ordinal in &index.columns[..self.columns] {
-            skip_key(key, &mut end, table.at(ordinal).ty)?;
+        for place in 0..self.columns {
+            index.skip(table, key, &mut end, place)?;
         }
         let last = self.last.get_or_insert_default();
         last.clear();
@@ -302,8 +300,8 @@ impl Reader {
             None => self.open.push((Vec::new(), None)),
             Some(ranges) => {
                 for range in ranges {
-                    let bounds = match self.index {
-                        Some(_) => index_bounds(range, ctx, row)?,
+                    let bounds = match &self.index {
+                        Some(index) => index_bounds(index, range, ctx, row)?,
                         None => rowid_bounds(range, ctx, row)?,
                     };
                     self.open.extend(bounds);
@@ -336,7 +334,7 @@ impl Reader {
             self.open.extend(keys.into_iter().map(|key| {
                 let value = if is_date { Value::Date(key as i32) } else { Value::Integer(key) };
                 let mut start = Vec::new();
-                encode_key(&mut start, &value);
+                index.encode(&mut start, 0, &value);
                 let end = prefix_end(&start);
                 (start, end)
             }));
@@ -491,8 +489,8 @@ fn from_key(
     let base = out.len();
     out.resize(base + wanted.len(), Value::Null);
     let mut at = 0;
-    for &ordinal in &index.columns {
-        let value = decode_key(key, &mut at, table.at(ordinal).ty)?;
+    for (place, &ordinal) in index.columns.iter().enumerate() {
+        let value = index.decode(table, key, &mut at, place)?;
         if let Some(slot) = wanted.iter().position(|w| *w == ordinal) {
             out[base + slot] = value;
         }
@@ -504,22 +502,34 @@ fn from_key(
 }
 
 /// A comparison with `NULL` is never true, so such a range is empty.
-fn index_bounds(range: &KeyRange, ctx: &Ctx, row: &[Value]) -> Result<Option<Bounds>> {
+fn index_bounds(
+    index: &Index,
+    range: &KeyRange,
+    ctx: &Ctx,
+    row: &[Value],
+) -> Result<Option<Bounds>> {
     let mut prefix = Vec::new();
-    for expr in &range.equal {
+    for (place, expr) in range.equal.iter().enumerate() {
         let value = expr.eval(row, ctx)?;
         if value.is_null() {
             return Ok(None);
         }
-        encode_key(&mut prefix, &value);
+        index.encode(&mut prefix, place, &value);
     }
     let with = |expr: &Scalar| -> Result<Option<Vec<u8>>> {
         let value = expr.eval(row, ctx)?;
         let mut key = prefix.clone();
-        encode_key(&mut key, &value);
+        index.encode(&mut key, range.equal.len(), &value);
         Ok((!value.is_null()).then_some(key))
     };
-    let start = match &range.low {
+    if range.low.is_none() && range.high.is_none() {
+        let end = prefix_end(&prefix);
+        return Ok(Some((prefix, end)));
+    }
+    // In descending order the highest value is where the range starts.
+    let falls = index.falls[range.equal.len()];
+    let (low, high) = if falls { (&range.high, &range.low) } else { (&range.low, &range.high) };
+    let start = match low {
         Some((expr, inclusive)) => match with(expr)? {
             Some(key) if *inclusive => key,
             Some(key) => match prefix_end(&key) {
@@ -528,16 +538,17 @@ fn index_bounds(range: &KeyRange, ctx: &Ctx, row: &[Value]) -> Result<Option<Bou
             },
             None => return Ok(None),
         },
-        // Leave out the rows with NULL, which sort first.
-        None if range.high.is_some() => [&prefix[..], &[1]].concat(),
+        // Leave out the rows with NULL, which sort first, or last if it falls.
+        None if !falls => [&prefix[..], &[1]].concat(),
         None => prefix.clone(),
     };
-    let end = match &range.high {
+    let end = match high {
         Some((expr, inclusive)) => match with(expr)? {
             Some(key) if *inclusive => prefix_end(&key),
             Some(key) => Some(key),
             None => return Ok(None),
         },
+        None if falls => Some([&prefix[..], &[0xFF]].concat()),
         None => prefix_end(&prefix),
     };
     Ok(Some((start, end)))

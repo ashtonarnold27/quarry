@@ -4,7 +4,7 @@ A database that is wrong once in a million is useless, so most of the tests look
 
 ## Random queries against SQLite
 
-[`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows, set operations, grouping sets, lateral joins, partial indexes and indexes on expressions. Where SQLite has no such thing, the generator also writes the query in words that SQLite knows, such as a `UNION ALL` for a `ROLLUP`. Each query runs in SQLite once and in Quarry under thirteen planner settings: with everything on, with one ability switched off at a time, with most of them off, and one in which every scan that can change its plan does so. All answers must be equal.
+[`crates/compare`](../crates/compare) makes random tables, fills them, and writes random queries with joins, subqueries, groups, windows, set operations, grouping sets, lateral joins, partial and descending indexes, indexes on expressions and rows of values. Where SQLite has no such thing, the generator also writes the query in words that SQLite knows, such as a `UNION ALL` for a `ROLLUP`. Each query runs in SQLite once and in Quarry under thirteen planner settings: with everything on, with one ability switched off at a time, with most of them off, and one in which every scan that can change its plan does so. All answers must be equal.
 
 Each query also runs as a prepared one, with a plan that was made for other values.
 
@@ -26,6 +26,28 @@ Mistakes that this found, all of them in queries that looked too odd to write a 
 - A condition over three tables was applied twice in some join orders. The answer was right, but the estimate was not.
 - Tables that fell into three or more groups with nothing to link them crashed the planner. It showed up only after about ten thousand seeds.
 - An outer column that a subquery selected kept its identity, so later rules confused the two.
+- `NOT (a, b) IN (SELECT …)` forgot that the answer can be `NULL`. This came up in the first run after rows of values were added, which is what the tests are for.
+
+## SQLite's own tests
+
+SQLite has a collection of tests that hold for any SQL database: sqllogictest. Its answers were checked in SQLite, PostgreSQL, MySQL, SQL Server and Oracle. A copy is [on Maven Central](https://central.sonatype.com/artifact/net.hydromatic/sql-logic-test), with 622 files, 211,000 statements and 5.7 million queries.
+
+**Quarry agrees on 5,727,551 of 5,728,944 queries, which is 99.98%.** The run takes 50 seconds on four cores, and CI repeats it for every change. The other 1,393 are differences on purpose:
+
+| Queries | What Quarry does |
+| ---: | --- |
+| 1,278 | refuses a column that is neither grouped nor in an aggregate, as the standard says |
+| 84 | gives `coalesce(1, avg(x))` one type, `REAL`, whichever argument it takes, so a division after it is not a whole one |
+| 21 | reports a division by zero, where SQLite gives `NULL` |
+| 10 | does not know something that only SQLite has: `REPLACE INTO`, `x'30'`, one column set twice, or a text among numbers |
+
+```sh
+curl -O https://repo1.maven.org/maven2/net/hydromatic/sql-logic-test/0.3/sql-logic-test-0.3.jar
+unzip sql-logic-test-0.3.jar 'test/*' -d /tmp/logic
+cargo run --release -p compare --example logic -- /tmp/logic/test
+```
+
+The first run found one wrong answer. `nullif(53, avg(x)) / 71` was divided as a real number, because `nullif` took the type of both arguments instead of the first. It also showed what was missing: descending indexes, `VARCHAR(30)`, `max(ALL x)`, and joins of more than 30 tables.
 
 ## TPC-H
 

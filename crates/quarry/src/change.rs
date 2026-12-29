@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::catalog::{COMPUTED, Catalog, ForeignKey, Index, Table};
-use crate::codec::{decode_key, encode_key, key_rowid, rowid_key};
+use crate::codec::{key_rowid, rowid_key};
 use crate::error::{Result, err, fail};
 use crate::exec::eval::{Env, NoEnv};
 use crate::plan::Scalar;
@@ -42,8 +42,8 @@ pub struct Updated {
 
 fn index_key(table: &Table, index: &Index, row: &[Value], rowid: i64) -> Result<Vec<u8>> {
     let mut key = Vec::new();
-    for &column in &index.columns {
-        encode_key(&mut key, &*table.value(row, column)?);
+    for (place, &column) in index.columns.iter().enumerate() {
+        index.encode(&mut key, place, &*table.value(row, column)?);
     }
     key.extend_from_slice(&rowid_key(rowid));
     Ok(key)
@@ -204,12 +204,12 @@ impl<'a> Changes<'a> {
     /// same as anything.
     fn find_unique(&self, table: &Table, index: &Index, row: &[Value]) -> Result<Option<i64>> {
         let mut prefix = Vec::new();
-        for &column in &index.columns {
+        for (place, &column) in index.columns.iter().enumerate() {
             let value = table.value(row, column)?;
             if value.is_null() {
                 return Ok(None);
             }
-            encode_key(&mut prefix, &value);
+            index.encode(&mut prefix, place, &value);
         }
         let mut cursor = index.tree().cursor();
         cursor.seek(self.txn, &prefix)?;
@@ -393,8 +393,9 @@ impl<'a> Changes<'a> {
         let mut found = Vec::new();
         if let Some(index) = index {
             let mut prefix = Vec::new();
-            for column in &index.columns[..columns.len()] {
-                encode_key(&mut prefix, value_of(column).expect("the index was chosen for it"));
+            for (place, column) in index.columns[..columns.len()].iter().enumerate() {
+                let value = value_of(column).expect("the index was chosen for it");
+                index.encode(&mut prefix, place, value);
             }
             let mut cursor = index.tree().cursor();
             cursor.seek(self.txn, &prefix)?;
@@ -486,10 +487,10 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
             continue;
         }
         let mut key = Vec::with_capacity(9 * values.len() + 8);
-        for value in &values {
+        for (place, value) in values.iter().enumerate() {
             match value {
-                Scalar::Slot(slot) => encode_key(&mut key, &row[*slot]),
-                other => encode_key(&mut key, &other.eval(&row, &NoEnv)?),
+                Scalar::Slot(slot) => index.encode(&mut key, place, &row[*slot]),
+                other => index.encode(&mut key, place, &other.eval(&row, &NoEnv)?),
             }
         }
         key.extend_from_slice(&rowid_key(rowid));
@@ -505,8 +506,8 @@ pub fn build_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
         for pair in keys.windows(2).filter(twins) {
             // NULL is never the same as anything.
             let (mut at, mut open) = (0, false);
-            for &column in &index.columns {
-                open |= decode_key(&pair[0], &mut at, table.at(column).ty)?.is_null();
+            for place in 0..index.columns.len() {
+                open |= index.decode(table, &pair[0], &mut at, place)?.is_null();
             }
             if !open {
                 fail!(

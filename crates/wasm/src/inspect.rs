@@ -3,11 +3,11 @@
 use std::fmt::Write;
 
 use quarry::catalog::{Catalog, Index, Table};
-use quarry::codec::{decode_key, key_rowid};
+use quarry::codec::key_rowid;
 use quarry::storage::btree::{child_at, internal_cell, leaf_cell};
 use quarry::storage::page::{HEADER, PAGE_SIZE, PageKind, USABLE};
 use quarry::storage::txn::Txn;
-use quarry::{Database, Result, Type, Value};
+use quarry::{Database, Result, Value};
 
 use crate::json::{Json, object};
 
@@ -31,7 +31,7 @@ pub fn schema(txn: &Txn, catalog: &Catalog) -> Result<Json> {
             object! {
                 name: &*index.name,
                 root: index.root,
-                columns: table.column_names(&index.columns),
+                columns: index.shown_columns(table),
                 filter: index.filter.as_ref().map(|f| f.expr.to_string()),
                 unique: index.unique,
                 automatic: index.automatic,
@@ -90,11 +90,10 @@ impl Owner<'_> {
                 key_rowid(&whole).map_or_else(|_| hex(key), |id| id.to_string())
             }
             Self::Index(table, index) => {
-                let types: Vec<Type> = index.columns.iter().map(|&c| table.at(c).ty).collect();
                 let mut at = 0;
                 let mut parts = Vec::new();
-                for ty in types {
-                    match decode_key(key, &mut at, ty) {
+                for place in 0..index.columns.len() {
+                    match index.decode(table, key, &mut at, place) {
                         Ok(value) => parts.push(short(&value)),
                         Err(_) => {
                             parts.push(format!("{}…", hex(&key[at.min(key.len())..])));

@@ -467,17 +467,20 @@ impl<'a> Parser<'a> {
         self.expect_word("on")?;
         let table = self.name("a table name")?;
         self.expect_symbol("(")?;
-        let mut columns = Vec::new();
+        let (mut columns, mut falls) = (Vec::new(), Vec::new());
         loop {
             columns.push(self.expr()?);
-            self.take_word("asc");
+            falls.push(self.take_word("desc"));
+            if !falls[falls.len() - 1] {
+                self.take_word("asc");
+            }
             if !self.take_symbol(",") {
                 break;
             }
         }
         self.expect_symbol(")")?;
         let filter = self.filter()?;
-        let index = CreateIndex { name, table, columns, filter, unique, if_not_exists };
+        let index = CreateIndex { name, table, columns, falls, filter, unique, if_not_exists };
         Ok(Statement::CreateIndex(index))
     }
 
@@ -546,7 +549,7 @@ impl<'a> Parser<'a> {
     fn column_def(&mut self) -> Result<ColumnDef> {
         let mut column = ColumnDef {
             name: self.name("a column name")?,
-            ty: self.data_type()?,
+            ty: self.type_name()?,
             primary_key: false,
             not_null: false,
             unique: false,
@@ -554,6 +557,21 @@ impl<'a> Parser<'a> {
             check: None,
             references: None,
         };
+        if let Some(limit) = self.length_limit(column.ty)? {
+            // VARCHAR(20) is a text with a rule about its length.
+            let at = |kind| Expr { kind, span: column.name.span };
+            let name = ExprKind::Column { table: None, name: column.name.clone() };
+            let length = ExprKind::Call(Box::new(Call {
+                name: Ident::new("length"),
+                args: vec![at(name)],
+                star: false,
+                distinct: false,
+                filter: None,
+                over: None,
+            }));
+            let (left, right) = (at(length), at(ExprKind::Literal(Value::Integer(limit))));
+            column.check = Some(both(BinaryOp::LessEq, left, right));
+        }
         loop {
             if self.take_words(&["primary", "key"]) {
                 column.primary_key = true;
@@ -564,7 +582,11 @@ impl<'a> Parser<'a> {
             } else if self.take_word("default") {
                 column.default = Some(self.primary()?);
             } else if self.take_word("check") {
-                column.check = Some(self.parenthesised()?);
+                let check = self.parenthesised()?;
+                column.check = Some(match column.check {
+                    Some(other) => both(BinaryOp::And, other, check),
+                    None => check,
+                });
             } else if self.is_word("references") {
                 column.references = Some(self.references()?);
             } else if !self.take_word("null") {
@@ -573,7 +595,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The type of a cast.
     fn data_type(&mut self) -> Result<Type> {
+        let ty = self.type_name()?;
+        if ty == Type::Text && self.is_symbol("(") {
+            return Err(err!(Unsupported, "a conversion does not shorten texts")
+                .at(self.peek().span)
+                .hint("use substr(text, 1, 20)"));
+        }
+        Ok(ty)
+    }
+
+    /// The number of characters after `VARCHAR`, if there is one.
+    fn length_limit(&mut self, ty: Type) -> Result<Option<i64>> {
+        if ty != Type::Text || !self.take_symbol("(") {
+            return Ok(None);
+        }
+        let limit = self.peek().text.parse().map_err(|_| self.unexpected("a length"))?;
+        self.advance();
+        self.expect_symbol(")")?;
+        Ok(Some(limit))
+    }
+
+    fn type_name(&mut self) -> Result<Type> {
         let token = self.peek().clone();
         if token.kind != TokenKind::Word {
             return Err(self.unexpected("a type"));
@@ -603,11 +647,6 @@ impl<'a> Parser<'a> {
         self.advance();
         if token.text.eq_ignore_ascii_case("double") {
             self.take_word("precision");
-        }
-        if ty == Type::Text && self.is_symbol("(") {
-            return Err(err!(Unsupported, "texts have no maximum length")
-                .at(self.peek().span)
-                .hint("use TEXT with a constraint such as CHECK (length(name) <= 20)"));
         }
         Ok(ty)
     }
@@ -1067,7 +1106,9 @@ impl<'a> Parser<'a> {
             let query = Box::new(self.query()?);
             ExprKind::InQuery { expr: left, query, negated }
         } else {
-            let list = self.commas(Self::expr)?;
+            // Nothing is in an empty list, which programs like to write.
+            let empty = self.is_symbol(")");
+            let list = if empty { Vec::new() } else { self.commas(Self::expr)? };
             ExprKind::InList { expr: left, list, negated }
         };
         self.expect_symbol(")")?;
@@ -1114,7 +1155,14 @@ impl<'a> Parser<'a> {
                 let kind = if self.at_query() {
                     ExprKind::Subquery(Box::new(self.query()?))
                 } else {
-                    self.expr()?.kind
+                    let first = self.expr()?;
+                    if self.take_symbol(",") {
+                        let mut values = vec![first];
+                        values.extend(self.commas(Self::expr)?);
+                        ExprKind::Row(values)
+                    } else {
+                        first.kind
+                    }
                 };
                 self.expect_symbol(")")?;
                 return Ok(kind);
@@ -1198,6 +1246,8 @@ impl<'a> Parser<'a> {
             call.star = true;
         } else if !self.is_symbol(")") {
             call.distinct = self.take_word("distinct");
+            // ALL is what everybody leaves out.
+            let _ = !call.distinct && self.take_word("all");
             call.args = self.commas(Self::expr)?;
         }
         self.expect_symbol(")")?;
@@ -1262,6 +1312,11 @@ impl<'a> Parser<'a> {
             (Some(n), false) => FrameBound::Following(n),
         })
     }
+}
+
+fn both(op: BinaryOp, left: Expr, right: Expr) -> Expr {
+    let span = left.span;
+    Expr { kind: ExprKind::Binary { op, left: Box::new(left), right: Box::new(right) }, span }
 }
 
 fn number(token: &Token, sign: &str) -> Result<Value> {

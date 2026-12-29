@@ -15,6 +15,7 @@ mod computed;
 pub mod cost;
 pub mod partial;
 pub mod physical;
+mod row_values;
 pub mod rules;
 pub mod scalar;
 pub mod stats;

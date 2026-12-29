@@ -207,7 +207,7 @@ fn simplify_filters(plan: Logical) -> Logical {
 fn simplify_conditions(conditions: Vec<Scalar>) -> Option<Vec<Scalar>> {
     let mut parts = Vec::new();
     for condition in conditions {
-        for part in factor(condition) {
+        for part in factor(only_true(condition)) {
             part.conjuncts(&mut parts);
         }
     }
@@ -221,6 +221,19 @@ fn simplify_conditions(conditions: Vec<Scalar>) -> Option<Vec<Scalar>> {
         }
     }
     Some(kept)
+}
+
+/// A condition that chooses rows need not tell `NULL` from false.
+fn only_true(condition: Scalar) -> Scalar {
+    match condition {
+        Scalar::Const(Value::Null) => Scalar::Const(Value::Boolean(false)),
+        Scalar::Binary { op: op @ (BinaryOp::And | BinaryOp::Or), left, right } => {
+            let mut both = Scalar::binary(op, only_true(*left), only_true(*right));
+            simplify_part(&mut both);
+            both
+        }
+        other => other,
+    }
 }
 
 /// (a AND b) OR (a AND c) is a AND (b OR c), and `a` may then find its way into

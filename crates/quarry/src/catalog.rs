@@ -8,7 +8,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::codec::{decode_columns, decode_key, decode_record, encode_key, encode_record};
+use crate::codec::{
+    decode_columns, decode_key, decode_part, decode_record, encode_key, encode_part, encode_record,
+    skip_part,
+};
 use crate::error::{Error, Result, err, fail};
 use crate::exec::eval::NoEnv;
 use crate::plan::Scalar;
@@ -76,6 +79,8 @@ pub struct Index {
     pub root: PageId,
     /// Places in the table, or from [`COMPUTED`] on in [`Table::computed`].
     pub columns: Vec<usize>,
+    /// Which of the columns are in descending order.
+    pub falls: Vec<bool>,
     /// A partial index has only the rows that this is true for.
     pub filter: Option<Arc<IndexFilter>>,
     pub unique: bool,
@@ -375,6 +380,29 @@ impl Table {
 }
 
 impl Index {
+    /// Appends the value of the column at `place` to a key.
+    pub fn encode(&self, key: &mut Vec<u8>, place: usize, value: &Value) {
+        encode_part(key, value, self.falls[place]);
+    }
+
+    /// Takes the value of the column at `place` from a key.
+    pub fn decode(&self, table: &Table, key: &[u8], at: &mut usize, place: usize) -> Result<Value> {
+        decode_part(key, at, table.at(self.columns[place]).ty, self.falls[place])
+    }
+
+    /// Passes over that value.
+    pub fn skip(&self, table: &Table, key: &[u8], at: &mut usize, place: usize) -> Result<()> {
+        skip_part(key, at, table.at(self.columns[place]).ty, self.falls[place])
+    }
+
+    /// The columns as they were written, for people.
+    pub fn shown_columns(&self, table: &Table) -> String {
+        let names = self.columns.iter().zip(&self.falls).map(|(&column, falls)| {
+            format!("{}{}", table.at(column).name, if *falls { " DESC" } else { "" })
+        });
+        names.collect::<Vec<_>>().join(", ")
+    }
+
     /// Reads the `WHERE` of an index.
     pub fn filter(table: &Table, expr: Option<&Expr>) -> Result<Option<Arc<IndexFilter>>> {
         let Some(expr) = expr else { return Ok(None) };
@@ -484,6 +512,7 @@ impl Catalog {
                         table: table.name.clone(),
                         root: *root as PageId,
                         columns: table.index_columns(&definition.columns, partial)?,
+                        falls: definition.falls,
                         filter: Index::filter(table, definition.filter.as_ref())?,
                         unique: definition.unique,
                         automatic: *automatic,
@@ -580,6 +609,7 @@ pub fn save_index(txn: &mut Txn, table: &Table, index: &Index) -> Result<()> {
         name: Ident::new(&index.name),
         table: Ident::new(&table.name),
         columns: columns.collect(),
+        falls: index.falls.clone(),
         filter: index.filter.as_ref().map(|f| f.expr.clone()),
         unique: index.unique,
         if_not_exists: false,

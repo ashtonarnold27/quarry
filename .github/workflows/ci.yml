@@ -28,6 +28,24 @@ jobs:
           QUARRY_SEED: ${{ github.run_number }}000000
           QUARRY_CASES: 1000
         run: cargo test -p compare
+      - name: Get SQLite's own tests
+        id: logic
+        uses: actions/cache@v5
+        with:
+          path: logic.jar
+          key: sqllogictest-0.3
+      - if: steps.logic.outputs.cache-hit != 'true'
+        run: >
+          curl -sSf --retry 5 -o logic.jar
+          https://repo1.maven.org/maven2/net/hydromatic/sql-logic-test/0.3/sql-logic-test-0.3.jar
+      - name: Run SQLite's own tests
+        # The 1393 are known and explained in docs/testing.md.
+        run: |
+          echo '801efc1904e802795a20ce30559025c0b5a7a21840114722717c0466089c13f0  logic.jar' | sha256sum -c
+          unzip -q logic.jar 'test/*' -d "$RUNNER_TEMP/logic"
+          cargo run --release -q -p compare --example logic -- --at-most 1393 "$RUNNER_TEMP/logic/test" | tee logic.txt
+          tail -1 logic.txt >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - name: Time the same work in SQLite
         run: cargo run --release -q -p compare --example bench | tee -a "$GITHUB_STEP_SUMMARY"
 

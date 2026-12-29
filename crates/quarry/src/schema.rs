@@ -89,6 +89,7 @@ fn create_table(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateTable) 
             name: index_name,
             table: table.name.clone(),
             root: BTree::create(txn)?.root,
+            falls: vec![false; key.len()],
             columns: key,
             filter: None,
             unique: true,
@@ -165,6 +166,7 @@ fn create_index(txn: &mut Txn, catalog: &mut Catalog, definition: &CreateIndex) 
         table: table.name.clone(),
         root: BTree::create(txn)?.root,
         columns,
+        falls: definition.falls.clone(),
         filter,
         unique: definition.unique,
         automatic: false,
@@ -481,6 +483,7 @@ fn rename_in(expr: &mut Expr, change: &dyn Fn(&mut Option<Ident>, &mut Ident)) {
             }
         }
         ExprKind::Call(call) => call.args.iter_mut().for_each(&inside),
+        ExprKind::Row(values) => values.iter_mut().for_each(&inside),
     }
 }
 

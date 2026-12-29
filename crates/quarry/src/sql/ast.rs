@@ -83,6 +83,8 @@ pub enum ExprKind {
         ty: Type,
     },
     Call(Box<Call>),
+    /// `(1, 2)`, which can only be compared with another one.
+    Row(Vec<Expr>),
 }
 
 /// A function, an aggregate or a window function.
@@ -461,6 +463,8 @@ pub struct CreateIndex {
     pub table: Ident,
     /// Columns, or expressions over them.
     pub columns: Vec<Expr>,
+    /// Which of them are in descending order.
+    pub falls: Vec<bool>,
     /// The rows to index. None means all.
     pub filter: Option<Expr>,
     pub unique: bool,

@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::error::{Result, err};
+use crate::error::{Error, Result, err};
 use crate::value::{Type, Value};
 
 pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -307,28 +307,49 @@ pub fn encode_key(out: &mut Vec<u8>, value: &Value) {
     }
 }
 
+/// The same, but with all bits flipped if the value is one that `falls`, so
+/// that such keys sort the other way round.
+pub fn encode_part(out: &mut Vec<u8>, value: &Value, falls: bool) {
+    let start = out.len();
+    encode_key(out, value);
+    if falls {
+        out[start..].iter_mut().for_each(|byte| *byte = !*byte);
+    }
+}
+
 /// The inverse of `encode_key`.
 pub fn decode_key(bytes: &[u8], at: &mut usize, ty: Type) -> Result<Value> {
-    if take(bytes, at, 1)?[0] == 0 {
+    decode_part(bytes, at, ty, false)
+}
+
+/// The inverse of `encode_part`.
+pub fn decode_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Result<Value> {
+    let flip = if falls { 0xFF } else { 0 };
+    if take(bytes, at, 1)?[0] ^ flip == 0 {
         return Ok(Value::Null);
     }
+    let whole = if falls { u64::MAX } else { 0 };
+    let mut eight = || {
+        let bytes = take(bytes, at, 8)?.try_into().expect("eight bytes");
+        Ok::<u64, Error>(u64::from_be_bytes(bytes) ^ whole)
+    };
     Ok(match ty {
-        Type::Integer => Value::Integer(key_rowid(take(bytes, at, 8)?)?),
+        Type::Integer => Value::Integer((eight()? ^ (1 << 63)) as i64),
         Type::Real => {
-            let bits = u64::from_be_bytes(take(bytes, at, 8)?.try_into().expect("eight bytes"));
+            let bits = eight()?;
             let bits = if bits >> 63 == 1 { bits ^ (1 << 63) } else { !bits };
             Value::Real(f64::from_bits(bits))
         }
-        Type::Boolean => Value::Boolean(take(bytes, at, 1)?[0] == 1),
+        Type::Boolean => Value::Boolean(take(bytes, at, 1)?[0] ^ flip == 1),
         Type::Date => {
             let raw = u32::from_be_bytes(take(bytes, at, 4)?.try_into().expect("four bytes"));
-            Value::Date((raw ^ (1 << 31)) as i32)
+            Value::Date((raw ^ whole as u32 ^ (1 << 31)) as i32)
         }
         Type::Text => {
             let mut text = Vec::new();
             loop {
-                let byte = take(bytes, at, 1)?[0];
-                if byte == 0 && take(bytes, at, 1)?[0] == 0 {
+                let byte = take(bytes, at, 1)?[0] ^ flip;
+                if byte == 0 && take(bytes, at, 1)?[0] ^ flip == 0 {
                     break;
                 }
                 text.push(byte);
@@ -339,8 +360,9 @@ pub fn decode_key(bytes: &[u8], at: &mut usize, ty: Type) -> Result<Value> {
 }
 
 /// Passes over a value in a key.
-pub fn skip_key(bytes: &[u8], at: &mut usize, ty: Type) -> Result<()> {
-    if take(bytes, at, 1)?[0] == 0 {
+pub fn skip_part(bytes: &[u8], at: &mut usize, ty: Type, falls: bool) -> Result<()> {
+    let zero = if falls { 0xFF } else { 0 };
+    if take(bytes, at, 1)?[0] == zero {
         return Ok(());
     }
     let len = match ty {
@@ -350,7 +372,7 @@ pub fn skip_key(bytes: &[u8], at: &mut usize, ty: Type) -> Result<()> {
         Type::Text => {
             // A pair 00 FF is a part of the text, and 00 00 is its end.
             loop {
-                if take(bytes, at, 1)?[0] == 0 && take(bytes, at, 1)?[0] == 0 {
+                if take(bytes, at, 1)?[0] == zero && take(bytes, at, 1)?[0] == zero {
                     return Ok(());
                 }
             }
@@ -415,24 +437,29 @@ mod tests {
         any_type().prop_flat_map(|ty| (Just(ty), [value(ty), value(ty)], [value(ty), value(ty)]))
     }
 
-    fn key(values: &[Value]) -> Vec<u8> {
+    fn key(values: &[Value], falls: bool) -> Vec<u8> {
         let mut out = Vec::new();
-        values.iter().for_each(|v| encode_key(&mut out, v));
+        values.iter().for_each(|v| encode_part(&mut out, v, falls));
         out
     }
 
     proptest! {
         #[test]
         fn keys_sort_like_values((_, a, b) in pair()) {
-            prop_assert_eq!(key(&a).cmp(&key(&b)), a.cmp(&b));
+            prop_assert_eq!(key(&a, false).cmp(&key(&b, false)), a.cmp(&b));
+            prop_assert_eq!(key(&a, true).cmp(&key(&b, true)), b.cmp(&a));
         }
 
         #[test]
-        fn keys_read_back((ty, a, _) in pair()) {
-            let bytes = key(&a);
+        fn keys_read_back((ty, a, _) in pair(), falls in any::<bool>()) {
+            let bytes = key(&a, falls);
             let mut at = 0;
-            prop_assert_eq!(&decode_key(&bytes, &mut at, ty).unwrap(), &a[0]);
-            prop_assert_eq!(&decode_key(&bytes, &mut at, ty).unwrap(), &a[1]);
+            prop_assert_eq!(&decode_part(&bytes, &mut at, ty, falls).unwrap(), &a[0]);
+            prop_assert_eq!(&decode_part(&bytes, &mut at, ty, falls).unwrap(), &a[1]);
+            prop_assert_eq!(at, bytes.len());
+            at = 0;
+            skip_part(&bytes, &mut at, ty, falls).unwrap();
+            skip_part(&bytes, &mut at, ty, falls).unwrap();
             prop_assert_eq!(at, bytes.len());
         }
 

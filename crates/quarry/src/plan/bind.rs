@@ -1074,7 +1074,7 @@ impl<'a> Binder<'a> {
                             vec![
                                 Value::text(&*i.name),
                                 Value::text(&*t.name),
-                                Value::text(t.column_names(&i.columns)),
+                                Value::text(i.shown_columns(t)),
                                 match &i.filter {
                                     Some(filter) => Value::text(filter.expr.to_string()),
                                     None => Value::Null,
@@ -1346,8 +1346,15 @@ impl<'a> Binder<'a> {
     }
 
     fn expr_kind(&mut self, expr: &Expr, scope: &Scope, calls: &mut Calls) -> Result<Scalar> {
+        if let Some(expanded) = row_values::expand(expr)? {
+            return self.expr_kind(&expanded, scope, calls);
+        }
         let not = |scalar: Scalar, negated| if negated { scalar.negated() } else { scalar };
         Ok(match &expr.kind {
+            ExprKind::Row(_) => {
+                return Err(err!(Type, "a row of values can only be compared")
+                    .hint("as in (a, b) < (1, 2) or (a, b) IN ((1, 2), (3, 4))"));
+            }
             ExprKind::Literal(value) => Scalar::Const(value.clone()),
             ExprKind::Param(index) if self.open.is_some() => {
                 let columns = self.open.get_or_insert_default();
@@ -1423,6 +1430,9 @@ impl<'a> Binder<'a> {
             }
             ExprKind::InList { expr, list, negated } => {
                 let mut value = self.expr(expr, scope, calls)?;
+                if list.is_empty() {
+                    return Ok(Scalar::Const(Value::Boolean(*negated)));
+                }
                 let mut items = Vec::new();
                 for item in list {
                     let scalar = self.expr(item, scope, calls)?;
@@ -1620,6 +1630,10 @@ impl<'a> Binder<'a> {
         for (i, arg) in args.iter_mut().enumerate() {
             let ty = match wanted(i) {
                 Arg::Is(ty) => Some(ty),
+                // The other number cannot be the result, so this one may stay.
+                Arg::Any if i == 0 && signature.function == Function::Nullif => {
+                    shared.filter(|ty| !ty.is_numeric() || arg.ty(&self.columns).is_none())
+                }
                 Arg::Any => shared,
                 Arg::Number => match arg.ty(&self.columns) {
                     None | Some(Type::Integer | Type::Real) => None,

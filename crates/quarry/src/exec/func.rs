@@ -166,7 +166,9 @@ impl Function {
     pub fn returns(self, args: &[Option<Type>]) -> Option<Type> {
         use Function::*;
         Some(match self {
-            Abs | Coalesce | Greatest | Least | Nullif => return args.iter().find_map(|t| *t),
+            Abs | Coalesce | Greatest | Least | Nullif => {
+                return args.iter().find_map(|t| *t);
+            }
             Ceil | Exp | Floor | Ln | Power | Random | Round | Sqrt => Type::Real,
             Day | Instr | Length | Month | Quarter | Sign | Weekday | Year => Type::Integer,
             Lower | Ltrim | Repeat | Replace | Reverse | Rtrim | Substr | Trim | TypeOf | Upper => {

@@ -151,8 +151,10 @@ impl Generator {
                     }
                     _ => String::new(),
                 };
-                statements
-                    .push(format!("CREATE INDEX {table}_{i} ON {table} ({first}{second}){filter}"));
+                let way = self.pick(&["", "", " DESC"]);
+                let then = if second.is_empty() { "" } else { self.pick(&["", "", " DESC"]) };
+                let keys = format!("{first}{way}{second}{then}");
+                statements.push(format!("CREATE INDEX {table}_{i} ON {table} ({keys}){filter}"));
             }
         }
         if self.chance(70) {
@@ -276,6 +278,33 @@ impl Generator {
         (left, self.expr(ty, scope, depth))
     }
 
+    /// Such as `(a, b) < (1, 2)`.
+    fn rows_of_values(&mut self, scope: &Scope, depth: usize) -> String {
+        let types: Vec<Ty> = (0..self.below(2) + 2)
+            .map(|_| self.pick(&[Ty::Int, Ty::Int, Ty::Real, Ty::Text]))
+            .collect();
+        let ours: Vec<_> = types
+            .iter()
+            .map(|ty| self.column(*ty, scope).unwrap_or_else(|| self.literal(*ty)))
+            .collect();
+        let ours = ours.join(", ");
+        if depth > 0 && self.chance(30) {
+            let (from, inner) = self.from(scope, 1);
+            let columns: Vec<_> = types
+                .iter()
+                .map(|ty| self.column(*ty, &inner).expect("every table has all types"))
+                .collect();
+            let condition = self.condition(&inner, depth - 1);
+            return format!(
+                "({ours}) IN (SELECT {} FROM {from} WHERE {condition})",
+                columns.join(", ")
+            );
+        }
+        let theirs: Vec<_> = types.iter().map(|ty| self.expr(*ty, scope, 0)).collect();
+        let op = self.pick(&["=", "<>", "<", "<=", ">", ">=", "IS NOT DISTINCT FROM"]);
+        format!("({ours}) {op} ({})", theirs.join(", "))
+    }
+
     pub fn condition(&mut self, scope: &Scope, depth: usize) -> String {
         let d = depth.saturating_sub(1);
         if !self.partial.is_empty() && self.chance(12) {
@@ -287,6 +316,9 @@ impl Generator {
                 let name = (*name).clone();
                 return format!("{name} {test} AND {}", self.condition(scope, d));
             }
+        }
+        if self.chance(6) {
+            return self.rows_of_values(scope, d);
         }
         if depth > 0 && self.chance(35) {
             let (a, b) = (self.condition(scope, d), self.condition(scope, d));
