@@ -2,6 +2,12 @@ import { create } from 'zustand';
 import { ask, Gone, stop } from '../engine/client';
 import type { Result, Run, Schema } from '../engine/types';
 import { EXAMPLES } from '../query/examples';
+import { sharedSql } from '../query/share';
+
+/** Whether a statement only asked, so that it may run again. */
+export function isQuestion(result: Result): boolean {
+  return Boolean(result.rows) && /^\s*(select|with|values)/i.test(result.sql ?? '');
+}
 
 export type View = 'query' | 'storage' | 'transactions' | 'crash';
 
@@ -103,7 +109,7 @@ export const useStore = create<State>((set, get) => {
     running: false,
     schema: null,
     version: 0,
-    sql: remembered() ?? EXAMPLES[0]?.sql ?? '',
+    sql: sharedSql() ?? remembered() ?? EXAMPLES[0]?.sql ?? '',
     ranSql: '',
     run: null,
     shown: 0,
@@ -199,10 +205,7 @@ export const useStore = create<State>((set, get) => {
       set({ off: get().off ^ (1 << bit) });
       const { ranSql, run } = get();
       // Only questions may be asked again; a change would happen twice.
-      const isQuestion = run?.results.every(
-        (r) => r.rows && /^\s*(select|with|values)/i.test(r.sql ?? ''),
-      );
-      if (ranSql && isQuestion) void get().execute(ranSql);
+      if (ranSql && run?.results.every(isQuestion)) void get().execute(ranSql);
     },
     select: (shown) => set({ shown }),
     stop: () => {

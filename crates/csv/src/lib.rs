@@ -1,7 +1,8 @@
 //! Turns CSV files into tables: finds the delimiter, the header, a type for
-//! every column and the primary key.
+//! every column and the primary key. And turns results into CSV files.
 
 mod read;
+mod write;
 
 use std::collections::HashSet;
 
@@ -9,6 +10,7 @@ use quarry::sql::ast::Ident;
 use quarry::{Connection, Error, ErrorKind, Outcome, Result, Row, Type, Value, date};
 
 use read::{Cell, Record, read};
+pub use write::write;
 
 /// Whole numbers up to here fit a `REAL` without a loss.
 const EXACT: u64 = 1 << 53;

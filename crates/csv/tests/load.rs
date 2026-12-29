@@ -1,5 +1,5 @@
-use quarry::{Connection, Database, Error, Value};
-use quarry_csv::{Import, load, name_of, table_name};
+use quarry::{Connection, Database, Error, Outcome, Value};
+use quarry_csv::{Import, load, name_of, table_name, write};
 
 fn connect() -> Connection {
     Database::in_memory().connect()
@@ -92,4 +92,27 @@ fn many_rows_come_through() {
     let rows = connection.query("SELECT count(*), sum(id), max(word) FROM t").unwrap();
     assert_eq!(rows[0], [20_000.into(), 199_990_000.into(), "word 9999".into()]);
     connection.database().check().unwrap();
+}
+
+#[test]
+fn what_is_written_reads_back_the_same() {
+    let mut connection = connect();
+    connection
+        .execute(
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, note TEXT, share REAL, day DATE, ok BOOLEAN);
+             INSERT INTO a VALUES
+               (1, 'plain', 0.5, '2024-02-29', TRUE), (2, 'a, \"b\"', 1.0, NULL, FALSE),
+               (3, 'two\nlines', NULL, '1999-12-31', NULL),
+               (4, '', -1e300, NULL, NULL), (5, NULL, NULL, NULL, NULL), (6, ' x ', 0.1, NULL, TRUE)",
+        )
+        .unwrap();
+    let mut result = |sql: &str| match connection.execute(sql).unwrap().remove(0) {
+        Outcome::Rows { fields, rows } => (fields, rows),
+        other => panic!("{other:?}"),
+    };
+    let (fields, rows) = result("SELECT * FROM a");
+    let text = write(&fields, &rows);
+    assert!(text.starts_with("id,note,share,day,ok\r\n1,plain,0.5,2024-02-29,true\r\n"));
+    load(&mut connection, "b", &text).unwrap();
+    assert_eq!(connection.query("SELECT * FROM b").unwrap(), rows);
 }

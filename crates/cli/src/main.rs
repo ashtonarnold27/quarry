@@ -18,6 +18,7 @@ from the terminal; each ends with a semicolon.
 .tables                list tables and views
 .schema [NAME]         show how they were created
 .import FILE [TABLE]   turn a CSV file into a table
+.export FILE QUERY     write what a query gives as a CSV file
 .check                 verify every page, tree and index
 .timer on|off          show how long statements take
 .quit                  leave";
@@ -102,6 +103,7 @@ impl Shell {
                 self.run(&format!("SELECT sql FROM quarry_tables WHERE name = {name}"));
             }
             (".import", arg) => self.import(arg),
+            (".export", arg) => self.export(arg),
             (".check", _) => match self.connection.database().check() {
                 Ok(rows) => println!("All {rows} rows and every page are in order."),
                 Err(error) => eprintln!("{}", error.render("")),
@@ -131,6 +133,24 @@ impl Shell {
             Ok(quarry_csv::Import { table, rows: 1, .. }) => println!("1 row is now in {table}"),
             Ok(import) => println!("{} rows are now in {}", import.rows, import.table),
             Err(error) => eprintln!("{path}: {}", error.render("")),
+        }
+    }
+
+    fn export(&mut self, arg: &str) {
+        let Some((path, sql)) = arg.split_once(' ') else {
+            return eprintln!("Say what to write: .export FILE SELECT ...");
+        };
+        match self.connection.execute(sql) {
+            Ok(outcomes) => match outcomes.last() {
+                Some(Outcome::Rows { fields, rows }) => {
+                    match std::fs::write(path, quarry_csv::write(fields, rows)) {
+                        Ok(()) => println!("{} rows are now in {path}", rows.len()),
+                        Err(error) => eprintln!("{path}: {error}"),
+                    }
+                }
+                _ => eprintln!("That gives no rows."),
+            },
+            Err(error) => eprintln!("{}", error.render(sql)),
         }
     }
 

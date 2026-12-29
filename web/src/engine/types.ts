@@ -227,6 +227,8 @@ export interface Calls {
   run(session: number, sql: string, trace: number, off: number): Run;
   /** Makes a table of a CSV file. */
   load(file: string, bytes: Uint8Array): Loaded;
+  /** The whole result of a question, as a CSV file. */
+  csv(sql: string): string;
   schema(): Schema;
   tree(root: number): Tree;
   page(root: number, id: number): Page;

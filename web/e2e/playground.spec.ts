@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, type FileChooser, type Page, test } from '@playwright/test';
 import { EXAMPLES } from '../src/query/examples';
 import { SCENARIOS } from '../src/transactions/scenarios';
@@ -143,6 +144,31 @@ test('a database can be saved and opened again', async ({ page }) => {
   await expect(page.locator('.tables')).toContainText('notes');
   await write(page, 'SELECT * FROM notes');
   await expect(page.locator('tbody')).toHaveText('hello');
+});
+
+test('a query can be shared, and its result saved', async ({ page }) => {
+  await write(page, "SELECT city, 'ä, b' AS note FROM stations ORDER BY id LIMIT 2");
+  await expect(page.locator('tbody tr')).toHaveCount(2);
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Save as CSV' }).click(),
+  ]);
+  const text = await readFile(await download.path(), 'utf8');
+  expect(text).toMatch(/^city,note\r\n\w+,"ä, b"\r\n/);
+
+  // Without the right to use the clipboard, the link goes to the address bar.
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = () => Promise.reject(new Error('no'));
+  });
+  await page.getByRole('button', { name: 'Share' }).click();
+  await expect(page.getByText('The link is in the address bar')).toBeVisible();
+  const link = page.url();
+  await write(page, 'SELECT 1');
+  await expect(page.locator('tbody')).toHaveText('1');
+  await page.goto('about:blank');
+  await page.goto(link);
+  await expect(page.locator('tbody tr')).toHaveCount(2);
+  await expect(page.locator('tbody')).toContainText('ä, b');
 });
 
 test('a CSV file becomes a table, chosen or dropped', async ({ page }) => {

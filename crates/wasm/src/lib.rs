@@ -245,6 +245,16 @@ impl Engine {
         self.import(file, text).unwrap_or_else(|e| object! { error: error(&e, "") }).to_string()
     }
 
+    /// All rows of a query as a CSV file. It has run before, so it is known to
+    /// be only a question.
+    pub fn csv(&mut self, sql: &str) -> Result<String, JsError> {
+        let connection = &mut self.connections[0];
+        match connection.execute(sql).map_err(|e| fail(&e))?.pop() {
+            Some(Outcome::Rows { fields, rows }) => Ok(quarry_csv::write(&fields, &rows)),
+            _ => Err(JsError::new("That gives no rows.")),
+        }
+    }
+
     /// Tables, columns, indexes and views.
     pub fn schema(&self) -> Result<String, JsError> {
         self.describe().map(|json| json.to_string()).map_err(|e| fail(&e))

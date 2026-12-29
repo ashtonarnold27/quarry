@@ -384,10 +384,24 @@ main {
 .run.stop {
   background: var(--bad);
 }
-.write .run {
+.actions {
   position: absolute;
   right: 14px;
   bottom: 14px;
+  display: flex;
+  gap: 8px;
+}
+.link {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--soft);
+}
+.link:hover {
+  color: var(--ink);
 }
 kbd {
   font: 500 12px var(--mono);
@@ -421,9 +435,20 @@ kbd {
   color: var(--bad);
 }
 .summary {
+  display: flex;
+  align-items: center;
   padding: 10px 16px 6px;
   font-size: 13px;
   color: var(--faint);
+}
+.summary button {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  margin-left: auto;
+}
+.summary button:hover {
+  color: var(--ink);
 }
 .table {
   flex: 1;

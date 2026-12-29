@@ -49,6 +49,7 @@ const calls: Calls = {
   recover: (file, log) => replace(Engine.recover(file, log)),
   run: (session, sql, trace, off) => JSON.parse(database().run(session, sql, trace, off)),
   load: (file, bytes) => JSON.parse(database().load(file, decode(bytes))),
+  csv: (sql) => database().csv(sql),
   schema: () => JSON.parse(database().schema()),
   tree: (root) => JSON.parse(database().tree(root)),
   page: (root, id) => JSON.parse(database().page(root, id)),

@@ -2,7 +2,7 @@ import { Database, Download, FilePlus2, FolderOpen, Table2, TrainFront } from 'l
 import { useEffect, useRef, useState } from 'react';
 import { ask } from '../engine/client';
 import { useStore, type View } from '../store/store';
-import { pickFiles } from './files';
+import { pickFiles, saveFile } from './files';
 
 const VIEWS: { id: View; name: string }[] = [
   { id: 'query', name: 'Query' },
@@ -63,11 +63,7 @@ function DatabaseMenu() {
   const save = async () => {
     try {
       const content = await ask('export');
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(new Blob([content as Uint8Array<ArrayBuffer>]));
-      link.download = 'playground.quarry';
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+      saveFile(content as Uint8Array<ArrayBuffer>, 'playground.quarry');
     } catch (error) {
       useStore.setState({ problem: error instanceof Error ? error.message : String(error) });
     }

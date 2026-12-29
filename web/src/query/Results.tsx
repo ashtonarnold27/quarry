@@ -1,6 +1,8 @@
-import { CircleAlert, CircleCheck } from 'lucide-react';
+import { CircleAlert, CircleCheck, Download } from 'lucide-react';
+import { ask } from '../engine/client';
 import type { Result } from '../engine/types';
-import { useStore } from '../store/store';
+import { isQuestion, useStore } from '../store/store';
+import { saveFile } from '../ui/files';
 import { count, plural, time } from '../ui/format';
 
 /** The first words of a statement, for its tab. */
@@ -66,9 +68,17 @@ export function ResultView({ result }: { result: Result }) {
   return (
     <>
       <p className="summary">
-        {plural(total, 'row')}
-        {took}
-        {total > rows.length && `, the first ${count(rows.length)} shown`}
+        <span>
+          {plural(total, 'row')}
+          {took}
+          {total > rows.length && `, the first ${count(rows.length)} shown`}
+        </span>
+        {isQuestion(result) && rows.length > 0 && (
+          <button type="button" onClick={() => void saveCsv(result)}>
+            <Download size={13} aria-hidden="true" />
+            Save as CSV
+          </button>
+        )}
       </p>
       <div className="table">
         <table>
@@ -103,6 +113,14 @@ export function ResultView({ result }: { result: Result }) {
       </div>
     </>
   );
+}
+
+async function saveCsv(result: Result) {
+  try {
+    saveFile(await ask('csv', result.sql ?? ''), 'result.csv');
+  } catch (error) {
+    useStore.setState({ problem: error instanceof Error ? error.message : String(error) });
+  }
 }
 
 function isNumber(type: string | null | undefined): boolean {
