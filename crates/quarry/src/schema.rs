@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::catalog::{self, Catalog, Index, Table, View};
 use crate::change::{bind_checks, build_index, parent_columns};
-use crate::codec::key_rowid;
+use crate::codec::{key_rowid, rowid_key};
 use crate::error::{Result, err, fail};
 use crate::exec::eval::NoEnv;
 use crate::plan::bind::Binder;
@@ -222,6 +222,12 @@ fn drop_object(
             index.tree().destroy(txn)?;
             let table = catalog.table_mut(&Ident::new(&index.table))?;
             table.indexes.retain(|i| i.name != index.name);
+            for (child, _) in catalog.children(&index.table) {
+                check_foreign_keys(catalog, &child).map_err(|_| {
+                    err!(Constraint, "a foreign key of {} needs index {name}", child.name)
+                        .at(name.span)
+                })?;
+            }
         }
         ObjectKind::View => drop(catalog.views.remove(key)),
     }
@@ -288,6 +294,7 @@ fn alter(
             })?;
             Ok(format!("Renamed column {from} to {to}"))
         }
+        TableChange::DropColumn(column) => drop_column(txn, catalog, &table, column),
     }
 }
 
@@ -344,6 +351,85 @@ fn add_column(
     Ok(format!("Added column {name} to {}", table.name))
 }
 
+fn drop_column(
+    txn: &mut Txn,
+    catalog: &mut Catalog,
+    table: &Arc<Table>,
+    column: &Ident,
+) -> Result<String> {
+    let at = table.column(column)?;
+    let refuse = |user: String| Err(err!(Constraint, "{user} uses {column}").at(column.span));
+    if table.columns.len() == 1 {
+        let error = err!(Constraint, "{column} is the only column of {}", table.name);
+        return Err(error.at(column.span).hint("DROP TABLE removes all of it"));
+    }
+    if table.primary_key.contains(&at) {
+        return refuse(format!("the primary key of {}", table.name));
+    }
+    if let Some(index) = table.indexes.iter().find(|i| i.columns.contains(&at)) {
+        if index.automatic {
+            return refuse(format!("a UNIQUE constraint of {}", table.name));
+        }
+        let hint = format!("DROP INDEX {} first", index.name);
+        return refuse(format!("index {}", index.name)).map_err(|e| e.hint(hint));
+    }
+    // A foreign key of this column alone goes with it.
+    if table.foreign_keys.iter().any(|k| k.columns.len() > 1 && k.columns.contains(&at)) {
+        return refuse(format!("a foreign key of {}", table.name));
+    }
+
+    let mut definition = table.definition.clone();
+    definition.columns.remove(at);
+    definition.constraints.retain(|constraint| match constraint {
+        TableConstraint::ForeignKey { columns, .. } => columns[..] != [column.clone()],
+        _ => true,
+    });
+    let mut new = Table::from_definition(&definition, table.root)?;
+    for index in &table.indexes {
+        let mut index = (**index).clone();
+        index.columns.iter_mut().filter(|c| **c > at).for_each(|c| *c -= 1);
+        new.indexes.push(Arc::new(index));
+    }
+    let new = Arc::new(new);
+
+    // Every row is written again without the column, some at a time.
+    let mut last = None;
+    loop {
+        let mut rows = Vec::new();
+        let mut cursor = table.tree().cursor();
+        match last {
+            None => cursor.first(txn)?,
+            Some(rowid) => {
+                cursor.seek(txn, &rowid_key(rowid))?;
+                cursor.next(txn)?;
+            }
+        }
+        while let Some(entry) = cursor.entry().filter(|_| rows.len() < 1000) {
+            let rowid = key_rowid(entry.key)?;
+            let mut row = table.decode_row(rowid, &entry.value(txn)?)?;
+            row.remove(at);
+            rows.push((rowid, row));
+            cursor.next(txn)?;
+        }
+        let Some((rowid, _)) = rows.last() else { break };
+        last = Some(*rowid);
+        for (rowid, row) in rows {
+            table.tree().insert(txn, &rowid_key(rowid), &new.encode_row(&row))?;
+        }
+    }
+
+    let working = working_views(catalog);
+    // The old statistics count the column.
+    catalog::remove(txn, "stats", &table.name)?;
+    catalog::save_table(txn, &new)?;
+    catalog.tables.insert(new.name.clone(), new.clone());
+    if bind_checks(catalog, &new).is_err() {
+        return refuse(format!("a CHECK of {}", table.name));
+    }
+    still_working(catalog, &working)?;
+    Ok(format!("Dropped column {column} of {}", table.name))
+}
+
 fn each_reference(definition: &mut CreateTable, mut f: impl FnMut(&mut References)) {
     definition.columns.iter_mut().filter_map(|c| c.references.as_mut()).for_each(&mut f);
     for constraint in &mut definition.constraints {
@@ -397,10 +483,7 @@ fn rename(
     catalog: &mut Catalog,
     mut change: impl FnMut(&mut CreateTable),
 ) -> Result<()> {
-    let works =
-        |catalog: &Catalog, view: &View| Binder::new(catalog, &[]).query(&view.query).map(drop);
-    let working: Vec<_> =
-        catalog.views.values().filter(|v| works(catalog, v).is_ok()).cloned().collect();
+    let working = working_views(catalog);
     let old = std::mem::take(&mut catalog.tables);
     for table in old.values() {
         let mut definition = table.definition.clone();
@@ -426,8 +509,21 @@ fn rename(
         }
         catalog.tables.insert(new.name.clone(), Arc::new(new));
     }
-    for view in working {
-        if let Err(error) = works(catalog, &view) {
+    still_working(catalog, &working)
+}
+
+fn try_view(catalog: &Catalog, view: &View) -> Result<()> {
+    Binder::new(catalog, &[]).query(&view.query).map(drop)
+}
+
+fn working_views(catalog: &Catalog) -> Vec<Arc<View>> {
+    catalog.views.values().filter(|v| try_view(catalog, v).is_ok()).cloned().collect()
+}
+
+/// Refuses a change that breaks a view.
+fn still_working(catalog: &Catalog, views: &[Arc<View>]) -> Result<()> {
+    for view in views {
+        if let Err(error) = try_view(catalog, view) {
             let name = &view.name;
             return Err(err!(Name, "view {name} would stop working: {}", error.message())
                 .hint(format!("drop view {name} first, and create it again after")));

@@ -23,7 +23,7 @@ use crate::storage::file::{DiskFile, MemoryFile, Storage};
 use crate::storage::pager::{Pager, PagerOptions};
 use crate::storage::txn::Txn;
 use crate::storage::wal::Recovery;
-use crate::util::Rng;
+use crate::util::{FastSet, Rng};
 use crate::value::{Row, Type, Value};
 
 type Newest = Option<(u32, Arc<Catalog>)>;
@@ -527,6 +527,9 @@ impl Runner<'_> {
                 let s = if names.len() == 1 { "" } else { "s" };
                 Ok((Outcome::Done(format!("Analyzed {} table{s}", names.len())), None))
             }),
+            Statement::CreateTableAs { name, if_not_exists, query } => {
+                session.atomically(|s| self.create_as(s, name, *if_not_exists, query))
+            }
             _ => session.atomically(|s| {
                 let (catalog, done) = schema::change(&mut s.txn, &s.catalog, statement)?;
                 s.catalog = Arc::new(catalog);
@@ -603,11 +606,11 @@ impl Runner<'_> {
                 }
                 Statement::Update(u) => {
                     let table = catalog.table(&u.table)?;
-                    Some(binder.target(table, u.alias.as_ref(), u.filter.as_ref(), &u.set)?.0)
+                    Some(binder.change(table, u)?.0)
                 }
                 Statement::Delete(d) => {
                     let table = catalog.table(&d.table)?;
-                    Some(binder.target(table, d.alias.as_ref(), d.filter.as_ref(), &[])?.0)
+                    Some(binder.removal(table, d)?.0)
                 }
                 _ => None,
             };
@@ -627,6 +630,51 @@ impl Runner<'_> {
         let rows = report.lines().into_iter().map(|line| vec![Value::text(line)]).collect();
         let fields = vec![Field { name: "plan".into(), ty: Some(Type::Text) }];
         Ok((Outcome::Rows { fields, rows }, Some(report)))
+    }
+
+    /// Makes a table with the columns and the rows of a query.
+    fn create_as(
+        &self,
+        session: &mut Session,
+        name: &Ident,
+        if_not_exists: bool,
+        query: &Query,
+    ) -> Result<(Outcome, Option<Report>)> {
+        if if_not_exists && session.catalog.tables.contains_key(&name.name) {
+            return Ok((Outcome::Done(format!("Table {name} exists already")), None));
+        }
+        let mut binder = Binder::new(&session.catalog, self.params);
+        let bound = binder.query(query)?;
+        let (rows, fields, report) = self.query(&session.txn, bound, binder)?;
+        let column = |field: &Field| ColumnDef {
+            name: Ident { name: field.name.clone(), span: name.span },
+            // Nothing but NULL has no type.
+            ty: field.ty.unwrap_or(Type::Text),
+            primary_key: false,
+            not_null: false,
+            unique: false,
+            default: None,
+            check: None,
+            references: None,
+        };
+        let definition = CreateTable {
+            name: name.clone(),
+            if_not_exists: false,
+            columns: fields.iter().map(column).collect(),
+            constraints: Vec::new(),
+        };
+        let statement = Statement::CreateTable(Box::new(definition));
+        let (catalog, done) = schema::change(&mut session.txn, &session.catalog, &statement)?;
+        session.catalog = Arc::new(catalog);
+        let table = session.catalog.table(name)?.clone();
+        let env = self.env();
+        let mut changes = Changes::new(&mut session.txn, session.catalog.clone(), &env);
+        let count = rows.len();
+        for mut row in rows {
+            changes.insert(&table, &mut row)?;
+        }
+        let s = if count == 1 { "" } else { "s" };
+        Ok((Outcome::Done(format!("{done} with {count} row{s}")), Some(report)))
     }
 
     fn env(&self) -> RowEnv {
@@ -693,11 +741,11 @@ impl Runner<'_> {
         let mut binder = Binder::new(&catalog, self.params);
         let alias = update.alias.as_ref();
         let returning = binder.returning(&table, alias, &update.returning)?;
-        let (bound, targets) = binder.target(&table, alias, update.filter.as_ref(), &update.set)?;
+        let (bound, targets) = binder.change(&table, update)?;
         let (rows, _, report) = self.query(&session.txn, bound, binder)?;
         let width = table.columns.len();
         let mut changed = Vec::with_capacity(rows.len());
-        for mut row in rows {
+        for mut row in once_each(rows, update.from.is_some()) {
             let values = row.split_off(1 + width);
             let old = row.split_off(1);
             let mut new = old.clone();
@@ -718,12 +766,12 @@ impl Runner<'_> {
         let mut binder = Binder::new(&catalog, self.params);
         let alias = delete.alias.as_ref();
         let returning = binder.returning(&table, alias, &delete.returning)?;
-        let (bound, _) = binder.target(&table, alias, delete.filter.as_ref(), &[])?;
+        let (bound, _) = binder.removal(&table, delete)?;
         let (rows, _, report) = self.query(&session.txn, bound, binder)?;
         let env = self.env();
         let mut changes = Changes::new(&mut session.txn, catalog, &env);
         let mut removed = Vec::with_capacity(rows.len());
-        for mut row in rows {
+        for mut row in once_each(rows, delete.using.is_some()) {
             let old = row.split_off(1);
             changes.delete(&table, rowid_of(&row)?, old.clone())?;
             removed.push(old);
@@ -759,6 +807,16 @@ impl Runner<'_> {
 
 fn is_true(filter: Option<&Scalar>, row: &[Value], env: &dyn Env) -> Result<bool> {
     filter.map_or(Ok(true), |filter| filter.is_true(row, env))
+}
+
+/// Drops all but the first of the rows with one row id. A row that finds
+/// several partners in another table still changes only once.
+fn once_each(mut rows: Vec<Row>, joined: bool) -> Vec<Row> {
+    if joined {
+        let mut seen = FastSet::default();
+        rows.retain(|row| seen.insert(row[0].clone()));
+    }
+    rows
 }
 
 fn rowid_of(row: &[Value]) -> Result<i64> {

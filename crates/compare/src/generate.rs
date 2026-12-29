@@ -330,7 +330,7 @@ impl Generator {
         let mut scope = outer.clone();
         scope.extend(own.clone());
         let mut inside = own;
-        for _ in 1..1 + self.below(most) {
+        for nth in 1..1 + self.below(most) {
             let (source, columns) = self.source(0);
             let simple = columns[1 + self.below(2)].0.clone();
             inside.extend(columns.clone());
@@ -344,6 +344,16 @@ impl Generator {
                 "FULL JOIN",
                 "RIGHT JOIN",
             ]);
+            // Later on a bare name could mean several tables.
+            if nth == 1 && self.chance(15) {
+                from = if self.chance(30) {
+                    format!("{from} NATURAL {kind} {source}")
+                } else {
+                    let names = self.pick(&["k", "n", "s", "k, n", "id"]);
+                    format!("{from} {kind} {source} USING ({names})")
+                };
+                continue;
+            }
             let condition = match self.below(5) {
                 0 => self.condition(&inside, 1),
                 1 => {
@@ -481,7 +491,21 @@ impl Generator {
     pub fn change(&mut self) -> String {
         let table = self.pick(&TABLES);
         let scope: Scope = COLUMNS.iter().map(|(name, ty)| ((*name).into(), *ty)).collect();
-        match self.below(6) {
+        match self.below(7) {
+            6 => {
+                // One partner for each row at most, so there is one answer.
+                let other = self.pick(&TABLES);
+                let columns = |table: &str| -> Scope {
+                    COLUMNS.iter().map(|(name, ty)| (format!("{table}.{name}"), *ty)).collect()
+                };
+                let both = [columns(table), columns("o")].concat();
+                let (first, second) = (self.expr(Ty::Int, &both, 1), self.expr(Ty::Text, &both, 0));
+                let condition = self.condition(&both, 1);
+                format!(
+                    "UPDATE {table} SET k = {first}, s = {second} FROM {other} AS o WHERE o.id = {table}.{} AND {condition}",
+                    self.pick(&["k", "n", "id"])
+                )
+            }
             0 | 1 => {
                 let (count, first) = (1 + self.below(20), self.below(250));
                 format!("INSERT INTO {table} VALUES {}", self.rows(count, first))

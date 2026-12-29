@@ -13,7 +13,7 @@ const MAX_DEPTH: u32 = 100;
 const MAX_CHAIN: u32 = 1000;
 
 /// Words that cannot be a name without quotes.
-const RESERVED: [&str; 62] = [
+const RESERVED: [&str; 63] = [
     "all",
     "and",
     "as",
@@ -52,6 +52,7 @@ const RESERVED: [&str; 62] = [
     "left",
     "like",
     "limit",
+    "natural",
     "not",
     "null",
     "offset",
@@ -390,9 +391,10 @@ impl<'a> Parser<'a> {
         let table = self.name("a table name")?;
         let alias = self.alias()?;
         let set = self.assignments()?;
+        let from = if self.take_word("from") { Some(self.from()?) } else { None };
         let filter = self.filter()?;
         let returning = self.returning()?;
-        Ok(Statement::Update(Box::new(Update { table, alias, set, filter, returning })))
+        Ok(Statement::Update(Box::new(Update { table, alias, set, from, filter, returning })))
     }
 
     fn delete(&mut self) -> Result<Statement> {
@@ -400,9 +402,10 @@ impl<'a> Parser<'a> {
         self.expect_word("from")?;
         let table = self.name("a table name")?;
         let alias = self.alias()?;
+        let using = if self.take_word("using") { Some(self.from()?) } else { None };
         let filter = self.filter()?;
         let returning = self.returning()?;
-        Ok(Statement::Delete(Box::new(Delete { table, alias, filter, returning })))
+        Ok(Statement::Delete(Box::new(Delete { table, alias, using, filter, returning })))
     }
 
     fn create(&mut self) -> Result<Statement> {
@@ -431,6 +434,10 @@ impl<'a> Parser<'a> {
     fn create_table(&mut self) -> Result<Statement> {
         let if_not_exists = self.take_words(&["if", "not", "exists"]);
         let name = self.name("a table name")?;
+        if self.take_word("as") {
+            let query = Box::new(self.query()?);
+            return Ok(Statement::CreateTableAs { name, if_not_exists, query });
+        }
         self.expect_symbol("(")?;
         let (mut columns, mut constraints) = (Vec::new(), Vec::new());
         loop {
@@ -584,8 +591,11 @@ impl<'a> Parser<'a> {
             let from = self.name("a column name")?;
             self.expect_word("to")?;
             TableChange::RenameColumn { from, to: self.name("a column name")? }
+        } else if self.take_word("drop") {
+            self.take_word("column");
+            TableChange::DropColumn(self.name("a column name")?)
         } else {
-            return Err(self.unexpected("ADD or RENAME"));
+            return Err(self.unexpected("ADD, RENAME or DROP"));
         };
         Ok(Statement::AlterTable { table, change })
     }
@@ -739,7 +749,8 @@ impl<'a> Parser<'a> {
         let mut left = self.table_ref()?;
         let mut chain = 0;
         loop {
-            let (kind, cross) = if self.take_words(&["cross", "join"]) {
+            let natural = self.take_word("natural");
+            let (kind, cross) = if !natural && self.take_words(&["cross", "join"]) {
                 (JoinKind::Inner, true)
             } else if self.take_word("join") || self.take_words(&["inner", "join"]) {
                 (JoinKind::Inner, false)
@@ -750,7 +761,7 @@ impl<'a> Parser<'a> {
                     ("full", JoinKind::Full),
                 ];
                 let Some((_, kind)) = kind.into_iter().find(|(word, _)| self.is_word(word)) else {
-                    return Ok(left);
+                    return if natural { Err(self.unexpected("JOIN")) } else { Ok(left) };
                 };
                 self.advance();
                 self.take_word("outer");
@@ -764,6 +775,8 @@ impl<'a> Parser<'a> {
             let right = Box::new(self.table_ref()?);
             let on = if cross {
                 JoinOn::Nothing
+            } else if natural {
+                JoinOn::Natural
             } else if self.take_word("using") {
                 JoinOn::Using(self.names()?)
             } else if self.take_word("on") {
@@ -1239,6 +1252,11 @@ mod tests {
             "create unique index if not exists i on t (a, b)",
             "create view v (a) as select 1",
             "drop table if exists t",
+            "create table if not exists t as select 1 as a",
+            "alter table t drop column x",
+            "select * from a natural join b natural left join c",
+            "update t set a = u.a from u join v using (id) where t.id = u.id returning a",
+            "delete from t using u, v where t.id = u.id",
             "alter table t add column x integer default 1",
             "alter table t rename x to y",
             "alter table t rename to y",

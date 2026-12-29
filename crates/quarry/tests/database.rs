@@ -351,3 +351,24 @@ fn an_index_scan_passes_over_repeats() {
         assert!(!format!("{plan:?}").contains("without repeats"), "{sql}: {plan:?}");
     }
 }
+
+#[test]
+fn a_dropped_column_leaves_every_row() {
+    let database = Database::in_memory();
+    let mut connection = database.connect();
+    connection
+        .execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, long TEXT, a INTEGER, b TEXT);
+             INSERT INTO t SELECT n * 3, repeat('x', n % 7000), n, 'b' || n
+             FROM generate_series(1, 2500) AS n;
+             CREATE INDEX by_b ON t (b);
+             ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 7;
+             BEGIN; ALTER TABLE t DROP COLUMN long; ROLLBACK",
+        )
+        .unwrap();
+    assert!(number(&mut connection, "SELECT sum(length(long)) FROM t") > 2_000_000);
+    connection.execute("ALTER TABLE t DROP COLUMN long").unwrap();
+    assert_eq!(database.check().unwrap(), 2500);
+    assert_eq!(number(&mut connection, "SELECT sum(a * 3 - id + c) FROM t"), 2500 * 7);
+    assert_eq!(number(&mut connection, "SELECT a FROM t WHERE b = 'b77'"), 77);
+}

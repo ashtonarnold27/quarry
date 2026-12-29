@@ -47,7 +47,7 @@ fn search(test: impl Fn(u64) -> Result<(), String> + Sync) {
     }
 }
 
-/// The planner with one ability less each time, and with none.
+/// Another value of the same type.
 fn another(value: &Value) -> Value {
     match value {
         Value::Integer(i) => Value::Integer(i + 1),
@@ -55,6 +55,7 @@ fn another(value: &Value) -> Value {
     }
 }
 
+/// The planner with one ability less each time, and with none.
 fn planners() -> Vec<(&'static str, PlannerOptions)> {
     let with = |name, change: fn(&mut PlannerOptions)| {
         let mut options = PlannerOptions::default();

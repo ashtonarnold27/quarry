@@ -323,6 +323,8 @@ pub enum JoinOn {
     Nothing,
     Expr(Expr),
     Using(Vec<Ident>),
+    /// `NATURAL`: every name that both sides have.
+    Natural,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -333,6 +335,12 @@ pub enum Statement {
     Update(Box<Update>),
     Delete(Box<Delete>),
     CreateTable(Box<CreateTable>),
+    /// `CREATE TABLE … AS SELECT …`
+    CreateTableAs {
+        name: Ident,
+        if_not_exists: bool,
+        query: Box<Query>,
+    },
     CreateIndex(CreateIndex),
     CreateView(CreateView),
     Drop {
@@ -385,6 +393,7 @@ pub enum TableChange {
     AddColumn(Box<ColumnDef>),
     RenameTo(Ident),
     RenameColumn { from: Ident, to: Ident },
+    DropColumn(Ident),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -469,6 +478,8 @@ pub struct Update {
     pub table: Ident,
     pub alias: Option<Ident>,
     pub set: Vec<(Ident, Expr)>,
+    /// Other tables, whose columns the new values can use.
+    pub from: Option<TableRef>,
     pub filter: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }
@@ -477,6 +488,8 @@ pub struct Update {
 pub struct Delete {
     pub table: Ident,
     pub alias: Option<Ident>,
+    /// Other tables, whose columns the condition can use.
+    pub using: Option<TableRef>,
     pub filter: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }

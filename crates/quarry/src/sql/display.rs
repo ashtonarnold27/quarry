@@ -308,14 +308,15 @@ impl Display for TableRef {
                     (JoinKind::Right, _) => "RIGHT JOIN",
                     (JoinKind::Full, _) => "FULL JOIN",
                 };
-                write!(f, "{left} {word} ")?;
+                let natural = if *on == JoinOn::Natural { "NATURAL " } else { "" };
+                write!(f, "{left} {natural}{word} ")?;
                 if matches!(**right, Self::Join { .. }) {
                     write!(f, "({right})")?;
                 } else {
                     write!(f, "{right}")?;
                 }
                 match on {
-                    JoinOn::Nothing => Ok(()),
+                    JoinOn::Nothing | JoinOn::Natural => Ok(()),
                     JoinOn::Expr(expr) => write!(f, " ON {expr}"),
                     JoinOn::Using(names) => write!(f, " USING ({})", commas(names)),
                 }
@@ -412,11 +413,13 @@ impl Display for Statement {
                 update.alias.iter().try_for_each(|alias| write!(f, " AS {alias}"))?;
                 f.write_str(" SET")?;
                 assignments(f, &update.set)?;
+                update.from.iter().try_for_each(|from| write!(f, " FROM {from}"))?;
                 tail(f, update.filter.as_ref(), &update.returning)
             }
             Self::Delete(delete) => {
                 write!(f, "DELETE FROM {}", delete.table)?;
                 delete.alias.iter().try_for_each(|alias| write!(f, " AS {alias}"))?;
+                delete.using.iter().try_for_each(|using| write!(f, " USING {using}"))?;
                 tail(f, delete.filter.as_ref(), &delete.returning)
             }
             Self::CreateTable(table) => {
@@ -426,6 +429,10 @@ impl Display for Statement {
                     write!(f, ", {constraint}")?;
                 }
                 f.write_str(")")
+            }
+            Self::CreateTableAs { name, if_not_exists, query } => {
+                let maybe = if *if_not_exists { "IF NOT EXISTS " } else { "" };
+                write!(f, "CREATE TABLE {maybe}{name} AS {query}")
             }
             Self::CreateIndex(index) => {
                 let unique = if index.unique { "UNIQUE " } else { "" };
@@ -451,6 +458,7 @@ impl Display for Statement {
                     TableChange::RenameColumn { from, to } => {
                         write!(f, "RENAME COLUMN {from} TO {to}")
                     }
+                    TableChange::DropColumn(name) => write!(f, "DROP COLUMN {name}"),
                 }
             }
             Self::Analyze(None) => f.write_str("ANALYZE"),

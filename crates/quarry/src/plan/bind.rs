@@ -9,8 +9,8 @@ use crate::date;
 use crate::error::{Error, ErrorKind, Span, fail};
 use crate::exec::func::{self, Arg, FUNCTIONS, Function};
 use crate::sql::ast::{
-    BinaryOp, Cte, Expr, ExprKind, Ident, JoinKind, JoinOn, Query, Select, SelectItem, SetExpr,
-    TableRef, UnaryOp,
+    BinaryOp, Cte, Delete, Expr, ExprKind, Ident, JoinKind, JoinOn, Query, Select, SelectItem,
+    SetExpr, TableRef, UnaryOp, Update,
 };
 
 /// A common table expression is bound anew at each use, so a chain of them can
@@ -628,20 +628,19 @@ impl<'a> Binder<'a> {
     ) -> Result<(Logical, Scope<'s>)> {
         let (left, left_scope) = self.table_ref(left, outer)?;
         let (right, right_scope) = self.table_ref(right, outer)?;
-        for source in &right_scope.sources {
-            if left_scope.sources.iter().any(|s| s.alias == source.alias) {
-                let alias = &source.alias;
-                let error = err!(Name, "two tables in FROM are called {alias}");
-                return Err(error.hint(format!("give one another name: {alias} AS other")));
-            }
-        }
-        let mut scope: Scope = left_scope.clone();
-        scope.sources.extend(right_scope.sources.iter().cloned());
-        scope.hidden.extend(&right_scope.hidden);
-        scope.merged.extend(right_scope.merged.iter().cloned());
+        let mut scope = both(&left_scope, &right_scope)?;
 
         let mut merged = Vec::new();
+        let shared;
         let on = match on {
+            JoinOn::Natural => {
+                shared = JoinOn::Using(shared_names(&left_scope, &right_scope));
+                &shared
+            }
+            other => other,
+        };
+        let on = match on {
+            JoinOn::Natural => unreachable!("it was just replaced"),
             JoinOn::Nothing => Vec::new(),
             JoinOn::Expr(expr) => {
                 let scope = Scope { outer, ..scope.clone() };
@@ -929,19 +928,46 @@ impl<'a> Binder<'a> {
 
     // Changes to tables.
 
+    /// The rows that `UPDATE` changes, with [`target`](Self::target).
+    pub fn change(
+        &mut self,
+        table: &Arc<Table>,
+        update: &Update,
+    ) -> Result<(BoundQuery, Vec<usize>)> {
+        let Update { alias, set, from, filter, .. } = update;
+        self.target(table, alias.as_ref(), from.as_ref(), filter.as_ref(), set)
+    }
+
+    /// The rows that `DELETE` removes.
+    pub fn removal(
+        &mut self,
+        table: &Arc<Table>,
+        delete: &Delete,
+    ) -> Result<(BoundQuery, Vec<usize>)> {
+        let Delete { alias, using, filter, .. } = delete;
+        self.target(table, alias.as_ref(), using.as_ref(), filter.as_ref(), &[])
+    }
+
     /// The rows that `UPDATE` or `DELETE` touches: the row id, all columns as
     /// they are, and the new values.
-    pub fn target(
+    fn target(
         &mut self,
         table: &Arc<Table>,
         alias: Option<&Ident>,
+        from: Option<&TableRef>,
         filter: Option<&Expr>,
         set: &[(Ident, Expr)],
     ) -> Result<(BoundQuery, Vec<usize>)> {
         let alias = alias.map_or(&table.name, |a| &a.name).clone();
         let (BoundQuery { mut plan, outputs }, rowid) = self.scan(table, &alias, true);
-        let scope =
+        let mut scope =
             Scope { sources: vec![Source { alias, columns: outputs.clone() }], ..Scope::default() };
+        if let Some(from) = from {
+            let (others, other_scope) = self.table_ref(from, None)?;
+            scope = both(&scope, &other_scope)?;
+            let (left, right) = (Box::new(plan), Box::new(others));
+            plan = Logical::Join { kind: JoinType::Inner, left, right, on: Vec::new() };
+        }
         if let Some(filter) = filter {
             plan = plan.filter(vec![self.condition(filter, &scope, &mut Calls::none("WHERE"))?]);
         }
@@ -1807,6 +1833,41 @@ fn mentions(query: &Query, name: &str) -> bool {
         }
     }
     body(&query.body, name) || query.with.iter().any(|cte| mentions(&cte.query, name))
+}
+
+/// The names on two sides of a join, together.
+fn both<'s>(left: &Scope, right: &Scope) -> Result<Scope<'s>> {
+    for source in &right.sources {
+        if left.sources.iter().any(|s| s.alias == source.alias) {
+            let alias = &source.alias;
+            let error = err!(Name, "two tables in FROM are called {alias}");
+            return Err(error.hint(format!("give one another name: {alias} AS other")));
+        }
+    }
+    let join = |a: &[_], b: &[_]| [a, b].concat();
+    Ok(Scope {
+        sources: [&left.sources[..], &right.sources].concat(),
+        hidden: join(&left.hidden, &right.hidden),
+        merged: [&left.merged[..], &right.merged].concat(),
+        outer: None,
+    })
+}
+
+/// The names that both sides of a join have, for `NATURAL`.
+fn shared_names(left: &Scope, right: &Scope) -> Vec<Ident> {
+    let names = |scope: &Scope| -> Vec<String> {
+        let all = scope.sources.iter().flat_map(|s| &s.columns);
+        let shown = all.filter(|(_, id)| !scope.hidden.contains(id)).chain(&scope.merged);
+        shown.map(|(name, _)| name.clone()).collect()
+    };
+    let right = names(right);
+    let mut shared: Vec<Ident> = Vec::new();
+    for name in names(left) {
+        if right.contains(&name) && !shared.iter().any(|s| s.name == name) {
+            shared.push(Ident::new(&name));
+        }
+    }
+    shared
 }
 
 /// The one type that can hold values of both.
